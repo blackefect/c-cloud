@@ -66,9 +66,9 @@ main() {
   [ -n "$REPO" ] || die "--repo OWNER/NAME angeben"
   [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "--repo im Format OWNER/NAME angeben"
 
-  local WORK
+  # global (not local): the EXIT trap runs outside main()
   WORK=$(mktemp -d /tmp/pve-cloud-src.XXXXXX)
-  trap 'rm -rf "$WORK"' EXIT
+  trap 'rm -rf "${WORK:-}"' EXIT
   local SRC="$WORK/src"
   mkdir -p "$SRC"
 
