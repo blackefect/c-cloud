@@ -179,7 +179,7 @@ async function renderRoute() {
   closeAllModals();
   if (current) current.destroy();
   current = null;
-  document.body.classList.remove('nav-open');
+  closeMobileNav();
   updateNav(path);
   const el = h('div', { class: 'content' });
   mount(contentHost, el);
@@ -226,6 +226,44 @@ function updateNav(path) {
 }
 
 /* ---------------- shell ---------------- */
+// Burger menu: on narrow screens the sidebar slides in over the content,
+// on wide screens it is collapsed/expanded (remembered in the browser).
+const NAV_KEY = 'pvecloud-nav';
+const narrowNav = window.matchMedia('(max-width: 1000px)');
+let navToggle = null;
+if (localStorage.getItem(NAV_KEY) === 'collapsed') document.body.classList.add('nav-collapsed');
+
+function navVisible() {
+  return narrowNav.matches ? document.body.classList.contains('nav-open') : !document.body.classList.contains('nav-collapsed');
+}
+function syncNavToggle() {
+  if (!navToggle) return;
+  const open = navVisible();
+  navToggle.setAttribute('aria-expanded', String(open));
+  navToggle.title = open ? 'Menü ausblenden' : 'Menü einblenden';
+}
+function closeMobileNav() {
+  document.body.classList.remove('nav-open');
+  syncNavToggle();
+}
+function toggleNav() {
+  if (narrowNav.matches) {
+    document.body.classList.toggle('nav-open');
+  } else {
+    const collapsed = document.body.classList.toggle('nav-collapsed');
+    localStorage.setItem(NAV_KEY, collapsed ? 'collapsed' : 'open');
+  }
+  syncNavToggle();
+  if (narrowNav.matches && navVisible() && navEl) (navEl.querySelector('.nav-item.active') || navEl.querySelector('.nav-item'))?.focus({ preventScroll: true });
+}
+narrowNav.addEventListener('change', closeMobileNav);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.body.classList.contains('nav-open') && !document.querySelector('.modal-backdrop')) {
+    closeMobileNav();
+    navToggle?.focus();
+  }
+});
+
 function buildSidebar() {
   navEl = h('nav', { 'aria-label': 'Hauptnavigation' });
   for (const sec of NAV) {
@@ -236,10 +274,12 @@ function buildSidebar() {
       const p = navPath(it);
       navEl.append(h('a', {
         class: 'nav-item', href: `#${p}`, dataset: { path: p, match: (it.match || [p]).join('|') },
+        // the current page does not fire hashchange: close the slide-in menu anyway
+        onclick: () => { if (narrowNav.matches) closeMobileNav(); },
       }, icon(it.icon, 17), it.label));
     }
   }
-  return h('aside', { class: 'sidebar' }, navEl,
+  return h('aside', { class: 'sidebar', id: 'sidebar' }, navEl,
     h('div', { class: 'nav-footer' },
       h('div', null, `${appConfig.brand} Appliance ${appConfig.version || ''}`),
       context.list.length ? h('div', { class: 'faint mt-4' }, `${context.list.length} ${context.list.length === 1 ? 'Verbindung' : 'Verbindungen'}`) : null));
@@ -383,9 +423,10 @@ function renderShell() {
     themeBtn.replaceChildren(icon(getTheme() === 'dark' ? 'sun' : 'moon', 17));
   });
   const mt = myTenant();
+  navToggle = h('button', { class: 'tb-btn tb-menu-toggle', type: 'button', 'aria-label': 'Menü', 'aria-controls': 'sidebar', onclick: toggleNav }, icon('menu', 18));
   const topbar = h('header', { class: 'topbar' },
-    h('button', { class: 'tb-btn tb-menu-toggle', type: 'button', 'aria-label': 'Menü', onclick: () => document.body.classList.toggle('nav-open') }, icon('menu', 18)),
-    h('a', { class: 'brand', href: '#/dashboard' }, h('span', { class: 'brand-mark' }), appConfig.brand),
+    navToggle,
+    h('a', { class: 'brand', href: '#/dashboard', title: appConfig.brand }, h('span', { class: 'brand-mark' }), h('span', { class: 'brand-name' }, appConfig.brand)),
     mt ? h('a', { class: 'tb-tenant', href: `#/tenant/${encodeURIComponent(mt.tenant.id)}`, title: `Mandant ${mt.tenant.name}` }, icon('building', 15), h('span', { class: 'ellipsis' }, mt.tenant.name)) : null,
     buildContextSelect(),
     buildSearch(),
@@ -396,7 +437,8 @@ function renderShell() {
       h('span', { class: 'tb-sep tb-hide-sm' }),
       buildUserMenu()));
   contentHost = h('main', { class: 'main', id: 'main' });
-  mount(app, topbar, buildSidebar(), h('div', { class: 'nav-backdrop', onclick: () => document.body.classList.remove('nav-open') }), contentHost);
+  mount(app, topbar, buildSidebar(), h('div', { class: 'nav-backdrop', onclick: closeMobileNav }), contentHost);
+  syncNavToggle();
 }
 
 /* Connection context: only shown when the appliance manages more than one cluster/host */
