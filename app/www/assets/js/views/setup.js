@@ -148,7 +148,7 @@ export function renderSetupWizard(app, { onDone }) {
         appConfig.setup = false;
         appConfig.brand = st.brand;
         if (r.certificate_changed) {
-          mount(body, alertBox('success', 'Die Einrichtung ist abgeschlossen. Das neue Zertifikat ist aktiv – die Seite wird neu geladen.'), loading('Neu laden …'));
+          mount(body, alertBox('success', 'Die Einrichtung ist abgeschlossen. Das neue Zertifikat ist aktiv – die Seite wird neu geladen. Bestätigen Sie dann das neue Zertifikat im Browser. Bleibt die Seite leer, schließen Sie den Tab und rufen Sie die Adresse neu auf.'), loading('Neu laden …'));
           mount(nav);
           let target = location.href;
           const names = st.names.split(/[\s,;]+/).filter(Boolean);

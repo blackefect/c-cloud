@@ -175,6 +175,7 @@ class TLSManager:
         self._ctx = None
         self._stamp = None
         self._checked = time.monotonic()
+        self.generation = 0
         self.reload(force=True)
 
     def reload(self, force=False):
@@ -187,6 +188,7 @@ class TLSManager:
         ctx.load_cert_chain(self.paths[0], self.paths[1])
         ctx.set_alpn_protocols(["http/1.1"])
         self._ctx, self._stamp = ctx, stamp
+        self.generation += 1  # connections of older generations are closed (see Handler)
         log.info("TLS certificate loaded from %s", self.paths[0])
 
     def context(self):
@@ -450,9 +452,20 @@ class Handler(BaseHTTPRequestHandler):
             raise QuietAbort()
         try:
             self.request = self.tls.context().wrap_socket(sock, server_side=True)
+            self._tls_gen = self.tls.generation
         except (ssl.SSLError, OSError):
             raise QuietAbort()
         super().setup()
+
+    def parse_request(self):
+        # After a certificate change, kept-alive connections still speak with the old
+        # certificate. Close them without an answer instead of serving: the browser retries on
+        # a new connection, sees the new certificate and asks the user, instead of silently
+        # failing script requests on new connections.
+        if getattr(self, "_tls_gen", None) is not None and self._tls_gen != self.tls.generation:
+            self.close_connection = True
+            return False
+        return super().parse_request()
 
     @staticmethod
     def _plain_redirect(sock):
