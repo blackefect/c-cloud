@@ -4,6 +4,7 @@ import { h, confirmDialog, formDialog, toast, alertBox } from '../ui.js';
 import { api, cloud, context, connectionName } from '../api.js';
 import { resources, trackTask, onlineNodes } from '../store.js';
 import { guestName, guestUrl } from '../util.js';
+import { storageOptions } from './common.js';
 
 export const POWER = {
   start: { label: 'Starten', icon: 'play', verb: 'gestartet' },
@@ -98,12 +99,6 @@ export async function deleteGuest(g) {
   toast({ kind: 'info', title: `${guestName(g)} wird gelöscht …`, timeout: 2500 });
   trackTask(upid, { title: `${guestName(g)} löschen` }).catch(() => {});
   return true;
-}
-
-async function storageOptions(node, content) {
-  const list = await api.get(`/nodes/${encodeURIComponent(node)}/storage`, { content, enabled: 1 });
-  return (list || []).filter((s) => s.active).sort((a, b) => a.storage.localeCompare(b.storage))
-    .map((s) => [s.storage, `${s.storage} (${s.type}) – ${Math.round((s.avail || 0) / 1024 ** 3)} GiB frei`]);
 }
 
 export async function cloneGuest(g) {

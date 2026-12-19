@@ -257,6 +257,39 @@ def spec_connections(spec, all_cids):
     return [c for c in all_cids if not scope or c in scope]
 
 
+DISK_CONTENT = {"images", "rootdir"}          # new disks of VMs / containers
+IMAGE_CONTENT = {"iso", "vztmpl", "import"}   # read-only templates and images
+
+
+def storage_warnings(spec, storages, names, all_cids):
+    """Configuration problems of a tenant's storages (German messages).
+
+    storages: storage entries of /cluster/resources with "connection"; names: cid -> name.
+    Disks of new instances need a storage with content images/rootdir among spec["storages"]:
+    the "images" storages are read-only (Datastore.Audit), Proxmox VE refuses disks there.
+    """
+    content = {}
+    for st in storages:
+        key = "%s/%s" % (st.get("connection"), st.get("storage"))
+        content.setdefault(key, set()).update(c for c in str(st.get("content") or "").split(",") if c)
+    has_disks = lambda entries: any(content.get(e, set()) & DISK_CONTENT for e in entries)  # noqa: E731
+    out = []
+    known = [c for c in spec_connections(spec, all_cids) if any(k.startswith(c + "/") for k in content)]
+    if spec.get("connections"):
+        for cid in known:
+            if not has_disks(e for e in spec.get("storages", []) if e.startswith(cid + "/")):
+                out.append("Kein Speicher für Disks auf „%s“ – Benutzer des Mandanten können dort keine Instanzen "
+                           "erstellen" % names.get(cid, cid))
+    elif known and not has_disks(spec.get("storages", [])):
+        out.append("Kein Speicher für Disks – Benutzer des Mandanten können keine Instanzen erstellen")
+    for entry in spec.get("images", []):
+        cont = content.get(entry)
+        if cont and cont & DISK_CONTENT and not cont & IMAGE_CONTENT and entry not in spec.get("storages", []):
+            out.append("„%s“ enthält keine Vorlagen oder ISO-Images, nur Disks – für Instanzen unter „Speicher für "
+                       "Disks und Backups“ eintragen" % entry.split("/", 1)[1])
+    return out
+
+
 # --------------------------------------------------------------------------
 # Tenant metadata
 # --------------------------------------------------------------------------
@@ -824,7 +857,10 @@ class Guard:
         membership = [{"tenant": tid, "role": role} for tid, role in snap.memberships(user)]
         role_of = {m["tenant"]: m["role"] for m in membership}
         visible = sorted(tenants) if operator else [m["tenant"] for m in membership]
-        cids = sorted(self.inv.connections())
+        conns = self.inv.connections()
+        cids = sorted(conns)
+        names = {cid: conn.name for cid, conn in conns.items()}
+        storages = self.inv.resources("storage") if operator else []
         out = []
         for tid in visible:
             spec = tenants[tid]
@@ -846,6 +882,7 @@ class Guard:
                     if state and not state.get("ok"):
                         issues.append("Synchronisation mit „%s“ fehlerhaft" % self.inv.connection(cid).name)
             entry["issues"] = issues
+            entry["warnings"] = storage_warnings(spec, storages, names, cids) if operator else []
             if operator or role_of.get(tid) == "admin":
                 entry["members"] = snap.members(tid)
             out.append(entry)

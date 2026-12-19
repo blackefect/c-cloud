@@ -170,6 +170,30 @@ check("tenant vlan acl", acl[("/c/px1/sdn/zones/localnetwork/vmbr0/100", "group:
 check("tenant viewer acl", acl[("/pool/kunde", "group:kunde-viewers", "CloudTenantViewer")] is True)
 for (path, _u, _r) in acl:
     S.map_path(path)  # all tenant paths must be valid SSO paths
+# Linux VLAN vmbr0.21 = VLAN tag 21 on vmbr0: its own leaf ACL, no access to the bridge itself
+vspec = T.normalize_spec({"id": "vl", "name": "VL", "bridges": ["px1/vmbr0/21"]}, known_cids={"px1"})
+vacl = T.expected_acls(vspec)
+check("linux vlan acl", vacl[("/c/px1/sdn/zones/localnetwork/vmbr0/21", "group:vl-admins", "PVESDNUser")] is False)
+check("linux vlan no bridge acl", not any(p == "/c/px1/sdn/zones/localnetwork/vmbr0" for (p, _u, _r) in vacl))
+
+# ---- tenant storage warnings (disks need a storage with images/rootdir among "storages")
+STORES = [
+    {"connection": "px1", "storage": "local", "content": "iso,backup,import,vztmpl"},
+    {"connection": "px1", "storage": "zfs-pool", "content": "rootdir,images"},
+    {"connection": "px2", "storage": "local-lvm", "content": "images,rootdir"},
+]
+NAMES = {"px1": "pve-dev", "px2": "pve"}
+bad = {"id": "t", "storages": ["px1/local"], "images": ["px1/zfs-pool"], "connections": ["px1"]}
+w = T.storage_warnings(bad, STORES, NAMES, ["px1", "px2"])
+check("warn no disk storage", any("Kein Speicher für Disks auf „pve-dev“" in x for x in w))
+check("warn disks-only image storage", any("„zfs-pool“" in x for x in w))
+good = {"id": "t", "storages": ["px1/local", "px1/zfs-pool"], "images": ["px1/local"], "connections": ["px1"]}
+check("no warnings", T.storage_warnings(good, STORES, NAMES, ["px1", "px2"]) == [])
+anyconn = {"id": "t", "storages": ["px2/local-lvm"], "images": [], "connections": []}
+check("all connections: one disk storage is enough", T.storage_warnings(anyconn, STORES, NAMES, ["px1", "px2"]) == [])
+check("all connections: none", T.storage_warnings({"id": "t", "storages": [], "connections": []}, STORES, NAMES, ["px1", "px2"])
+      == ["Kein Speicher für Disks – Benutzer des Mandanten können keine Instanzen erstellen"])
+check("no inventory data, no warning", T.storage_warnings(bad, [], NAMES, ["px1"]) == [])
 
 # ---- appliance: settings, certificate, configuration backup
 A.KDF_ITER = 1000  # fast tests

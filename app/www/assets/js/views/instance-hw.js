@@ -2,12 +2,14 @@
 
 import { h, mount, btn, card, createTable, menuButton, formDialog, confirmDialog, toastOk, alertBox, badge, icon, emptyState, createForm, toastError, infoDialog } from '../ui.js';
 import { api, errorText } from '../api.js';
-import { trackTask } from '../store.js';
+import { trackTask, myTenant } from '../store.js';
 import {
   fmtBytes, parsePropString, buildPropString, parseQemuNet, buildQemuNet, parseSize, volName, CPU_TYPES,
   decodeSshKeys, encodeSshKeys, isCidr4, isIp4, isCidr6, isIp6, parseSshKeys, validSshKey,
 } from '../util.js';
-import { bridgeOptions, storageOptions, isoOptions, sshKeysControl } from './common.js';
+import {
+  bridgeOptions, storageOptions, isoOptions, sshKeysControl, splitNetChoice, netChoice, isFixedVlan,
+} from './common.js';
 import { powerAction } from './guest-actions.js';
 
 const DISK_RE = /^(ide|sata|scsi|virtio)(\d+)$/;
@@ -269,10 +271,20 @@ export async function hardwareTab(el, inst) {
     if (r) done('Medium gewechselt');
   };
 
+  // Network of a NIC: "bridge" with an optional VLAN tag, or "bridge/tag" (Linux VLAN / VLAN of the tenant).
+  // Tenant members only choose among the networks released to their tenant.
+  const netFields = (net, half) => {
+    const choice = netChoice(net.bridge, net.tag);
+    return [
+      { name: 'bridge', label: 'Bridge / Netzwerk', type: 'select', options: () => bridgeOptions(node, choice), value: choice, required: true, half },
+      { name: 'tag', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, half: true, showIf: (v) => !myTenant() && !isFixedVlan(v.bridge) },
+    ];
+  };
+  const nicNet = (v) => splitNetChoice(v.bridge, v.tag);
+
   const qemuNetFields = (net = {}) => [
     { name: 'model', label: 'Modell', type: 'select', options: [['virtio', 'VirtIO (paravirtualisiert, empfohlen)'], ['e1000', 'Intel E1000'], ['e1000e', 'Intel E1000E'], ['rtl8139', 'Realtek RTL8139'], ['vmxnet3', 'VMware vmxnet3']], value: net.model || 'virtio' },
-    { name: 'bridge', label: 'Bridge / Netzwerk', type: 'select', options: () => bridgeOptions(node), value: net.bridge, required: true },
-    { name: 'tag', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, value: net.tag || '', half: true },
+    ...netFields(net, false),
     { name: 'rate', label: 'Bandbreitenlimit', type: 'number', min: 0, step: 0.1, suffix: 'MB/s', optional: true, value: net.rate || '', half: true },
     { name: 'macaddr', label: 'MAC-Adresse', placeholder: 'automatisch', optional: true, value: net.macaddr || '', pattern: MAC_RE, patternMsg: 'Format: AA:BB:CC:DD:EE:FF', half: true },
     { name: 'mtu', label: 'MTU', type: 'number', min: 1, max: 65520, optional: true, value: net.mtu || '', half: true, help: '1 = MTU der Bridge übernehmen' },
@@ -286,7 +298,7 @@ export async function hardwareTab(el, inst) {
       title: `Netzwerkkarte ${key}`, icon: 'network',
       fields: qemuNetFields(net),
       onSubmit: (v) => {
-        const o = { ...net, model: v.model, macaddr: v.macaddr || undefined, bridge: v.bridge, tag: v.tag || undefined, rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined, link_down: v.link_down ? 1 : undefined };
+        const o = { ...net, model: v.model, macaddr: v.macaddr || undefined, ...nicNet(v), rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined, link_down: v.link_down ? 1 : undefined };
         return put({ [key]: buildQemuNet(o) });
       },
     });
@@ -299,8 +311,7 @@ export async function hardwareTab(el, inst) {
     const ip6 = net.ip6 || '';
     return [
       { name: 'name', label: 'Name im Container', required: true, value: net.name || `eth${idx}`, half: true, pattern: /^[a-zA-Z0-9_.-]{1,15}$/ },
-      { name: 'bridge', label: 'Bridge / Netzwerk', type: 'select', options: () => bridgeOptions(node), value: net.bridge, required: true, half: true },
-      { name: 'tag', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, value: net.tag || '', half: true },
+      ...netFields(net, true),
       { name: 'hwaddr', label: 'MAC-Adresse', placeholder: 'automatisch', optional: true, value: net.hwaddr || '', pattern: MAC_RE, patternMsg: 'Format: AA:BB:CC:DD:EE:FF', half: true },
       { type: 'section', label: 'IPv4' },
       { name: 'v4', label: 'IPv4-Konfiguration', type: 'segmented', options: [['dhcp', 'DHCP'], ['static', 'Statisch'], ['none', 'Keine']], value: ip === 'dhcp' ? 'dhcp' : ip && ip !== 'manual' ? 'static' : (ip === '' && idx === 0 && !net.bridge ? 'dhcp' : 'none') },
@@ -317,7 +328,7 @@ export async function hardwareTab(el, inst) {
     ];
   };
   const buildLxcNet = (base0, v) => {
-    const o = { ...base0, name: v.name, bridge: v.bridge, tag: v.tag || undefined, hwaddr: v.hwaddr || undefined, rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined };
+    const o = { ...base0, name: v.name, ...nicNet(v), hwaddr: v.hwaddr || undefined, rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined };
     delete o.ip; delete o.gw; delete o.ip6; delete o.gw6;
     if (v.v4 === 'dhcp') o.ip = 'dhcp';
     if (v.v4 === 'static') { o.ip = v.ip; if (v.gw) o.gw = v.gw; }
@@ -421,7 +432,7 @@ export async function hardwareTab(el, inst) {
       title: 'Netzwerkkarte hinzufügen', icon: 'network',
       fields: qemuNetFields({}),
       submitText: 'Hinzufügen',
-      onSubmit: (v) => put({ [key]: buildQemuNet({ model: v.model, macaddr: v.macaddr || undefined, bridge: v.bridge, tag: v.tag || undefined, rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined, link_down: v.link_down ? 1 : undefined }) }),
+      onSubmit: (v) => put({ [key]: buildQemuNet({ model: v.model, macaddr: v.macaddr || undefined, ...nicNet(v), rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined, link_down: v.link_down ? 1 : undefined }) }),
     });
     if (r) done('Netzwerkkarte hinzugefügt');
   };

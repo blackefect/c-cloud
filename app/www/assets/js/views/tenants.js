@@ -10,6 +10,7 @@ import { api, cloud, cloudRequest, errorText, session, context, connectionName }
 import { resources, tenancy, loadTenancy, tenantById, tenantOfPool, TENANT_ROLES } from '../store.js';
 import { fmtBytes, fmtPct, fmtDate, guestName, guestUrl, sortBy } from '../util.js';
 import { guestMenuItems } from './guest-actions.js';
+import { hostInterfaces, linuxVlans, vlanLabel } from './common.js';
 
 const enc = encodeURIComponent;
 const GiB = 1024 ** 3;
@@ -92,23 +93,36 @@ async function loadNetworkOptions() {
   const d = await resources.load();
   const nodes = resources.nodes(d).filter((n) => n.status === 'online');
   const bridges = new Map();
-  await Promise.all(nodes.map((n) => api.get(`/nodes/${enc(n.node)}/network`, { type: 'any_bridge' }).then((list) => {
-    for (const i of list || []) {
+  const vlans = new Map();
+  await Promise.all(nodes.map((n) => hostInterfaces(n.node).then((list) => {
+    for (const i of list) {
       const key = `${n.connection}/${i.iface}`;
       if ((i.type === 'bridge' || i.type === 'OVSBridge') && !bridges.has(key)) {
-        bridges.set(key, withConn(n.connection, `${i.iface}${i.cidr ? ` – ${i.cidr}` : ''}${i['bridge_vlan_aware'] ? ' (VLAN-fähig)' : ''}${i.comments ? ` · ${String(i.comments).trim()}` : ''}`));
+        bridges.set(key, withConn(n.connection, `${i.iface}${i.cidr ? ` – ${i.cidr}` : ''}${Number(i.bridge_vlan_aware || 0) ? ' (VLAN-fähig)' : ''}${i.comments ? ` · ${String(i.comments).trim()}` : ''}`));
       }
     }
-  }).catch(() => {})));
+    // Linux VLANs (e.g. vmbr0.21): released to the tenant as VLAN tag on their bridge
+    for (const v of linuxVlans(list)) {
+      const key = `${n.connection}/${v.bridge}/${v.tag}`;
+      if (!vlans.has(key)) vlans.set(key, { ...v, hostNet: !!v.cidr && !v.vlanAware, label: withConn(n.connection, `${vlanLabel(v)}${v.cidr && !v.vlanAware ? ' · Host-Netz' : ''}`) });
+    }
+  })));
   const vnets = [];
   await Promise.all(context.list.map((c) => api.get('/cluster/sdn/vnets', null, { connection: c.id }).then((list) => {
     for (const v of list || []) vnets.push([`${c.id}/${v.zone}/${v.vnet}`, withConn(c.id, `${v.vnet} – Zone ${v.zone}${v.alias ? ` (${v.alias})` : ''}${v.tag ? `, Tag ${v.tag}` : ''}`)]);
   }).catch(() => {})));
   return {
     bridges: sortBy([...bridges.entries()], (x) => x[1]),
+    vlans: sortBy([...vlans.entries()], (x) => `${x[0].split('/').slice(0, 2).join('/')} ${String(x[1].tag).padStart(4, '0')}`)
+      .map(([key, v]) => ({ key, ...v })),
     vnets: sortBy(vnets, (v) => v[1]),
   };
 }
+
+/* Content types of a storage: disks/backups of the tenant vs. read-only templates and images */
+const CONTENT_LABEL = { images: 'Disk-Images', rootdir: 'Container', backup: 'Backups', iso: 'ISO', vztmpl: 'CT-Vorlagen', import: 'Import', snippets: 'Snippets' };
+const contentOf = (s) => String(s.content || '').split(',').filter(Boolean);
+const holdsDisks = (s) => contentOf(s).some((c) => c === 'images' || c === 'rootdir');
 
 function suggestRange() {
   const taken = tenancy.tenants.map((t) => t.vmid_range).filter(Boolean);
@@ -128,12 +142,23 @@ async function tenantDialog(existing) {
   const t = existing || { limits: {}, storages: [], images: [], bridges: [], vnets: [], connections: [], vmid_range: null };
   const d = await resources.load();
   const storages = sortBy([...new Map(resources.storages(d).map((s) => [`${s.connection}/${s.storage}`, s])).values()], (s) => `${s.storage} ${s.connection}`);
-  const storageOpts = storages.map((s) => [`${s.connection}/${s.storage}`, withConn(s.connection, `${s.storage} (${s.plugintype || s.type || 'Speicher'})${s.content ? ` – ${s.content}` : ''}`)]);
+  const skey = (s) => `${s.connection}/${s.storage}`;
+  const storageLabel = (s) => withConn(s.connection, `${s.storage} (${s.plugintype || s.type || 'Speicher'})${s.content ? ` – ${contentOf(s).map((c) => CONTENT_LABEL[c] || c).join(', ')}` : ''}`);
+  // offer each storage only where its content types fit (selected entries always stay visible)
+  const diskStorageOpts = storages
+    .filter((s) => holdsDisks(s) || contentOf(s).includes('backup') || (t.storages || []).includes(skey(s)))
+    .map((s) => [skey(s), storageLabel(s)]);
+  const imageStorageOpts = storages
+    .filter((s) => contentOf(s).some((c) => ['iso', 'vztmpl', 'import'].includes(c)) || (t.images || []).includes(skey(s)))
+    .map((s) => [skey(s), storageLabel(s)]);
+  const diskKeys = new Set(storages.filter(holdsDisks).map(skey));
   const net = await loadNetworkOptions();
   const plainBridges = (t.bridges || []).filter((b) => b.split('/').length === 2);
   const vlanBridges = (t.bridges || []).filter((b) => b.split('/').length === 3);
+  const vlanKeys = new Set(net.vlans.map((v) => v.key));
+  const linuxVlanSel = vlanBridges.filter((b) => vlanKeys.has(b));
   const singleConn = context.list.length === 1 ? context.list[0].id : null;
-  const vlanText = vlanBridges.map((b) => (singleConn && b.startsWith(`${singleConn}/`) ? b.slice(singleConn.length + 1) : b));
+  const vlanText = vlanBridges.filter((b) => !vlanKeys.has(b)).map((b) => (singleConn && b.startsWith(`${singleConn}/`) ? b.slice(singleConn.length + 1) : b));
   const defaultImages = isNew ? storages.filter((s) => /(^|,)(iso|vztmpl|import)(,|$)/.test(s.content || '')).map((s) => `${s.connection}/${s.storage}`) : (t.images || []);
   const parseVlans = (txt) => String(txt || '').split(/[\s,;]+/).filter(Boolean)
     .map((x) => (x.split('/').length === 2 && singleConn ? `${singleConn}/${x}` : x));
@@ -175,24 +200,30 @@ async function tenantDialog(existing) {
         help: 'Auf welchen Clustern/Hosts der Mandant Instanzen betreiben darf. Keine Auswahl = alle.',
       } : null,
       {
-        name: 'storages', label: 'Speicher für Disks und Backups', type: 'multiselect', optional: true, height: '150px', value: t.storages || [],
-        options: storageOpts,
-        help: 'Hier darf der Mandant Disks anlegen, Backups speichern und Images hochladen. Fremde Disks und Backups sieht er nicht.',
+        name: 'storages', label: 'Speicher für Disks und Backups', type: 'multiselect', required: diskKeys.size > 0, height: '150px', value: t.storages || [],
+        options: diskStorageOpts, emptyText: 'Keine Speicher für Disks oder Backups gefunden',
+        validate: (v) => (v.some((k) => diskKeys.has(k)) ? null : 'Mindestens einen Speicher mit „Disk-Images“ oder „Container“ wählen – sonst kann der Mandant keine Instanzen erstellen.'),
+        help: 'Hier legt der Mandant die Disks seiner Instanzen an (Inhalt „Disk-Images“ für VMs, „Container“ für Container), speichert Backups und lädt Images hoch. Fremde Disks und Backups sieht er nicht.',
       },
       {
         name: 'images', label: 'Vorlagen- und ISO-Speicher (nur lesen)', type: 'multiselect', optional: true, height: '120px', value: defaultImages,
-        options: storageOpts,
-        help: 'Container-Vorlagen, ISO-Images und Cloud-Images dieser Speicher kann der Mandant verwenden, aber dort keinen Platz belegen.',
+        options: imageStorageOpts, emptyText: 'Keine Speicher mit ISO-Images, Vorlagen oder Import gefunden',
+        help: 'Container-Vorlagen, ISO-Images und Cloud-Images dieser Speicher kann der Mandant verwenden, aber dort keinen Platz belegen. Disks lassen sich hier nicht anlegen.',
       },
       {
-        name: 'bridges', label: 'Netzwerke (Bridges, ohne VLAN-Tag)', type: 'multiselect', optional: true, height: '120px', value: plainBridges,
+        name: 'bridges', label: 'Bridges (ohne VLAN-Tag)', type: 'multiselect', optional: true, height: '120px', value: plainBridges,
         options: net.bridges, emptyText: 'Keine Bridges gefunden',
       },
+      net.vlans.length ? {
+        name: 'linuxVlans', label: 'Linux-VLANs', type: 'multiselect', optional: true, height: '160px', value: linuxVlanSel,
+        options: net.vlans.map((v) => [v.key, v.label]),
+        help: `VLAN-Schnittstellen der Hosts, z. B. ${net.vlans[0].iface}: Der Mandant wählt das VLAN beim Erstellen direkt als Netzwerk aus; seine Netzwerkkarten erhalten die Bridge ${net.vlans[0].bridge} mit diesem VLAN-Tag.${net.vlans.some((v) => v.hostNet) ? ' „Host-Netz“: Das VLAN trägt eine Adresse des Hosts und die Bridge ist nicht VLAN-fähig – eine Gast-Netzwerkkarte in diesem VLAN kann die Verbindung des Hosts stören.' : ''}`,
+      } : null,
       {
-        name: 'vlans', label: 'Einzelne VLANs auf Bridges', optional: true, value: vlanText.join(', '),
+        name: 'vlans', label: net.vlans.length ? 'Weitere VLANs auf Bridges' : 'Einzelne VLANs auf Bridges', optional: true, value: vlanText.join(', '),
         placeholder: singleConn ? 'z. B. vmbr0/100, vmbr0/101' : 'z. B. verbindung/vmbr0/100',
         validate: (v) => (parseVlans(v).every((x) => /^[a-z0-9-]+\/[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\/[1-9][0-9]{0,3}$/.test(x)) ? null : (singleConn ? 'Format: bridge/VLAN, z. B. vmbr0/100' : 'Format: verbindung/bridge/VLAN')),
-        help: 'Der Mandant darf Netzwerkkarten nur mit diesen VLAN-Tags an die Bridge hängen (Bridge muss VLAN-fähig sein).',
+        help: net.vlans.length ? 'VLAN-Tags ohne eigene Linux-VLAN-Schnittstelle auf dem Host.' : 'Der Mandant darf Netzwerkkarten nur mit diesen VLAN-Tags an die Bridge hängen.',
       },
       net.vnets.length
         ? { name: 'vnets', label: 'SDN-VNets', type: 'multiselect', optional: true, height: '120px', value: t.vnets || [], options: net.vnets }
@@ -211,7 +242,7 @@ async function tenantDialog(existing) {
         limits: { instances: v.instances || 0, cpu: v.cpu || 0, memory: v.memory || 0, disk: v.disk || 0 },
         storages: v.storages || [],
         images: v.images || [],
-        bridges: [...(v.bridges || []), ...parseVlans(v.vlans)],
+        bridges: [...new Set([...(v.bridges || []), ...(v.linuxVlans || []), ...parseVlans(v.vlans)])],
         vnets: v.vnets || [],
         connections: v.connections || [],
         vmid_range: v.useRange ? [v.rangeFrom, v.rangeTo] : null,
@@ -353,9 +384,9 @@ async function listPage(ctx) {
 }
 
 function statusIcon(t) {
-  return t.issues && t.issues.length
-    ? h('span', { title: `Einrichtung unvollständig: ${t.issues.join(', ')}` }, statusEl('', 'warn'))
-    : h('span', { title: 'Bereit' }, statusEl('', 'ok'));
+  if (t.issues && t.issues.length) return h('span', { title: `Einrichtung unvollständig: ${t.issues.join(', ')}` }, statusEl('', 'warn'));
+  if (t.warnings && t.warnings.length) return h('span', { title: t.warnings.join(' · ') }, statusEl('', 'warn'));
+  return h('span', { title: 'Bereit' }, statusEl('', 'ok'));
 }
 
 /* ------------------------------------------------------------------------
@@ -428,9 +459,15 @@ async function overviewTab(el, t, { operator, myRole, refresh }) {
       btn('Jetzt reparieren', { size: 'sm', icon: 'refresh', onClick: async () => { await repairTenant(t); const nt = await refresh(); overviewTab(el, nt, { operator, myRole, refresh }); } }),
     ]))
     : null;
+  // configuration problems, e.g. no storage on which the tenant can create disks
+  const warnings = operator && t.warnings && t.warnings.length
+    ? h('div', { class: 'mb-16' }, alertBox('warning', t.warnings.join(' · '), 'Konfiguration prüfen', [
+      btn('Mandant bearbeiten', { size: 'sm', icon: 'edit', onClick: async () => { if (await tenantDialog(t)) { const nt = await refresh(); overviewTab(el, nt, { operator, myRole, refresh }); } } }),
+    ]))
+    : null;
   const range = t.vmid_range ? `${t.vmid_range[0]} – ${t.vmid_range[1]}` : 'beliebig';
   const nets = [
-    ...(t.bridges || []).map((b) => { const [cid, br, vlan] = b.split('/'); return withConn(cid, vlan ? `${br} (VLAN ${vlan})` : br); }),
+    ...(t.bridges || []).map((b) => { const [cid, br, vlan] = b.split('/'); return withConn(cid, vlan ? `VLAN ${vlan} (${br})` : br); }),
     ...(t.vnets || []).map((v) => { const [cid, , vnet] = v.split('/'); return withConn(cid, `${vnet} (SDN)`); }),
   ];
   const details = kv([
@@ -457,6 +494,7 @@ async function overviewTab(el, t, { operator, myRole, refresh }) {
   }) : null;
   mount(el,
     issues,
+    warnings,
     h('div', { class: 'grid grid-4 mb-16' }, usageTiles(t)),
     h('div', { class: 'grid grid-2' },
       card({ title: 'Details', body: details }),

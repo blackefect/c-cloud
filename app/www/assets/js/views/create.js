@@ -13,6 +13,7 @@ import {
 } from '../util.js';
 import {
   bridgeOptions, storageList, storageOptions, contentList, isoOptions, poolOptions, nextId, sshKeysControl, vmidValidator,
+  splitNetChoice, netChoice, isFixedVlan, hostInterfaces, linuxVlans,
 } from './common.js';
 import { CLOUD_IMAGES, AGENT_SNIPPET, catalogByFile, osMonogram, parseCtTemplate } from './catalog.js';
 import { tenantRemaining } from './tenants.js';
@@ -123,6 +124,10 @@ export default async function createPage(ctx) {
   const isVm = () => st.kind === 'vm';
   const usesCloudInit = () => isVm() && (st.source === 'image' || (st.source === 'template' && st.templateInfo && st.templateInfo.hasCi));
   const usesIpConfig = () => !isVm() || usesCloudInit();
+  // network of the NIC: "bridge" (+ optional VLAN tag) or "bridge/tag" (Linux VLAN / VLAN of the tenant);
+  // tenant members only get the networks of their tenant, without free VLAN tags
+  const nicNet = () => splitNetChoice(st.bridge, mine ? undefined : st.vlan);
+  const netText = () => { const n = nicNet(); return `${n.bridge}${n.tag ? ` · VLAN ${n.tag}` : ''}`; };
   const memMiB = () => Math.round(Number(st.memory) * 1024);
   const snippetVolid = () => (st._snippet && st._snippet[st.node]) || null;
   const catalogItem = () => (st.image && st.image.catalog) || null;
@@ -258,7 +263,7 @@ export default async function createPage(ctx) {
       ['Image', sourceLabel() || h('span', { class: 'faint' }, 'nicht gewählt')],
       ['Host', st.node],
     ];
-    if (st.bridge) rows.push(['Netzwerk', `${st.bridge}${st.vlan ? ` · VLAN ${st.vlan}` : ''}`]);
+    if (st.bridge) rows.push(['Netzwerk', netText()]);
     if (usesIpConfig()) rows.push(['IPv4', st.v4 === 'dhcp' ? 'DHCP' : st.v4 === 'static' ? (st.ip || '–') : 'keine']);
     if (st.name) rows.push(['Name', st.name]);
     if (st.vmid) rows.push(['ID', String(st.vmid)]);
@@ -442,7 +447,7 @@ export default async function createPage(ctx) {
         st.disk = Math.max(Math.ceil(diskBytes / GiB), st.disk);
         st.flavor = 'custom';
         const net0 = cfg.net0 ? parseQemuNet(cfg.net0) : null;
-        if (net0 && !st.bridge) { st.bridge = net0.bridge || ''; st.vlan = net0.tag || ''; }
+        if (net0 && !st.bridge) { st.bridge = netChoice(net0.bridge, net0.tag); st.vlan = ''; }
         mount(info, kv([
           ['Boot-Disk', diskKey ? `${diskKey} · ${fmtBytes(diskBytes)}` : 'keine'],
           ['Cloud-Init', hasCi ? 'vorhanden – Benutzer, SSH-Schlüssel und IP können gesetzt werden' : 'nicht vorhanden'],
@@ -619,8 +624,14 @@ export default async function createPage(ctx) {
      Step 3: network
      ====================================================================== */
   async function stepNetwork() {
-    // Host bridges with their address, to show the subnet and suggest the gateway
-    const bridges = {};
+    // Host interfaces (bridges, Linux VLANs) with their address, to show the subnet and suggest the gateway
+    let ifaces = [];
+    const ifaceFor = (choice, tag) => {
+      const n = splitNetChoice(choice, mine ? undefined : tag);
+      if (!n.tag) return ifaces.find((i) => i.iface === n.bridge) || null;
+      const v = linuxVlans(ifaces).find((x) => x.bridge === n.bridge && String(x.tag) === n.tag);
+      return v ? ifaces.find((i) => i.iface === v.iface) || null : null;
+    };
     const ipv4Net = (cidr) => {
       const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/.exec(cidr || '');
       if (!m) return null;
@@ -630,8 +641,8 @@ export default async function createPage(ctx) {
       return `${[24, 16, 8, 0].map((sh) => (net >>> sh) & 255).join('.')}/${bits}`;
     };
     const bridgeHint = (v) => {
-      const b = bridges[v.bridge];
-      if (!b || !b.cidr || v.vlan) return null;
+      const b = ifaceFor(v.bridge, v.vlan);
+      if (!b || !b.cidr) return null;
       const net = ipv4Net(b.cidr);
       if (!net) return null;
       return h('p', { class: 'small muted' },
@@ -657,18 +668,19 @@ export default async function createPage(ctx) {
     ];
     const form = createForm([
       {
-        name: 'bridge', label: 'Netzwerk (Bridge / VNet)', type: 'select', required: true, options: () => bridgeOptions(st.node), half: true,
+        name: 'bridge', label: 'Netzwerk (Bridge / VLAN / VNet)', type: 'select', required: true, options: () => bridgeOptions(st.node, st.bridge), half: true,
         onLoad: (f) => { st.bridge = f.get('bridge'); updateSummary(); },
       },
-      { name: 'vlan', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, half: true },
+      // a Linux VLAN already fixes the tag; tenant members only use the networks of their tenant
+      { name: 'vlan', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, half: true, showIf: (v) => !mine && !isFixedVlan(v.bridge) },
       { name: 'firewall', type: 'checkbox', label: 'Firewall für diese Netzwerkkarte aktivieren', help: 'Regeln greifen erst, wenn die Firewall auch für die Instanz und im Datacenter aktiv ist.' },
       ...ipFields,
     ], st, {
       onChange: () => {
         Object.assign(st, form.getValues({ all: true }));
-        // switching to a static address: suggest the bridge's gateway
-        const b = bridges[st.bridge];
-        if (st.v4 === 'static' && prevV4 !== 'static' && !st.gw && !st.vlan && b && b.gateway && ipv4Net(b.cidr)) {
+        // switching to a static address: suggest the gateway of the bridge / Linux VLAN
+        const b = ifaceFor(st.bridge, st.vlan);
+        if (st.v4 === 'static' && prevV4 !== 'static' && !st.gw && b && b.gateway && ipv4Net(b.cidr)) {
           st.gw = b.gateway;
           form.set('gw', b.gateway);
         }
@@ -678,10 +690,10 @@ export default async function createPage(ctx) {
     });
     mount(panelBody, form.el);
     if (usesIpConfig()) {
-      api.get(`/nodes/${encodeURIComponent(st.node)}/network`, { type: 'any_bridge' }).then((list) => {
-        for (const b of list || []) bridges[b.iface] = b;
+      hostInterfaces(st.node).then((list) => {
+        ifaces = list;
         if (ctx.alive) form.refresh();
-      }).catch(() => {});
+      });
     }
     return { validate: () => { if (!form.validate()) return false; Object.assign(st, form.getValues()); return true; } };
   }
@@ -760,6 +772,8 @@ export default async function createPage(ctx) {
       const t = tenantOfPool(id);
       return [id, t ? (t.id === id ? `Mandant: ${t.name}` : `Mandant ${t.name}: ${id}`) : label];
     });
+    let noStorage = false;
+    const storageRequired = !(vm && st.source === 'template');
     const fields = [
       {
         name: 'vmid', label: 'ID', type: 'number', required: true, min: 100, half: true,
@@ -768,9 +782,14 @@ export default async function createPage(ctx) {
       },
       {
         name: 'storage', label: 'Speicher für Disks', type: 'select', half: true,
-        required: !(vm && st.source === 'template'),
-        empty: vm && st.source === 'template' ? 'Wie Vorlage' : undefined,
-        options: () => storageOptions(st.node, vm ? 'images' : 'rootdir'),
+        required: storageRequired,
+        empty: storageRequired ? undefined : 'Wie Vorlage',
+        // only storages on which the user may create disks (Datastore.AllocateSpace)
+        options: async () => {
+          const opts = await storageOptions(st.node, vm ? 'images' : 'rootdir');
+          noStorage = !opts.length;
+          return opts;
+        },
         onLoad: (f) => { st.storage = f.get('storage'); updateSummary(); },
       },
       mine
@@ -784,6 +803,13 @@ export default async function createPage(ctx) {
             updateSummary();
           },
         },
+      {
+        type: 'info', showIf: () => noStorage && storageRequired,
+        content: alertBox('warning', mine
+          ? `Ihrem Mandanten „${mine.tenant.name}“ ist auf ${st.node} kein Speicher für ${vm ? 'VM-Disks' : 'Container'} zugewiesen. Bitte wenden Sie sich an Ihren Administrator.`
+          : `Auf ${st.node} gibt es keinen Speicher für ${vm ? 'VM-Disks (Inhaltstyp „Disk-Image“)' : 'Container (Inhaltstyp „Container“)'}, auf dem Sie Disks anlegen dürfen.`,
+        'Kein Speicher verfügbar'),
+      },
       { name: 'tags', label: 'Tags', optional: true, placeholder: 'z. B. web, produktion', half: true, validate: (v) => (splitTags(v).every((t) => /^[a-z0-9_][a-z0-9_\-+.]*$/i.test(t)) ? null : 'Ungültiges Zeichen in einem Tag') },
       { name: 'description', label: 'Beschreibung / Notizen', type: 'textarea', rows: 2, optional: true },
       { type: 'section', label: 'Verhalten' },
@@ -834,7 +860,7 @@ export default async function createPage(ctx) {
       ['Host', st.node],
       ['Ressourcen', `${st.cores} vCPU · ${fmtGiB(st.memory)} RAM · ${st.disk} GiB Disk${vm ? '' : ` · ${st.swap} MiB Swap`}`],
       ['Speicher', st.storage || 'wie Vorlage'],
-      ['Netzwerk', `${st.bridge}${st.vlan ? ` · VLAN ${st.vlan}` : ''}${st.firewall ? ' · Firewall' : ''}`],
+      ['Netzwerk', `${netText()}${st.firewall ? ' · Firewall' : ''}`],
     ];
     if (usesIpConfig()) {
       rows.push(['IPv4', st.v4 === 'dhcp' ? 'DHCP' : st.v4 === 'static' ? `${st.ip}${st.gw ? ` · Gateway ${st.gw}` : ''}` : 'keine']);
@@ -934,7 +960,8 @@ export default async function createPage(ctx) {
     const node = st.node;
     const vmid = Number(st.vmid);
     const base = () => `/nodes/${enc(st.node)}/${vm ? 'qemu' : 'lxc'}/${vmid}`;
-    const nic = (model) => buildQemuNet({ model, bridge: st.bridge, tag: st.vlan || undefined, firewall: st.firewall ? 1 : undefined });
+    const net = nicNet();
+    const nic = (model) => buildQemuNet({ model, bridge: net.bridge, tag: net.tag, firewall: st.firewall ? 1 : undefined });
     let imageVolid = st.image ? st.image.volid : null;
     let ctTemplate = st.ct ? st.ct.volid : null;
 
@@ -1000,7 +1027,7 @@ export default async function createPage(ctx) {
           const p = { memory: memMiB(), cores: Number(st.cores), sockets: 1 };
           if (cfg.net0) {
             const n = parseQemuNet(cfg.net0);
-            n.bridge = st.bridge; n.tag = st.vlan || undefined; n.firewall = st.firewall ? 1 : undefined;
+            n.bridge = net.bridge; n.tag = net.tag; n.firewall = st.firewall ? 1 : undefined;
             p.net0 = buildQemuNet(n);
           } else {
             p.net0 = nic('virtio');
@@ -1057,10 +1084,10 @@ export default async function createPage(ctx) {
       plan.push({
         label: 'Container erstellen',
         run: async (setDetail) => {
-          const net = { name: 'eth0', bridge: st.bridge, tag: st.vlan || undefined, firewall: st.firewall ? 1 : undefined, ...ipconfig() };
+          const eth0 = { name: 'eth0', bridge: net.bridge, tag: net.tag, firewall: st.firewall ? 1 : undefined, ...ipconfig() };
           const p = {
             vmid, hostname: st.name, ostemplate: ctTemplate, memory: memMiB(), swap: Number(st.swap), cores: Number(st.cores),
-            rootfs: `${st.storage}:${st.disk}`, net0: buildPropString(net), unprivileged: st.unprivileged ? 1 : 0,
+            rootfs: `${st.storage}:${st.disk}`, net0: buildPropString(eth0), unprivileged: st.unprivileged ? 1 : 0,
             ...commonParams(),
           };
           if (st.nesting) p.features = 'nesting=1';

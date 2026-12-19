@@ -99,6 +99,18 @@ als `<cid>/<speicher>`, `<cid>/<bridge>[/<vlan>]`, `<cid>/<zone>/<vnet>` gespeic
 über alle Verbindungen. Da Mandanten-Benutzer keine Zugangsdaten für die Hosts haben, lassen
 sich die Limits nicht mehr über Port 8006 umgehen.
 
+* **Speicher**: Disks neuer Instanzen landen auf den „Speichern für Disks und Backups“ (Mitglied des
+  Pools → `CloudTenant` mit `Datastore.AllocateSpace`). Mindestens einer davon braucht den Inhaltstyp
+  `images` (VMs) bzw. `rootdir` (Container). „Vorlagen- und ISO-Speicher“ sind nur lesbar
+  (`CloudImageUser` = `Datastore.Audit`); dort lehnt Proxmox VE neue Disks ab. Der Dialog bietet
+  jeden Speicher nur in der passenden Liste an, die Übersicht warnt bei fehlendem Disk-Speicher,
+  und beim Erstellen erscheinen nur Speicher, auf denen der Benutzer Disks anlegen darf.
+* **Linux-VLANs**: Eine VLAN-Schnittstelle des Hosts wie `vmbr0.21` (Raw-Device `vmbr0` oder ein
+  Port von `vmbr0`) wird als `<cid>/vmbr0/21` freigegeben → ACL `PVESDNUser` auf
+  `/sdn/zones/localnetwork/vmbr0/21` ohne Vererbung. Mandanten-Benutzer wählen beim Erstellen das
+  VLAN direkt als Netzwerk; die Netzwerkkarte erhält `bridge=vmbr0,tag=21`. Freie VLAN-Tags können
+  sie nicht setzen. VLANs ohne Schnittstelle auf dem Host lassen sich weiterhin von Hand eintragen.
+
 ## Ersteinrichtung (nur beim ersten Start)
 
 1. Der Container erzeugt beim ersten Start ein selbst signiertes Zertifikat und einen
