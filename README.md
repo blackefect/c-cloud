@@ -1,65 +1,89 @@
 # PVE Cloud Appliance 2.0
 
-Zentrale Verwaltung für Proxmox-VE-Hosts und -Cluster, nach dem Vorbild der vCenter Server
-Appliance: eine eigene, kleine VM (bzw. ein Container auf Hosts ohne Hardware-Virtualisierung)
-mit Self-Service-Oberfläche, eigenem Single Sign-on, Inventar über mehrere Hosts/Cluster,
-Platzierungsempfehlung, Migration zwischen Hosts und Mandanten.
+Zentrale Verwaltung für Proxmox-VE-Hosts und -Cluster nach dem Vorbild der vCenter Server
+Appliance – als **Docker-Container**: Self-Service-Oberfläche, eigenes Single Sign-on mit 2FA,
+Inventar über mehrere Hosts/Cluster, Platzierungsempfehlung, Migration zwischen Hosts, Mandanten.
+
+Von außen wird **nur die IP-Adresse** vergeben – durch den Container-Host. Alle weiteren
+Einstellungen (Administrator, Name, Zertifikat, erster Proxmox-VE-Host) nimmt der
+**Einrichtungsassistent der Weboberfläche** beim ersten Start auf. Er läuft nur ein einziges Mal.
 
 ## Bereitstellen
 
-Auf einem Proxmox-VE-Host als root:
+### A) Auf einem Proxmox-VE-Host – Docker-Host wird mit angelegt
 
 ```sh
-deploy/deploy-appliance.sh --ip 172.20.40.252/24 --gw 172.20.40.1
+git clone git@github.com:blackefect/c-cloud.git && cd c-cloud
+deploy/create-docker-host.sh --ip 172.20.40.252/24 --gw 172.20.40.1
 ```
 
-Das Skript
+Das Skript legt einen unprivilegierten Debian-13-Container mit Docker an (768 MiB RAM, 8 GiB,
+`nesting`/`keyctl`), überträgt den Code, baut das Image und startet die Appliance. Die Adresse des
+Containers ist die Adresse der Appliance. Optionen: `--help`.
 
-1. wählt automatisch den Gasttyp: **VM** (Debian 13 Cloud-Image, 1 GiB RAM), wenn der Host
-   KVM hat, sonst einen **unprivilegierten Container** (Debian 13, 512 MiB),
-2. installiert die Appliance im Gast (`/opt/pve-cloud`, Dienst `pve-cloud`, Port 443),
-3. trägt den Host mit einem einmaligen, nach einer Stunde ablaufenden API-Token automatisch im
-   Inventar ein (die Appliance legt dabei ihr eigenes Dienstkonto `appliance@pvecloud` an; das
-   Einmal-Token wird danach gelöscht),
-4. gibt Adresse, Zertifikats-Fingerabdruck und den **Einrichtungscode** aus.
+### B) Auf einem vorhandenen Docker-Host
 
-Beim ersten Aufruf von `https://<adresse>/` legen Sie mit dem Einrichtungscode den ersten
-Administrator an. Optionen: `deploy/deploy-appliance.sh --help`.
+Voraussetzungen: Docker mit Compose (Debian: `apt install docker.io docker-cli docker-buildx docker-compose`).
 
-Aktualisieren: `deploy/deploy-appliance.sh --update <vmid>` auf dem Host, auf dem die Appliance läuft.
+```sh
+git clone git@github.com:blackefect/c-cloud.git && cd c-cloud
+./deploy.sh
+```
 
-### Direkt aus GitHub bereitstellen
+oder ohne Klon direkt aus dem privaten Repository (Fine-grained Token mit „Contents: Read-only“
+für nur dieses Repository, abgelegt mit `install -m 0600 /dev/stdin /root/.github-token`):
 
-`deploy.sh` im Hauptverzeichnis lädt den Code aus GitHub und ruft `deploy/deploy-appliance.sh`
-mit denselben Optionen auf. Für das private Repository braucht der Proxmox-VE-Host einen
-Lesezugang, wahlweise
+```sh
+curl -fsSL -H "Authorization: Bearer $(cat /root/.github-token)" \
+  https://raw.githubusercontent.com/blackefect/c-cloud/main/deploy.sh \
+  | bash -s -- --token-file /root/.github-token
+```
 
-* ein **Fine-grained Personal Access Token** (GitHub → Settings → Developer settings → Fine-grained
-  tokens; nur dieses Repository, Berechtigung „Contents: Read-only“), abgelegt als root mit
-  `install -m 0600 /dev/stdin /root/.github-token` (Token einfügen, dann Strg+D):
+`deploy.sh` baut das Image `pve-cloud-appliance:<version>`, legt `/opt/pve-cloud/docker-compose.yml`
+und `.env` an und startet den Container `pve-cloud` (HTTPS auf Port 443, HTTP 80 leitet auf HTTPS
+um, Daten im Volume `pve-cloud-data`). Nur eine bestimmte Adresse des Docker-Hosts verwenden:
+`--bind 172.20.40.252`; andere Ports: `--https-port`, `--http-port`. Am Ende zeigt es Adresse,
+Zertifikats-Fingerabdruck und den Einrichtungscode.
 
-  ```sh
-  curl -fsSL -H "Authorization: Bearer $(cat /root/.github-token)" \
-    https://raw.githubusercontent.com/blackefect/c-cloud/main/deploy.sh \
-    | bash -s -- --token-file /root/.github-token --ip 172.20.40.252/24 --gw 172.20.40.1
-  ```
+Ohne Skript geht es auch von Hand:
 
-* oder einen **Deploy Key** (Repository → Settings → Deploy keys, nur lesen):
+```sh
+docker build -t pve-cloud-appliance .
+docker run -d --name pve-cloud --restart unless-stopped -p 443:8443 -p 80:8080 \
+  -v pve-cloud-data:/data --read-only --tmpfs /tmp --cap-drop ALL \
+  --security-opt no-new-privileges pve-cloud-appliance
+docker logs pve-cloud          # Einrichtungscode
+```
 
-  ```sh
-  apt install git
-  git clone git@github.com:blackefect/c-cloud.git && cd c-cloud
-  ./deploy.sh --ip 172.20.40.252/24 --gw 172.20.40.1
-  ```
+## Ersteinrichtung
 
-Aktualisieren geht auf beiden Wegen mit `--update <vmid>` statt `--ip …`.
+1. `https://<IP-Adresse>/` öffnen und das selbst signierte Zertifikat bestätigen.
+2. **Einrichtungscode** eingeben (`docker logs pve-cloud`; er schützt die frische Appliance davor,
+   dass jemand anderes im Netz sie zuerst einrichtet) und den ersten Administrator anlegen –
+   oder **„Aus Sicherung wiederherstellen“** wählen.
+3. Der Assistent fragt nacheinander ab: Name der Appliance · Adressen und Zertifikat (selbst
+   signiert für die angegebenen Namen/IPs oder eigenes Zertifikat) · ersten Proxmox-VE-Host oder
+   -Cluster (kann übersprungen werden) · Abschluss.
+
+Danach erscheint der Assistent nicht mehr; alle Einstellungen lassen sich unter **Appliance** und
+**Hosts & Cluster** ändern.
+
+## Aktualisieren
+
+```sh
+cd c-cloud && git pull && ./deploy.sh --update
+```
+
+Das Image wird neu gebaut und der Container neu erstellt; Volume, Benutzer, Hosts und Einstellungen
+bleiben erhalten, die Ersteinrichtung läuft nicht erneut.
 
 ## Weitere Hosts und Cluster
 
 Oberfläche → **Hosts & Cluster → Host hinzufügen**: Adresse, Zertifikat prüfen, mit `root@pam`
 (Passwort, ggf. 2FA) oder einem API-Token anmelden. Das Passwort wird nur für die Einrichtung
 verwendet und nicht gespeichert. Ohne Passwort-Eingabe: auf dem Host `deploy/register-host.sh`
-ausführen und das ausgegebene Token verwenden.
+ausführen und das ausgegebene Token verwenden. Der Docker-Host muss die Hosts auf Port 8006
+erreichen.
 
 Ein Cluster wird als **eine** Verbindung eingetragen; die Appliance kennt alle Knoten und weicht
 automatisch auf einen anderen Knoten aus, wenn einer ausfällt. Jeder Host bzw. Cluster kann nur von
@@ -75,31 +99,29 @@ einer Appliance verwaltet werden (Kennzeichnung am Dienstkonto, Übernahme ist a
   (Realm `pvecloud`, Gruppen `sso-*`) und arbeitet dort mit einem Token pro Benutzer. Proxmox VE
   setzt die Berechtigungen also selbst durch, auch für Konsolen.
 
-## Hochverfügbarkeit und Sicherung der Appliance
+## Sicherung
 
-Oberfläche → **Appliance**:
+* Oberfläche → **Appliance → Sicherung herunterladen**: verschlüsselte Datei (`.pvecbak`) mit der
+  kompletten Konfiguration. Wiederherstellen: neuen Container mit leerem Volume starten und im
+  Einrichtungsassistenten „Aus Sicherung wiederherstellen“ wählen.
+* Zusätzlich das Docker-Volume `pve-cloud-data` bzw. den Docker-Host sichern (z. B. per
+  Proxmox-Backup, wenn er ein Proxmox-Gast ist).
 
-* **HA** (nur im Cluster): PVE-HA-Ressource für die Appliance; bei lokalem ZFS zusätzlich
-  Replikation auf die anderen Knoten. Auf einem Einzelhost nicht verfügbar.
-* **Sicherung**: täglicher vzdump-Auftrag für die Appliance.
+Die Instanzen laufen unabhängig von der Appliance weiter; fällt sie aus, sind die Hosts weiter über
+ihre eigene Oberfläche (Port 8006) erreichbar.
 
-Die Instanzen selbst laufen unabhängig von der Appliance weiter; fällt die Appliance aus, sind die
-Hosts weiter über ihre eigene Oberfläche (Port 8006) erreichbar.
+## Betrieb
 
-## Dateien im Gast
-
-| Pfad | Inhalt |
+| | |
 | --- | --- |
-| `/opt/pve-cloud/` | Programm (Python 3, nur Standardbibliothek) |
-| `/etc/pve-cloud/config.json` | Einstellungen (Port, Marke, Größen, `tls_san`) |
-| `/etc/pve-cloud/tls/` | Zertifikat `cert.pem` / `key.pem` (eigenes Zertifikat einfach ersetzen) |
-| `/var/lib/pve-cloud/` | Zustand: SSO, Verbindungen, Geheimnisse (0600), Mandanten, SSH-Schlüssel |
-
-Protokoll: `journalctl -u pve-cloud`. Für eine vollständige Sicherung genügt der Gast-Backup bzw.
-`/var/lib/pve-cloud` und `/etc/pve-cloud`.
+| Container | `pve-cloud`, Image `pve-cloud-appliance:<version>` (Alpine, Python 3.13, ~50 MB) |
+| Daten | Volume `pve-cloud-data` → `/data` |
+| Ports | 443 → 8443 (HTTPS), 80 → 8080 (Weiterleitung) |
+| Protokoll | `docker logs pve-cloud` |
+| Steuerung | `cd /opt/pve-cloud && docker compose restart \| down \| up -d` |
+| Sicherheit | UID 10001, schreibgeschützt, keine Capabilities, `no-new-privileges`, Healthcheck |
 
 ## Entwicklung
 
 * `python3 -I tests/run.py` – Unit-Tests
-* `deploy/build-bundle.sh` – baut `dist/pve-cloud-appliance-<version>.tar.gz`
 * Architektur: `ARCHITEKTUR.md`

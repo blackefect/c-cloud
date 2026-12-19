@@ -1,0 +1,32 @@
+# PVE Cloud Appliance – wird von deploy.sh nach /opt/pve-cloud kopiert.
+# Netzwerk: die Appliance nutzt die IP-Adresse des Docker-Hosts (Ports 443 und 80).
+# Auf einen bestimmten Host-Adresse beschränken: in .env z. B. PVE_CLOUD_HTTPS=172.20.40.252:443
+name: pve-cloud
+services:
+  pve-cloud:
+    image: pve-cloud-appliance:${PVE_CLOUD_TAG:-latest}
+    container_name: pve-cloud
+    hostname: ${PVE_CLOUD_HOSTNAME:-pve-cloud}
+    restart: unless-stopped
+    ports:
+      - "${PVE_CLOUD_HTTPS:-443}:8443"
+      - "${PVE_CLOUD_HTTP:-80}:8080"
+    environment:
+      PVE_CLOUD_PUBLIC_PORT: ${PVE_CLOUD_PUBLIC_PORT:-443}
+      TZ: ${TZ:-Europe/Berlin}
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  data:
+    name: pve-cloud-data

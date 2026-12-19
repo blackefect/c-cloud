@@ -1,7 +1,7 @@
 // Login of the appliance (own single sign-on): password, TOTP / recovery code, first-run setup
 
-import { h, mount, icon, btn, alertBox } from '../ui.js';
-import { login, loginTfa, setupAppliance, errorText } from '../api.js';
+import { h, mount, icon, btn, alertBox, segmented, loading } from '../ui.js';
+import { login, loginTfa, setupAppliance, restoreAppliance, errorText } from '../api.js';
 import { appConfig } from '../store.js';
 
 const STORE_KEY = 'pvecloud-login';
@@ -19,7 +19,7 @@ function aside() {
         feature('users', 'Single Sign-on & Mandanten'),
         feature('lock', 'Zwei-Faktor-Anmeldung'),
         feature('terminal', 'Konsole direkt im Browser'),
-        feature('shield', 'Hochverfügbare Appliance'))),
+        feature('package', 'Läuft als Docker-Container'))),
     h('div', { class: 'login-foot' }, appConfig.hostname ? `Appliance ${appConfig.hostname} · ` : '', `${appConfig.brand} ${appConfig.version || ''}`));
 }
 
@@ -47,42 +47,97 @@ export function renderLogin(app, { message, onSuccess }) {
     h('span', { class: 'faint' }, 'Single Sign-on der Appliance'));
 
   /* ---------------- first start ---------------- */
-  const showSetup = () => {
+  const codeHelp = h('span', null, 'Steht beim ersten Start im Protokoll des Containers: ', h('code', null, 'docker logs pve-cloud'), '.');
+  const showSetup = (mode = 'new') => {
     const err = errorArea();
     const code = input('setup-code', { autocomplete: 'off', placeholder: 'XXXX-XXXX-XXXX-XXXX', maxlength: 40 });
-    const user = input('setup-user', { autocomplete: 'username', value: 'admin' });
-    const pass = input('setup-pass', { type: 'password', autocomplete: 'new-password' });
-    const pass2 = input('setup-pass2', { type: 'password', autocomplete: 'new-password' });
-    const submit = btn('Appliance einrichten', { kind: 'primary', size: 'lg', className: 'btn-block', type: 'submit' });
-    const form = h('form', { class: 'form', novalidate: true },
-      labelled('setup-code', 'Einrichtungscode', code, 'Steht in der Ausgabe des Bereitstellungsskripts bzw. in /var/lib/pve-cloud/setup-code auf der Appliance.'),
-      labelled('setup-user', 'Benutzername des ersten Administrators', user),
-      labelled('setup-pass', 'Passwort (mind. 8 Zeichen)', pass),
-      labelled('setup-pass2', 'Passwort wiederholen', pass2),
-      h('div', { class: 'field' }, submit));
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const name = user.value.trim().toLowerCase();
-      if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(name)) { err.show('Benutzername: Kleinbuchstaben, Ziffern, Punkt, Unterstrich und Bindestrich.'); return; }
-      if (pass.value.length < 8) { err.show('Das Passwort muss mindestens 8 Zeichen lang sein.'); return; }
-      if (pass.value !== pass2.value) { err.show('Die Passwörter stimmen nicht überein.'); return; }
-      submit.classList.add('busy');
-      err.hide();
-      try {
-        await setupAppliance(code.value.trim(), name, pass.value);
-        localStorage.setItem(STORE_KEY, JSON.stringify({ username: name }));
-        appConfig.setup = false;
-        onSuccess({ firstRun: true });
-      } catch (ex) {
-        err.show(errorText(ex));
-      } finally {
-        submit.classList.remove('busy');
-      }
-    });
+    const tabs = h('div', { class: 'mb-16' }, segmented([['new', 'Neu einrichten'], ['restore', 'Aus Sicherung wiederherstellen']], mode, (v) => showSetup(v)));
+    let form;
+    if (mode === 'new') {
+      const user = input('setup-user', { autocomplete: 'username', value: 'admin' });
+      const first = input('setup-first', { autocomplete: 'given-name' });
+      const last = input('setup-last', { autocomplete: 'family-name' });
+      const mail = input('setup-mail', { type: 'email', autocomplete: 'email' });
+      const pass = input('setup-pass', { type: 'password', autocomplete: 'new-password' });
+      const pass2 = input('setup-pass2', { type: 'password', autocomplete: 'new-password' });
+      const submit = btn('Weiter', { kind: 'primary', size: 'lg', className: 'btn-block', type: 'submit' });
+      form = h('form', { class: 'form', novalidate: true },
+        labelled('setup-code', 'Einrichtungscode', code, codeHelp),
+        labelled('setup-user', 'Benutzername des ersten Administrators', user),
+        labelled('setup-first', 'Vorname (optional)', first),
+        labelled('setup-last', 'Nachname (optional)', last),
+        labelled('setup-mail', 'E-Mail (optional)', mail),
+        labelled('setup-pass', 'Passwort (mind. 8 Zeichen)', pass),
+        labelled('setup-pass2', 'Passwort wiederholen', pass2),
+        h('div', { class: 'field' }, submit));
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const name = user.value.trim().toLowerCase();
+        if (!code.value.trim()) { err.show('Bitte den Einrichtungscode eingeben.'); return; }
+        if (!/^[a-z0-9][a-z0-9._-]{0,62}$/.test(name)) { err.show('Benutzername: Kleinbuchstaben, Ziffern, Punkt, Unterstrich und Bindestrich.'); return; }
+        if (pass.value.length < 8) { err.show('Das Passwort muss mindestens 8 Zeichen lang sein.'); return; }
+        if (pass.value !== pass2.value) { err.show('Die Passwörter stimmen nicht überein.'); return; }
+        submit.classList.add('busy');
+        err.hide();
+        try {
+          await setupAppliance(code.value.trim(), name, pass.value,
+            { firstname: first.value.trim(), lastname: last.value.trim(), email: mail.value.trim() });
+          localStorage.setItem(STORE_KEY, JSON.stringify({ username: name }));
+          appConfig.setup = 'pending';
+          onSuccess({ firstRun: true });
+        } catch (ex) {
+          err.show(errorText(ex));
+        } finally {
+          submit.classList.remove('busy');
+        }
+      });
+    } else {
+      const file = h('input', { class: 'input', id: 'setup-file', type: 'file', accept: '.pvecbak,application/octet-stream' });
+      const pass = input('setup-pass', { type: 'password', autocomplete: 'off' });
+      const submit = btn('Wiederherstellen', { kind: 'primary', size: 'lg', className: 'btn-block', type: 'submit' });
+      form = h('form', { class: 'form', novalidate: true },
+        labelled('setup-code', 'Einrichtungscode', code, codeHelp),
+        labelled('setup-file', 'Sicherungsdatei (.pvecbak)', file, 'Erstellt auf der bisherigen Appliance unter „Appliance → Konfigurationssicherung“.'),
+        labelled('setup-pass', 'Kennwort der Sicherung', pass),
+        h('div', { class: 'field' }, submit));
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const f = file.files && file.files[0];
+        if (!code.value.trim()) { err.show('Bitte den Einrichtungscode eingeben.'); return; }
+        if (!f) { err.show('Bitte die Sicherungsdatei auswählen.'); return; }
+        if (f.size > 8 * 1024 * 1024) { err.show('Die Datei ist zu groß für eine Konfigurationssicherung.'); return; }
+        submit.classList.add('busy');
+        err.hide();
+        try {
+          const data = await new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(String(r.result).split(',', 2)[1] || '');
+            r.onerror = () => reject(new Error('Die Datei kann nicht gelesen werden.'));
+            r.readAsDataURL(f);
+          });
+          const res = await restoreAppliance(code.value.trim(), pass.value, data);
+          mount(main,
+            h('h2', null, 'Konfiguration wiederhergestellt'),
+            alertBox('success', `Die Konfiguration von „${res.hostname || 'Appliance'}“ wurde übernommen. Die Appliance startet neu; anschließend melden Sie sich mit den bisherigen Zugangsdaten an.`),
+            loading('Appliance startet neu …'));
+          await new Promise((r) => setTimeout(r, 2500));
+          for (let i = 0; i < 30; i += 1) {
+            try { const x = await fetch('/cloud/config.json', { cache: 'no-store' }); if (x.ok) break; } catch { /* restarting */ }
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+          location.reload();
+        } catch (ex) {
+          err.show(errorText(ex));
+          submit.classList.remove('busy');
+        }
+      });
+    }
     mount(main,
       h('h2', null, 'Willkommen'),
-      h('p', { class: 'lead' }, 'Die Appliance ist noch nicht eingerichtet. Legen Sie den ersten Administrator des Single Sign-on an.'),
-      err, form, meta());
+      h('p', { class: 'lead' }, mode === 'new'
+        ? 'Die Appliance startet zum ersten Mal. Legen Sie zuerst den Administrator an; danach führt Sie der Assistent durch die übrigen Einstellungen.'
+        : 'Übernehmen Sie die komplette Konfiguration einer bisherigen Appliance: Benutzer, Hosts, Mandanten und Einstellungen.'),
+      tabs, err, form, meta());
     code.focus();
   };
 
@@ -171,5 +226,5 @@ export function renderLogin(app, { message, onSuccess }) {
     render();
   };
 
-  if (appConfig.setup) showSetup(); else showPasswordStep(message);
+  if (appConfig.setup === 'code' || appConfig.setup === true) showSetup(); else showPasswordStep(message);
 }

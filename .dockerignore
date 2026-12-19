@@ -1,0 +1,9 @@
+.git
+dist
+tests
+deploy
+**/__pycache__
+*.pyc
+*.md
+docker-compose.yml
+deploy.sh

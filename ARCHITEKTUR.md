@@ -1,11 +1,12 @@
 # PVE Cloud Appliance – Architektur (Version 2)
 
-Die Konsole läuft nicht mehr auf einem Proxmox-Host, sondern als eigene **Appliance** (VM oder
-LXC-Container) und verwaltet von dort beliebig viele Proxmox-VE-Hosts und -Cluster – nach dem
-Vorbild von VMware vCenter (VCSA).
+Die Konsole läuft als eigene **Appliance in einem Docker-Container** und verwaltet von dort
+beliebig viele Proxmox-VE-Hosts und -Cluster – nach dem Vorbild von VMware vCenter (VCSA).
+Von außen wird nur die IP-Adresse vorgegeben (die des Docker-Hosts); alle weiteren Einstellungen
+erfolgen beim ersten Start im Einrichtungsassistenten der Weboberfläche.
 
 ```
- Browser ──HTTPS:443──▶ PVE Cloud Appliance (Gast auf einem der Hosts)
+ Browser ──HTTPS:443──▶ Docker-Host ──▶ Container „pve-cloud“ (Port 8443, Volume /data)
                           ├─ SSO: eigene Benutzer, Gruppen, Rollen, Berechtigungen, TOTP
                           ├─ Inventar: Verbindungen (Cluster / Einzelhost), Cache, Platzierung
                           ├─ API-Gateway /api2/json/* ──▶ Host-API mit Token des Benutzers
@@ -17,15 +18,16 @@ Vorbild von VMware vCenter (VCSA).
 
 | vCenter | PVE Cloud Appliance |
 |---|---|
-| vCenter Server Appliance | PVE Cloud Appliance (VM, auf Hosts ohne KVM LXC) |
-| vSphere SSO-Domäne | SSO der Appliance (`/var/lib/pve-cloud/sso.json`) |
+| vCenter Server Appliance | PVE Cloud Appliance (Docker-Container) |
+| vSphere SSO-Domäne | SSO der Appliance (`/data/sso.json`) |
 | Rechenzentrum | Inventar-Wurzel „Rechenzentrum“ |
 | Cluster / Host hinzufügen | Verbindung: ein PVE-Cluster oder ein Einzelhost |
 | vpxuser | Dienstkonto `appliance@pvecloud` mit Token `!svc` je Verbindung |
 | Berechtigung auf Objekt | SSO-ACL auf Inventarpfad, wird als PVE-ACL synchronisiert |
 | DRS (Erstplatzierung) | Platzierungsempfehlung beim Erstellen |
 | vMotion zwischen vCentern/Hosts | Migration im Cluster bzw. `remote_migrate` zwischen Verbindungen |
-| vCenter HA | PVE-HA-Ressource für den Appliance-Gast (nur im Cluster) |
+| Stage-2-Setup der VCSA | Einrichtungsassistent beim ersten Start |
+| Datei-basierte Sicherung der VCSA | verschlüsselte Konfigurationssicherung (Seite „Appliance“) |
 | VAMI (Port 5480) | Seite „Appliance“ |
 
 ## Anmeldung und Rechte
@@ -97,13 +99,29 @@ als `<cid>/<speicher>`, `<cid>/<bridge>[/<vlan>]`, `<cid>/<zone>/<vnet>` gespeic
 über alle Verbindungen. Da Mandanten-Benutzer keine Zugangsdaten für die Hosts haben, lassen
 sich die Limits nicht mehr über Port 8006 umgehen.
 
-## Hochverfügbarkeit der Appliance
+## Ersteinrichtung (nur beim ersten Start)
 
-Die Appliance kennt ihren eigenen Gast (`/etc/pve-cloud/appliance.json`, abgeglichen über die
-MAC-Adresse). Läuft sie in einem Cluster mit mindestens zwei Knoten, kann sie sich als
-HA-Ressource eintragen (`/cluster/ha/resources`). Voraussetzung ist gemeinsamer Speicher oder
-ZFS mit Replikation (die Seite richtet Replikationsjobs zu den anderen Knoten ein). Auf einem
-Einzelhost steht HA nicht zur Verfügung; dort sichert ein Backup-Job den Appliance-Gast.
+1. Der Container erzeugt beim ersten Start ein selbst signiertes Zertifikat und einen
+   Einrichtungscode; der Code steht im Container-Protokoll (`docker logs pve-cloud`) und in
+   `/data/setup-code`. Ohne Code kann niemand im Netz die frische Appliance übernehmen.
+2. Im Browser: Code + erster Administrator (`POST /cloud/setup`) – oder stattdessen
+   Wiederherstellung aus einer Sicherung (`POST /cloud/setup/restore`, danach Neustart des
+   Prozesses mit der übernommenen Konfiguration).
+3. Angemeldet führt der Assistent durch Name, Adressen/Zertifikat und den ersten Host bzw.
+   Cluster; `POST /cloud/setup/complete` speichert alles und markiert die Einrichtung in
+   `/data/settings.json` als abgeschlossen. Danach erscheint der Assistent nie wieder – auch nicht
+   nach Neustarts oder Updates, solange das Volume erhalten bleibt.
+
+## Betrieb und Sicherung
+
+* Image: `python:3.13-alpine` + openssl + tini, Prozess als UID 10001, schreibgeschütztes
+  Dateisystem, keine Capabilities, `no-new-privileges`, Healthcheck.
+* Ports im Container: 8443 (HTTPS) und 8080 (HTTP → HTTPS); der Docker-Host veröffentlicht sie
+  als 443/80 auf seiner Adresse.
+* Konfigurationssicherung: alle Zustandsdateien, verschlüsselt mit AES-256-CBC und
+  authentifiziert mit HMAC-SHA256 (Schlüssel per PBKDF2-SHA256, 600 000 Runden, aus dem Kennwort).
+* Ausfallsicherheit: Restart-Policy des Containers; läuft der Docker-Host als Proxmox-Gast, kann
+  dieser über Proxmox-HA/Backup abgesichert werden.
 
 ## Migration
 
@@ -112,26 +130,28 @@ Einzelhost steht HA nicht zur Verfügung; dort sichert ein Backup-Job den Applia
   verlangt `Sys.Incoming` auf `/`; dafür nutzt die Appliance ihr Dienstkonto, nachdem sie geprüft
   hat, dass der Benutzer am Ziel `VM.Allocate` hat (auf `/vms` oder dem Ziel-Pool).
 
-## Dateien in der Appliance
+## Dateien im Container
 
 ```
-/opt/pve-cloud/                 Programm (server.py, Module, www/)
-/etc/pve-cloud/config.json      Einstellungen (Port 443, Marke, Limits der Anmeldung …)
-/etc/pve-cloud/appliance.json   eigener Gast (vmid, Typ, Host bei der Bereitstellung)
-/etc/pve-cloud/tls/             Zertifikat der Appliance (selbst signiert oder eigenes)
-/var/lib/pve-cloud/sso.json         Benutzer, Gruppen, Rollen, Berechtigungen
-/var/lib/pve-cloud/connections.json Verbindungen, Endpunkte, Fingerabdrücke
-/var/lib/pve-cloud/secrets.json     Token-Geheimnisse (0600)
-/var/lib/pve-cloud/session.key      Schlüssel für Sitzungen (0600)
-/var/lib/pve-cloud/tenants.json, ssh-keys.json
+/app/                  Programm (server.py, Module, www/)
+/data/                 Docker-Volume pve-cloud-data – alles, was die Appliance weiß:
+  settings.json        Name, Adressen, Status der Ersteinrichtung
+  sso.json             Benutzer, Gruppen, Rollen, Berechtigungen
+  connections.json     Verbindungen, Endpunkte, Fingerabdrücke
+  secrets.json         Token-Geheimnisse (0600)
+  session.key          Schlüssel für Sitzungen (0600), instance.key: Kennung der Appliance
+  tenants.json, ssh-keys.json
+  tls/cert.pem, key.pem  Zertifikat (über die Oberfläche änderbar)
+  config.json          optionale Einstellungen für Fortgeschrittene (Größen, Anmeldelimits …)
 ```
 
-## Quellbaum (auf dem Bereitstellungs-Host)
+## Quellbaum
 
 ```
-/opt/pve-cloud-appliance/
-├── app/           Inhalt von /opt/pve-cloud in der Appliance
-├── deploy/        deploy-appliance.sh, register-host.sh, Systemd-Unit
-├── tests/         Unit-Tests (python3 -I tests/run.py)
-└── dist/          gebautes Paket pve-cloud-appliance-<version>.tar.gz
+├── app/                         Programm (wird ins Image kopiert)
+├── Dockerfile, docker-compose.yml
+├── deploy.sh                    Image bauen und Container starten/aktualisieren (Docker-Host)
+├── deploy/create-docker-host.sh Docker-Host als LXC auf einem Proxmox-VE-Host anlegen
+├── deploy/register-host.sh      Einmal-Token zum Hinzufügen eines Hosts ohne Passwort
+└── tests/                       Unit-Tests (python3 -I tests/run.py)
 ```

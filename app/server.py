@@ -67,9 +67,10 @@ DEFAULT_CONFIG = {
     "cert": "/etc/pve-cloud/tls/cert.pem",
     "key": "/etc/pve-cloud/tls/key.pem",
     "tls_san": [],
+    "http_port": 0,
+    "public_port": 443,
     "webroot": os.path.join(APP_DIR, "www"),
     "state_dir": os.environ.get("STATE_DIRECTORY", "/var/lib/pve-cloud"),
-    "appliance_file": "/etc/pve-cloud/appliance.json",
     "setup_code_file": "",
     "brand": "PVE Cloud",
     "login_max_failures": 10,
@@ -93,10 +94,10 @@ def load_config():
         pass
     except Exception as exc:  # noqa: BLE001
         print("pve-cloud: cannot read %s: %s" % (CONFIG_FILE, exc), file=sys.stderr)
-    for key in ("listen", "port", "brand", "state_dir"):
+    for key in ("listen", "port", "http_port", "public_port", "brand", "state_dir", "cert", "key"):
         val = os.environ.get("PVE_CLOUD_" + key.upper())
         if val:
-            cfg[key] = int(val) if key == "port" else val
+            cfg[key] = int(val) if key.endswith("port") else val
     if not cfg["setup_code_file"]:
         cfg["setup_code_file"] = os.path.join(cfg["state_dir"], "setup-code")
     return cfg
@@ -426,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     timeout = 120
 
-    tls = files = limiter = keys = sso = inv = tenants = guard = appl = None
+    tls = files = limiter = keys = sso = inv = tenants = guard = settings = None
     pool = None
     cap_cache = {}
     cap_lock = threading.Lock()
@@ -794,15 +795,24 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_error_json(404, "Not Found")
 
     # -- public ------------------------------------------------------------------
+    @staticmethod
+    def brand():
+        return Handler.settings.load().get("brand") or CFG["brand"]
+
+    def setup_state(self):
+        if self.sso.needs_setup():
+            return "code"
+        return False if self.settings.setup_completed() else "pending"
+
     def h_config(self, _user, _m, _body, _q):
-        return {"brand": CFG["brand"], "version": VERSION, "flavors": CFG["flavors"], "hostname": socket.gethostname(),
-                "setup": self.sso.needs_setup(), "appliance": True, "realm": sso_mod.REALM,
-                "connected": bool(self.inv.specs())}
+        return {"brand": self.brand(), "version": VERSION, "flavors": CFG["flavors"], "hostname": socket.gethostname(),
+                "setup": self.setup_state(), "appliance": True, "runtime": appliance_mod.runtime(),
+                "realm": sso_mod.REALM, "connected": bool(self.inv.specs())}
 
     def h_setup_get(self, _user, _m, _body, _q):
-        return {"needed": self.sso.needs_setup(), "code_file": CFG["setup_code_file"]}
+        return {"state": self.setup_state(), "runtime": appliance_mod.runtime()}
 
-    def h_setup(self, _user, _m, body, _q):
+    def _check_setup_code(self, body):
         if not self.sso.needs_setup():
             raise ApiError(409, "Die Appliance ist bereits eingerichtet")
         ip = self.client_ip()
@@ -812,21 +822,70 @@ class Handler(BaseHTTPRequestHandler):
             with open(CFG["setup_code_file"], "r", encoding="utf-8") as fh:
                 code = fh.read().strip()
         except OSError as exc:
-            raise ApiError(503, "Kein Einrichtungscode vorhanden (%s)" % CFG["setup_code_file"]) from exc
+            raise ApiError(503, "Kein Einrichtungscode vorhanden – bitte den Container neu starten") from exc
         given = re.sub(r"[\s-]+", "", str(body.get("code") or "")).upper()
         if not code or not hmac.compare_digest(given.encode(), re.sub(r"[\s-]+", "", code).upper().encode()):
             self.limiter.failure(ip)
             log.warning("setup: wrong code from %s", ip)
-            raise ApiError(403, "Der Einrichtungscode ist falsch")
-        name = str(body.get("username") or "admin").strip().lower()
-        self.sso.setup(name, str(body.get("password") or ""))
+            raise ApiError(403, "Der Einrichtungscode ist falsch", {"code": "falsch"})
+        return ip
+
+    @staticmethod
+    def _drop_setup_code():
         try:
             os.unlink(CFG["setup_code_file"])
         except OSError:
             pass
+
+    def h_setup(self, _user, _m, body, _q):
+        """Step 1 of the first-start setup: setup code + first administrator."""
+        ip = self._check_setup_code(body)
+        name = str(body.get("username") or "admin").strip().lower()
+        self.sso.setup(name, str(body.get("password") or ""))
+        profile = {k: str(body.get(k) or "").strip() for k in ("firstname", "lastname", "email") if body.get(k)}
+        if profile:
+            try:
+                self.sso.update_user(name, profile)
+            except (ApiError, ValueError) as exc:
+                log.warning("setup: profile of %s not saved: %s", name, getattr(exc, "message", exc))
+        self._drop_setup_code()
         self.inv.sync_all()  # mirror the first administrator before the first API call
         log.info("appliance set up by %s, first administrator %s", ip, name)
         return self._login_ok(name)
+
+    def h_setup_restore(self, _user, _m, body, _q):
+        """Alternative step 1: restore the configuration of another appliance from a backup."""
+        self._check_setup_code(body)
+        try:
+            blob = base64.b64decode(str(body.get("data") or ""), validate=True)
+        except ValueError as exc:
+            raise ApiError(400, "Die Sicherungsdatei ist beschädigt", {"file": "beschädigt"}) from exc
+        info, files = appliance_mod.read_backup(blob, str(body.get("passphrase") or ""))
+        self.inv.stop()
+        appliance_mod.restore_backup(CFG["state_dir"], files)
+        settings = appliance_mod.Settings(CFG["state_dir"])
+        if not settings.setup_completed():
+            settings.complete_setup("restore")
+        self._drop_setup_code()
+        log.warning("configuration restored from a backup of %s (%s, version %s) – restarting",
+                    info.get("hostname"), time.strftime("%Y-%m-%d %H:%M", time.localtime(info.get("created") or 0)),
+                    info.get("version"))
+        threading.Timer(1.0, restart_process).start()
+        return {"restored": sorted(files), "hostname": info.get("hostname"), "created": info.get("created"),
+                "version": info.get("version"), "restart": True}
+
+    def h_setup_complete(self, user, _m, body, _q):
+        """Last step of the first-start setup: settings, certificate, done (never shown again)."""
+        self.need(user, "Sys.Modify")
+        if self.setup_state() != "pending":
+            raise ApiError(409, "Die Einrichtung ist bereits abgeschlossen")
+        self._apply_settings(body)
+        cert = body.get("certificate") if isinstance(body.get("certificate"), dict) else None
+        if cert:
+            self._apply_certificate(cert, reload_later=True)
+        self.settings.complete_setup(user)
+        log.info("first-start setup completed by %s", user)
+        return {"completed": True, "certificate_changed": bool(cert)}
 
     def _login_ok(self, name):
         ticket, _csrf = self.sso.issue_ticket(name)
@@ -1247,27 +1306,62 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(5)
 
     # -- appliance ----------------------------------------------------------------------
+    STARTED = time.time()
+
     def h_appliance(self, user, _m, _body, _q):
         if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
             raise ApiError(403, "Keine Berechtigung")
-        info = self.appl.info()
-        info["certificate"] = self.tls.info()
-        info["config"] = {"port": CFG["port"], "brand": CFG["brand"], "login_max_failures": CFG["login_max_failures"]}
-        info["connections"] = len(self.inv.specs())
-        info["users"] = len(self.sso.data()["users"])
-        return info
+        st = self.settings.load()
+        return {
+            "version": VERSION, "runtime": appliance_mod.runtime(), "hostname": socket.gethostname(),
+            "uptime": int(time.time() - self.STARTED), "state_dir": CFG["state_dir"],
+            "brand": self.brand(), "names": st.get("names") or [], "setup": st.get("setup") or {},
+            "certificate": self.tls.info(), "ports": {"https": CFG["port"], "http": CFG["http_port"]},
+            "connections": len(self.inv.specs()), "users": len(self.sso.data()["users"]),
+            "python": sys.version.split()[0],
+        }
 
-    def h_appliance_ha(self, user, _m, _body, _q):
-        self.need(user, "Sys.Modify")
-        return {"log": self.appl.enable_ha()}
+    def _apply_settings(self, body):
+        if "brand" in body:
+            brand = re.sub(r"\s+", " ", str(body.get("brand") or "")).strip()
+            if len(brand) > 40:
+                raise ApiError(400, "Der Name darf höchstens 40 Zeichen haben", {"brand": "höchstens 40 Zeichen"})
+            self.settings.update(brand=brand)
 
-    def h_appliance_ha_off(self, user, _m, _body, _q):
-        self.need(user, "Sys.Modify")
-        return {"log": self.appl.disable_ha()}
+    def _apply_certificate(self, cert, reload_later=False):
+        mode = cert.get("mode")
+        if mode == "self-signed":
+            names = appliance_mod.parse_names(cert.get("names"))
+            appliance_mod.self_signed(CFG["cert"], CFG["key"], names, self.brand())
+            self.settings.update(names=names)
+        elif mode == "custom":
+            appliance_mod.custom_certificate(CFG["cert"], CFG["key"], cert.get("cert"), cert.get("key"))
+        else:
+            raise ApiError(400, "Unbekannte Zertifikatsart", {"mode": "self-signed oder custom"})
+        if reload_later:  # answer over the current connection first
+            threading.Timer(1.0, lambda: Handler.tls.reload(force=True)).start()
+        else:
+            Handler.tls.reload(force=True)
 
-    def h_appliance_backup(self, user, _m, body, _q):
+    def h_appliance_settings(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
-        return {"log": self.appl.create_backup_job(str(body.get("storage") or ""), str(body.get("schedule") or "02:30"))}
+        self._apply_settings(body)
+        return {"brand": self.brand()}
+
+    def h_appliance_certificate(self, user, _m, body, _q):
+        self.need(user, "Sys.Modify")
+        self._apply_certificate(body, reload_later=True)
+        return {"changed": True}
+
+    def h_appliance_export(self, user, _m, body, _q):
+        self.need(user, "Sys.Modify")
+        if not self.sso.authenticate(user, str(body.get("password") or "")):
+            raise ApiError(403, "Ihr Kennwort ist falsch", {"password": "falsch"})
+        blob = appliance_mod.export_backup(CFG["state_dir"], str(body.get("passphrase") or ""), VERSION)
+        log.info("configuration backup exported by %s", user)
+        name = "pve-cloud-%s-%s.pvecbak" % (re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "appliance",
+                                            time.strftime("%Y%m%d-%H%M"))
+        return {"filename": name, "data": base64.b64encode(blob).decode()}
 
     # -- tenants ------------------------------------------------------------------------
     def h_tenants(self, user, _m, _body, _q):
@@ -1680,6 +1774,8 @@ for _r in [
     ("GET", "/cloud/config\\.json", "h_config", False),
     ("GET", "/cloud/setup", "h_setup_get", False),
     ("POST", "/cloud/setup", "h_setup", False),
+    ("POST", "/cloud/setup/restore", "h_setup_restore", False),
+    ("POST", "/cloud/setup/complete", "h_setup_complete", True),
     ("POST", "/cloud/login", "h_login", False),
     ("POST", "/cloud/logout", "h_logout", False),
     ("GET", "/cloud/session", "h_session", False),
@@ -1720,9 +1816,9 @@ for _r in [
     ("GET", "/cloud/placement", "h_placement", True),
     ("POST", "/cloud/migrate", "h_migrate", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
-    ("POST", "/cloud/appliance/ha", "h_appliance_ha", True),
-    ("DELETE", "/cloud/appliance/ha", "h_appliance_ha_off", True),
-    ("POST", "/cloud/appliance/backup", "h_appliance_backup", True),
+    ("PUT", "/cloud/appliance/settings", "h_appliance_settings", True),
+    ("POST", "/cloud/appliance/certificate", "h_appliance_certificate", True),
+    ("POST", "/cloud/appliance/export", "h_appliance_export", True),
     ("GET", "/cloud/tenants", "h_tenants", True),
     ("POST", "/cloud/tenants()()", "h_tenant_write", True),
     ("POST", "/cloud/tenants/([a-z0-9-]+)(/repair)?", "h_tenant_write", True),
@@ -1760,7 +1856,8 @@ def build(state_dir=None):
     state = state_dir or CFG["state_dir"]
     os.makedirs(state, mode=0o700, exist_ok=True)
     key = read_secret_file(os.path.join(state, "session.key"))
-    sso = sso_mod.Sso(os.path.join(state, "sso.json"), key, issuer=CFG["brand"])
+    Handler.settings = appliance_mod.Settings(state)
+    sso = sso_mod.Sso(os.path.join(state, "sso.json"), key, issuer=Handler.settings.load().get("brand") or CFG["brand"])
     inv = inventory_mod.Inventory(state, sso)
     sso.on_change = inv.request_sync
 
@@ -1772,7 +1869,6 @@ def build(state_dir=None):
     Handler.sso, Handler.inv, Handler.tenants = sso, inv, tenants
     Handler.guard = tenancy.Guard(tenants, inv, sso)
     Handler.keys = KeyStore(state)
-    Handler.appl = appliance_mod.Appliance(CFG["appliance_file"], inv, VERSION)
     Handler.limiter = LoginLimiter(CFG["login_max_failures"], CFG["login_window"])
     Handler.files = StaticFiles(CFG["webroot"])
     Handler.pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="gw")
@@ -1780,6 +1876,7 @@ def build(state_dir=None):
 
 
 def ensure_setup_code(sso):
+    """First start: a one-time code (shown in the container log) protects the setup wizard."""
     if not sso.needs_setup():
         return
     path = CFG["setup_code_file"]
@@ -1790,79 +1887,57 @@ def ensure_setup_code(sso):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(code + "\n")
-    log.warning("Appliance not set up yet: open https://<appliance>/ and enter the setup code from %s", path)
+    with open(path, "r", encoding="utf-8") as fh:
+        code = fh.read().strip()
+    bar = "=" * 64
+    log.warning("\n%s\n  PVE Cloud Appliance: Ersteinrichtung\n  Rufen Sie https://<IP-Adresse>/ auf und geben Sie diesen\n"
+                "  Einrichtungscode ein:   %s\n%s", bar, code, bar)
 
 
-def run_bootstrap(inv):
-    """Registers the host named in <state>/bootstrap.json (written by deploy-appliance.sh) once.
+def restart_process():
+    """Re-executes the server (after a restore); the PID stays, Docker sees no restart."""
+    log.warning("restarting")
+    logging.shutdown()
+    os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
 
-    The file carries a short-lived root@pam API token; it is deleted afterwards in any case."""
-    path = os.path.join(CFG["state_dir"], "bootstrap.json")
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except FileNotFoundError:
+
+class RedirectHandler(BaseHTTPRequestHandler):
+    """Plain HTTP (port 80 of the container host): redirect to HTTPS."""
+    server_version = "pve-cloud"
+    sys_version = ""
+
+    def _go(self):
+        host = (self.headers.get("Host") or "").strip()
+        m = re.fullmatch(r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.\-]+)(?::\d+)?", host)
+        if not m:
+            self.send_error(400)
+            return
+        port = int(CFG["public_port"] or 443)
+        path = self.path if re.fullmatch(r"/[\x21-\x7e]*", self.path or "") else "/"
+        self.send_response(301)
+        self.send_header("Location", "https://%s%s%s" % (m.group(1), "" if port == 443 else ":%d" % port, path))
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = _go
+
+    def log_message(self, *_args):
         return
-    except (OSError, ValueError) as exc:
-        log.error("bootstrap file unreadable: %s", exc)
-        data = None
-    result = {"ok": False, "at": int(time.time())}
+
+
+def make_server(listen, port, handler):
+    Server.address_family = socket.AF_INET6 if ":" in listen else socket.AF_INET
     try:
-        if not isinstance(data, dict):
-            return
-        host = str(data.get("host") or "")
-        if any(ep.get("host") == host for spec in inv.specs().values() for ep in spec.get("endpoints") or []):
-            log.info("bootstrap: %s is already in the inventory", host)
-            result.update(ok=True, message="bereits vorhanden")
-            return
-        auth = {"type": "token", "tokenid": data.get("tokenid"), "secret": data.get("secret"),
-                "takeover": bool(data.get("takeover"))}
-        for attempt in range(1, 31):
-            try:
-                res = inv.add(host, data.get("port") or pve.DEFAULT_PORT, data.get("fingerprint"), auth, "deploy",
-                              data.get("name"))
-                log.info("bootstrap: connection %s added (%s)", res["id"], "; ".join(res["log"]))
-                result.update(ok=True, id=res["id"], errors=res.get("errors"))
-                return
-            except ApiError as exc:
-                result["message"] = exc.message
-                if exc.status < 500:
-                    log.error("bootstrap: %s", exc.message)
-                    return
-                log.warning("bootstrap attempt %d: %s", attempt, exc.message)
-            except (PveError, OSError) as exc:
-                result["message"] = getattr(exc, "message", str(exc))
-                log.warning("bootstrap attempt %d: %s", attempt, result["message"])
-            time.sleep(10)
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-        try:
-            fd = os.open(os.path.join(CFG["state_dir"], "bootstrap.result"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                json.dump(result, fh)
-        except OSError:
-            pass
-
-
-def init_only():
-    """--init: certificate and setup code, run by the deploy script before the first start."""
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
-    ensure_certificate(CFG["cert"], CFG["key"], CFG.get("tls_san"))
-    state = CFG["state_dir"]
-    os.makedirs(state, mode=0o700, exist_ok=True)
-    sso = sso_mod.Sso(os.path.join(state, "sso.json"), read_secret_file(os.path.join(state, "session.key")))
-    ensure_setup_code(sso)
-    if sso.needs_setup():
-        with open(CFG["setup_code_file"], "r", encoding="utf-8") as fh:
-            print(fh.read().strip())
+        return type("S", (Server,), {"address_family": Server.address_family})((listen, port), handler)
+    except OSError as exc:
+        if ":" in listen and listen == "::":
+            log.warning("IPv6 not available (%s), falling back to 0.0.0.0", exc)
+            return type("S", (Server,), {"address_family": socket.AF_INET})(("0.0.0.0", port), handler)
+        raise
 
 
 def main():
-    if "--init" in sys.argv[1:]:
-        return init_only()
     logging.basicConfig(level=logging.DEBUG if CFG.get("debug") else logging.INFO,
                         format="%(levelname)s: %(message)s", stream=sys.stderr)
     ensure_certificate(CFG["cert"], CFG["key"], CFG.get("tls_san"))
@@ -1871,20 +1946,13 @@ def main():
     ensure_setup_code(sso)
     inv.start()
     inv.request_sync("startup")
-    threading.Thread(target=run_bootstrap, args=(inv,), name="bootstrap", daemon=True).start()
 
     listen = CFG["listen"]
-    port = int(CFG["port"])
-    Server.address_family = socket.AF_INET6 if ":" in listen else socket.AF_INET
-    try:
-        srv = Server((listen, port), Handler)
-    except OSError as exc:
-        if Server.address_family == socket.AF_INET6 and listen == "::":
-            log.warning("IPv6 not available (%s), falling back to 0.0.0.0", exc)
-            Server.address_family = socket.AF_INET
-            srv = Server(("0.0.0.0", port), Handler)
-        else:
-            raise
+    srv = make_server(listen, int(CFG["port"]), Handler)
+    redirect = None
+    if int(CFG["http_port"] or 0):
+        redirect = make_server(listen, int(CFG["http_port"]), RedirectHandler)
+        threading.Thread(target=redirect.serve_forever, kwargs={"poll_interval": 1.0}, name="http", daemon=True).start()
 
     def stop(_signum, _frame):
         inv.stop()
@@ -1892,8 +1960,9 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    log.info("PVE Cloud Appliance %s listening on https://[%s]:%d (%d connection(s))",
-             VERSION, listen, port, len(inv.specs()))
+    log.info("PVE Cloud Appliance %s (%s) listening on https port %d%s (%d connection(s))", VERSION,
+             appliance_mod.runtime(), int(CFG["port"]),
+             ", http port %d (redirect)" % int(CFG["http_port"]) if redirect else "", len(inv.specs()))
     srv.serve_forever(poll_interval=1.0)
     srv.server_close()
     return None

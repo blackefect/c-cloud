@@ -4,6 +4,7 @@ import { h, mount, icon, btn, showMenu, showFloating, closeFloating, closeAllMod
 import { session, restoreSession, logout, onAuthLost, can, context, setContext, onContext } from './api.js';
 import { appConfig, loadAppConfig, resources, onTasks, guestIps, setTaskLogOpener, showTaskLog, tenancy, loadTenancy, myTenant, TENANT_ROLES, loadConnections, inventory } from './store.js';
 import { renderLogin } from './views/login.js';
+import { renderSetupWizard } from './views/setup.js';
 import { guestName, guestUrl, initials, taskTitle, taskStatus, fmtRelative } from './util.js';
 import { displayUser } from './api.js';
 
@@ -426,10 +427,22 @@ function showLogin(message) {
 async function startApp(opts = {}) {
   await Promise.all([loadTenancy(), loadConnections()]);
   if (!session.username) return;
+  // first start: the setup wizard runs once, before the console is shown
+  if (appConfig.setup === 'pending' && can('appliance', 'Sys.Modify')) {
+    document.title = `Ersteinrichtung · ${appConfig.brand}`;
+    renderSetupWizard(app, {
+      onDone: async () => {
+        await loadAppConfig();
+        document.title = appConfig.brand;
+        startApp({ firstRun: true });
+      },
+    });
+    return;
+  }
   renderShell();
   // fresh appliance: guide the administrator to the inventory first
   if ((opts.firstRun || !inventory.connections.length) && can('appliance', 'Sys.Modify')) {
-    navigate(inventory.connections.length ? '/connections' : '/connections?add=1', true);
+    navigate(inventory.connections.length ? '/dashboard' : (opts.firstRun ? '/connections' : '/connections?add=1'), true);
     return;
   }
   renderRoute();

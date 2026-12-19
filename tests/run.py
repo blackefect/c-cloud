@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "app"))
 
 import sso as S  # noqa: E402
 import tenancy as T  # noqa: E402
+import appliance as A  # noqa: E402
 from common import ApiError  # noqa: E402
 
 FAILED = []
@@ -169,6 +170,40 @@ check("tenant vlan acl", acl[("/c/px1/sdn/zones/localnetwork/vmbr0/100", "group:
 check("tenant viewer acl", acl[("/pool/kunde", "group:kunde-viewers", "CloudTenantViewer")] is True)
 for (path, _u, _r) in acl:
     S.map_path(path)  # all tenant paths must be valid SSO paths
+
+# ---- appliance: settings, certificate, configuration backup
+A.KDF_ITER = 1000  # fast tests
+with tempfile.TemporaryDirectory() as td:
+    st = A.Settings(td)
+    check("setup not completed", not st.setup_completed())
+    st.complete_setup("admin")
+    check("setup completed", st.setup_completed())
+    check("names parsed", A.parse_names("Cloud.Example.org, 10.0.0.5 ;[fd00::1]") == ["cloud.example.org", "10.0.0.5", "fd00::1"])
+    raises("bad name", lambda: A.parse_names("bad_name!"))
+    c, k = os.path.join(td, "tls", "cert.pem"), os.path.join(td, "tls", "key.pem")
+    A.self_signed(c, k, ["10.0.0.5", "cloud.example.org"], "Test")
+    check("cert written", os.path.getsize(c) > 100 and oct(os.stat(k).st_mode & 0o777) == "0o600")
+    A.custom_certificate(c, k, open(c).read(), open(k).read())
+    other = os.path.join(td, "o")
+    A.self_signed(other + "c", other + "k", [], "Test")
+    raises("cert/key mismatch", lambda: A.custom_certificate(c, k, open(c).read(), open(other + "k").read()))
+    raises("no pem", lambda: A.custom_certificate(c, k, "x", "y"))
+    for name, body in (("sso.json", '{"users": {}}'), ("secrets.json", "{}"), ("instance.key", "abcdef")):
+        with open(os.path.join(td, name), "w") as fh:
+            fh.write(body)
+    blob = A.export_backup(td, "geheimes-kennwort", "t")
+    raises("short passphrase", lambda: A.export_backup(td, "kurz", "t"))
+    raises("wrong passphrase", lambda: A.read_backup(blob, "falsches-kennwort"))
+    raises("tampered", lambda: A.read_backup(blob[:-40] + bytes([blob[-40] ^ 1]) + blob[-39:], "geheimes-kennwort"))
+    raises("not a backup", lambda: A.read_backup(b"hello" * 30, "x"))
+    info, files = A.read_backup(blob, "geheimes-kennwort")
+    check("backup files", set(files) >= {"sso.json", "secrets.json", "instance.key", "settings.json"} and info["version"] == "t")
+    with tempfile.TemporaryDirectory() as td2:
+        with open(os.path.join(td2, "tenants.json"), "w") as fh:
+            fh.write("{}")
+        A.restore_backup(td2, files)
+        check("restore", open(os.path.join(td2, "instance.key")).read() == "abcdef"
+              and not os.path.exists(os.path.join(td2, "tenants.json")))
 
 print("%d test(s) failed" % len(FAILED) if FAILED else "all appliance tests passed")
 sys.exit(1 if FAILED else 0)

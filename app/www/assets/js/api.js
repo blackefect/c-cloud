@@ -212,8 +212,13 @@ export async function loginTfa(pending, code) {
 }
 
 /** First start: setup code from the console of the appliance + first administrator. */
-export async function setupAppliance(code, username, password) {
-  applyLogin(await cloudRequest('POST', '/cloud/setup', { code, username, password }, { noAuthHandler: true }));
+export async function setupAppliance(code, username, password, profile = {}) {
+  applyLogin(await cloudRequest('POST', '/cloud/setup', { code, username, password, ...profile }, { noAuthHandler: true }));
+}
+
+/** First start: restores the configuration of another appliance (the server restarts itself). */
+export function restoreAppliance(code, passphrase, data) {
+  return cloudRequest('POST', '/cloud/setup/restore', { code, passphrase, data }, { noAuthHandler: true });
 }
 
 export async function restoreSession() {

@@ -875,3 +875,10 @@ a.cell-main { color: var(--primary-ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* first-start setup wizard */
+.setup-page { max-width: 860px; margin: 0 auto; padding: 48px 20px; }
+.setup-head { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; }
+.setup-head h1 { font-size: 26px; margin: 0; }
+.setup-head p { margin: 2px 0 0; }
+.setup-nav { display: flex; justify-content: space-between; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--border); }
