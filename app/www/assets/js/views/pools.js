@@ -1,7 +1,7 @@
 // Projects (PVE resource pools)
 
 import { h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, badge, emptyState, guestStatus, meter, stat } from '../ui.js';
-import { api } from '../api.js';
+import { api, errorText } from '../api.js';
 import { resources, tenantOfPool } from '../store.js';
 import { fmtBytes, fmtPct, guestName, sortBy } from '../util.js';
 import { guestMenuItems } from './guest-actions.js';
@@ -172,13 +172,31 @@ async function detailPage(ctx) {
     if (r) { toastOk('Gespeichert'); reload(); }
   }
   async function deletePool() {
-    if ((info.members || []).length) {
-      await confirmDialog({ title: 'Projekt ist nicht leer', message: 'Entfernen Sie zuerst alle Instanzen und Speicher aus dem Projekt.', confirmText: 'OK' });
+    const tenant = tenantOfPool(poolid);
+    if (tenant) {
+      await confirmDialog({ title: 'Projekt eines Mandanten', message: `Dieses Projekt gehört zum Mandanten „${tenant.name || tenant.id}“. Löschen Sie es über „Mandanten“, damit auch Gruppen und Berechtigungen entfernt werden.`, confirmText: 'OK' });
       return;
     }
-    const ok = await confirmDialog({ title: `Projekt „${poolid}“ löschen?`, message: 'Das leere Projekt wird gelöscht.', confirmText: 'Löschen', danger: true });
+    const members = info.members || [];
+    const vms = members.filter((m) => m.type === 'qemu' || m.type === 'lxc').map((m) => m.vmid);
+    const stores = members.filter((m) => m.type === 'storage').map((m) => m.storage);
+    const ok = await confirmDialog({
+      title: `Projekt „${poolid}“ löschen?`,
+      message: members.length
+        ? `Das Projekt enthält ${vms.length} Instanz(en) und ${stores.length} Speicher. Diese werden nur aus dem Projekt entfernt, nicht gelöscht – sie bleiben unverändert bestehen. Berechtigungen auf dem Projekt entfallen.`
+        : 'Das leere Projekt wird gelöscht. Berechtigungen auf dem Projekt entfallen.',
+      confirmText: 'Projekt löschen', danger: true,
+    });
     if (!ok) return;
-    await api.del('/pools', { poolid });
+    try {
+      if (vms.length) await api.put('/pools', { poolid, vms: vms.join(','), delete: 1 });
+      if (stores.length) await api.put('/pools', { poolid, storage: stores.join(','), delete: 1 });
+      await api.del('/pools', { poolid });
+    } catch (e) {
+      await confirmDialog({ title: 'Projekt konnte nicht gelöscht werden', message: errorText(e), confirmText: 'OK' });
+      reload();
+      return;
+    }
     toastOk('Projekt gelöscht');
     location.hash = '#/pools';
   }
