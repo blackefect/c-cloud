@@ -9,6 +9,7 @@ import { hostView, resources, trackTask } from '../store.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
 import { fmtBytes, fmtPct, fmtUptime, sortBy } from '../util.js';
 import { consoleUrl, openConsoleWindow } from './guest-actions.js';
+import { addPbs, renderPbs } from './pbs.js';
 import { firewallPanel } from './firewall.js';
 import { taskTable } from './tasks.js';
 
@@ -20,6 +21,8 @@ const enc = encodeURIComponent;
 async function listPage(ctx) {
   ctx.setTitle('Hosts');
   const info = h('div', { class: 'grid grid-4 mb-16' });
+  const backups = h('div', { class: 'mt-16' });
+  const refreshBackups = () => renderPbs(backups, context.list, can('appliance', 'Sys.Modify'));
   const table = createTable({
     rowKey: (n) => n.node, defaultSort: { key: 'node', dir: 'asc' },
     onRowClick: (n) => { location.hash = `#/node/${enc(n.node)}`; },
@@ -53,9 +56,12 @@ async function listPage(ctx) {
   const clusterEntry = (cluster || []).find((x) => x.type === 'cluster');
   const ipOf = new Map((cluster || []).filter((x) => x.type === 'node').map((x) => [x.name, x.ip]));
   mount(ctx.el,
-    pageHeader({ title: 'Hosts', subtitle: !hostView.node && context.list.length > 1 ? 'Alle Verbindungen' : clusterEntry ? `Cluster „${clusterEntry.name}“ · ${clusterEntry.quorate ? 'Quorum vorhanden' : 'KEIN Quorum'}` : 'Einzelner Host (kein Cluster)' }),
+    pageHeader({ title: 'Hosts',
+      actions: can('appliance', 'Sys.Modify') ? [btn('PBS hinzufügen', { icon: 'archive', onClick: () => addPbs(refreshBackups) })] : [],
+      subtitle: !hostView.node && context.list.length > 1 ? 'Alle Verbindungen' : clusterEntry ? `Cluster „${clusterEntry.name}“ · ${clusterEntry.quorate ? 'Quorum vorhanden' : 'KEIN Quorum'}` : 'Einzelner Host (kein Cluster)' }),
     info,
-    card({ body: table.el, flush: true }));
+    card({ body: table.el, flush: true }), backups);
+  if (!hostView.node && (can('appliance', 'Sys.Audit') || can('appliance', 'Sys.Modify'))) refreshBackups();
   ctx.onCleanup(resources.subscribe((raw) => {
     const d = hostView.rows(raw);
     const nodes = resources.nodes(d).map((n) => ({ ...n, ip: ipOf.get(n.node) }));

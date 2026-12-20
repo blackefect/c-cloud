@@ -39,7 +39,7 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.6"
+VERSION = "2.2.7"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -1173,6 +1173,75 @@ class Handler(BaseHTTPRequestHandler):
                     for c in self.inv.status()]
         return self.inv.status()
 
+    @staticmethod
+    def _pbs_stores(entry):
+        auth = "PBSAPIToken=%s:%s" % (entry["token"], entry["secret"])
+        rows = pve.request(entry["host"], entry["port"], entry["fingerprint"], "GET",
+                           "/admin/datastore", auth=auth, timeout=12)
+        if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("store"), str) for r in rows):
+            raise ApiError(502, "Keine gültige Datastore-Liste vom Backup Server erhalten")
+        return sorted(r["store"] for r in rows)
+
+    def h_pbs(self, user, m, body, _q):
+        vault = self.inv.secrets
+        if self.command in ("GET", "HEAD"):
+            if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
+                raise ApiError(403, "Keine Berechtigung")
+            return [dict(id=key, **{k: row[k] for k in ("name", "host", "port", "stores", "checked")})
+                    for key, row in vault.load().get("pbs", {}).items()]
+        self.need(user, "Sys.Modify")
+        if not m.groups():
+            host = str(body.get("host") or "").strip().lower()
+            port = int(body.get("port") or 8007)
+            name = str(body.get("name") or "").strip() or host
+            token = str(body.get("token") or "").strip()
+            secret = str(body.get("secret") or "").strip()
+            if not re.fullmatch(r"[a-z0-9.-]{1,253}|[0-9a-f:]{2,39}", host) or not 1 <= port <= 65535 or len(name) > 80:
+                raise ApiError(400, "Ungültige Adresse, Port oder Anzeigename")
+            if not re.fullmatch(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+", token) or not re.fullmatch(r"[!-~]{1,512}", secret):
+                raise ApiError(400, "Bitte eine vollständige PBS-Token-ID und das zugehörige Secret eingeben")
+            entry = dict(name=name, host=host, port=port, token=token, secret=secret,
+                         fingerprint=pve.normalize_fingerprint(body.get("fingerprint")))
+            entry.update(stores=self._pbs_stores(entry), checked=int(time.time()))
+            with vault.lock:
+                data = vault.load()
+                servers = data.setdefault("pbs", {})
+                if any((v["host"], v["port"]) == (host, port) for v in servers.values()):
+                    raise ApiError(409, "Dieser Backup Server ist bereits eingetragen")
+                servers[secrets.token_hex(12)] = entry
+                vault.save(data)
+            return {"added": True}
+
+        key = m.group(1)
+        entry = vault.load().get("pbs", {}).get(key)
+        if not entry:
+            raise ApiError(404, "Backup Server nicht gefunden")
+        if self.command == "DELETE":
+            with vault.lock:
+                data = vault.load()
+                data.get("pbs", {}).pop(key, None)
+                vault.save(data)
+            return {"removed": True}
+        stores = self._pbs_stores(entry)
+        with vault.lock:
+            data = vault.load()
+            if key not in data.get("pbs", {}):
+                raise ApiError(404, "Backup Server wurde entfernt")
+            data["pbs"][key].update(stores=stores, checked=int(time.time()))
+            vault.save(data)
+        if m.group(2) == "attach":
+            cid, store = str(body.get("connection") or ""), body.get("datastore")
+            storage = str(body.get("storage") or "").strip()
+            if cid not in self.inv.specs() or store not in stores or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", storage):
+                raise ApiError(400, "Verbindung, Datastore und Speicher-ID prüfen")
+            params = dict(type="pbs", content="backup", storage=storage, datastore=store,
+                          server=entry["host"], port=entry["port"], fingerprint=entry["fingerprint"],
+                          username=entry["token"], password=entry["secret"])
+            if body.get("namespace"):
+                params["namespace"] = str(body["namespace"]).strip()
+            self.user_call(cid, user, "POST", "/storage", params)
+        return {"stores": stores}
+
     def h_conn_probe(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
         return self.inv.probe(body.get("host"), body.get("port") or pve.DEFAULT_PORT)
@@ -2054,6 +2123,10 @@ for _r in [
     ("GET", "/cloud/sso/acl", "h_sso_acl", True),
     ("PUT", "/cloud/sso/acl", "h_sso_acl_put", True),
     ("GET", "/cloud/sso/objects", "h_sso_objects", True),
+    ("GET", "/cloud/pbs", "h_pbs", True),
+    ("POST", "/cloud/pbs", "h_pbs", True),
+    ("POST", "/cloud/pbs/" + SEG + "/(refresh|attach)", "h_pbs", True),
+    ("DELETE", "/cloud/pbs/" + SEG, "h_pbs", True),
     ("GET", "/cloud/connections", "h_conns", True),
     ("POST", "/cloud/connections/probe", "h_conn_probe", True),
     ("POST", "/cloud/connections", "h_conn_add", True),

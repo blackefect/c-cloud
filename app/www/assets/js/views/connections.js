@@ -3,6 +3,7 @@
 // appliance creates its own service account and token there; the credentials are not stored.
 
 import { h, mount, btn, card, pageHeader, menuButton, confirmDialog, toastOk, alertBox, badge, emptyState, statusEl, kv, openModal, formDialog, createForm, loading, icon, errorBox, createTable } from '../ui.js';
+import { addPbs, renderPbs } from './pbs.js';
 import { cloud, can, errorText } from '../api.js';
 import { loadConnections, resources } from '../store.js';
 import { fmtDate, fmtRelative } from '../util.js';
@@ -208,23 +209,25 @@ function connectionMenu(c, reload) {
 async function listPage(ctx) {
   ctx.setTitle('Hosts & Cluster');
   const body = h('div', { class: 'flex-col gap-16' }, loading());
+  const pbs = h('div', { class: 'mt-16' });
   const reload = () => load();
   mount(ctx.el,
     pageHeader({
       title: 'Hosts & Cluster', icon: 'globe',
-      subtitle: 'Inventar der Appliance: alle verbundenen Proxmox-VE-Cluster und Einzelhosts',
-      actions: canModify() ? [btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(reload) })] : null,
+      subtitle: 'Proxmox VE und Proxmox Backup Server',
+      actions: canModify() ? [btn('PBS hinzufügen', { icon: 'archive', onClick: () => addPbs(reload) }), btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(reload) })] : null,
     }),
-    body);
+    body, pbs);
 
   async function load() {
     let list;
     try { list = (await cloud.get('/cloud/connections')) || []; } catch (e) { mount(body, errorBox(e, load)); return; }
     if (!ctx.alive) return;
+    renderPbs(pbs, list, canModify());
     if (!list.length) {
       mount(body, card({
         body: emptyState({
-          icon: 'globe', title: 'Noch keine Hosts verbunden',
+          icon: 'globe', title: 'Noch keine Proxmox-VE-Hosts verbunden',
           text: 'Fügen Sie einen Proxmox-VE-Host oder einen Knoten eines Clusters hinzu. Die Appliance richtet dort ein eigenes Dienstkonto ein und überträgt Benutzer und Berechtigungen automatisch.',
           action: canModify() ? btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(reload) }) : null,
         }),
