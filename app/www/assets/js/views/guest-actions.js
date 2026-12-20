@@ -175,6 +175,12 @@ export async function migrateGuest(g) {
   };
   const ordered = [...nodes].sort((a, b) => ((rank.get(b.node) || {}).score ?? -2) - ((rank.get(a.node) || {}).score ?? -2));
   const connOf = (node) => (nodes.find((n) => n.node === node) || {}).connection;
+  const targetStorages = async (target) => {
+    if (!target) return [];
+    const list = await api.get(`/nodes/${encodeURIComponent(target)}/storage`).catch(() => []);
+    return (list || []).filter((s) => s.enabled !== 0 && s.enabled !== false && /(^|[,;])(images|rootdir)([,;]|$)/.test(String(s.content || '')))
+      .map((s) => [s.storage, `${s.storage}${s.type ? ` · ${s.type}` : ''}`]);
+  };
   const running = g.status === 'running';
   const res = await formDialog({
     title: `${guestName(g)} migrieren`,
@@ -182,24 +188,27 @@ export async function migrateGuest(g) {
     submitText: 'Migrieren',
     size: 'lg',
     fields: [
-      { name: 'target', label: 'Ziel-Host', type: 'select', options: ordered.map((n) => [n.node, label(n)]), value: best ? best.node : ordered[0].node, required: true, help: 'Die Empfehlung berücksichtigt freien Arbeitsspeicher, CPU-Last und Hardware-Virtualisierung.' },
+      { name: 'target', label: 'Ziel-Host', type: 'select', options: ordered.map((n) => [n.node, label(n)]), value: best ? best.node : ordered[0].node, required: true, onChange: async (target, form) => form.setOptions('target_storage', await targetStorages(target)), help: 'Die Empfehlung berücksichtigt freien Arbeitsspeicher, CPU-Last und Hardware-Virtualisierung.' },
       {
         type: 'info',
         content: (v) => (connOf(v.target) !== srcConn
           ? alertBox('info', 'Migration zwischen zwei Verbindungen (Cluster/Hosts): Disks und Konfiguration werden über das Netz übertragen, die Instanz behält ihre ID und wird anschließend auf der Quelle entfernt. Der Quellhost muss den Zielhost auf Port 8006 erreichen.', 'Verbindungsübergreifende Migration')
           : null),
       },
-      { name: 'target_storage', label: 'Ziel-Speicher', optional: true, placeholder: 'gleicher Name wie auf der Quelle', half: true, showIf: (v) => connOf(v.target) !== srcConn, help: 'z. B. local-lvm' },
+      { name: 'target_storage', label: 'Ziel-Speicher', type: 'select', optional: true, empty: 'Automatisch / gleicher Speicher', keepUnknown: false, options: () => targetStorages(best ? best.node : ordered[0]?.node), half: true, showIf: (v) => !!v.target, help: 'Verfügbare Datenspeicher am Zielhost. Proxmox prüft die tatsächliche Kompatibilität der Disks.' },
       { name: 'target_bridge', label: 'Ziel-Bridge', optional: true, placeholder: 'gleicher Name wie auf der Quelle', half: true, showIf: (v) => connOf(v.target) !== srcConn, help: 'z. B. vmbr0' },
       g.type === 'qemu' && running ? { name: 'online', label: 'Live-Migration (ohne Unterbrechung)', type: 'checkbox', value: true } : null,
       g.type === 'qemu' ? { name: 'local', label: 'Lokale Disks mitmigrieren', type: 'checkbox', value: true, showIf: (v) => connOf(v.target) === srcConn } : null,
       g.type === 'lxc' && running ? { name: 'restart', label: 'Neustart-Migration (Container wird kurz gestoppt)', type: 'checkbox', value: true } : null,
     ].filter(Boolean),
-    onSubmit: (v) => cloud.post('/cloud/migrate', {
-      node: g.node, vmid: g.vmid, type: g.type, target: v.target,
-      online: v.online || v.restart ? 1 : 0, with_local_disks: v.local ? 1 : 0,
-      target_storage: v.target_storage || undefined, target_bridge: v.target_bridge || undefined,
-    }),
+    onSubmit: (v) => {
+      if (connOf(v.target) !== srcConn && !v.target_storage) throw new Error('Bitte einen Ziel-Speicher für die Migration auswählen.');
+      return cloud.post('/cloud/migrate', {
+        node: g.node, vmid: g.vmid, type: g.type, target: v.target,
+        online: v.online || v.restart ? 1 : 0, with_local_disks: v.local ? 1 : 0,
+        target_storage: v.target_storage || undefined, target_bridge: v.target_bridge || undefined,
+      });
+    },
   });
   if (res && res.upid) trackTask(res.upid, { title: `${guestName(g)} migrieren` }).catch(() => {});
 }

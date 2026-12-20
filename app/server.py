@@ -1260,6 +1260,9 @@ class Handler(BaseHTTPRequestHandler):
             upid = self.user_call(src, user, "POST", base + "/migrate", params)
             return {"upid": upid, "kind": "cluster"}
         # between connections: remote migration
+        target_storage = str(body.get("target_storage") or "").strip()
+        if not target_storage:
+            raise ApiError(400, "Für eine Migration zwischen Verbindungen muss ein Ziel-Speicher ausgewählt werden")
         pool = guest.get("pool")
         tid = None
         for t in self.tenants.all():
@@ -1283,7 +1286,7 @@ class Handler(BaseHTTPRequestHandler):
         endpoint = "apitoken=PVEAPIToken=%s=%s,host=%s,port=%d,fingerprint=%s" % (
             dconn.service_token[0], dconn.service_token[1], ep.host, ep.port, ep.fingerprint)
         params = {"target-endpoint": endpoint, "target-vmid": vmid, "delete": 1,
-                  "target-storage": str(body.get("target_storage") or "1"),
+                  "target-storage": target_storage,
                   "target-bridge": str(body.get("target_bridge") or "1")}
         if gtype == "qemu" and online:
             params["online"] = 1
