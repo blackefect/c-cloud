@@ -89,6 +89,19 @@ Ein Cluster wird als **eine** Verbindung eingetragen; die Appliance kennt alle K
 automatisch auf einen anderen Knoten aus, wenn einer ausfällt. Jeder Host bzw. Cluster kann nur von
 einer Appliance verwaltet werden (Kennzeichnung am Dienstkonto, Übernahme ist ausdrücklich möglich).
 
+## Host-Wartung und Instanzordner
+
+Auf der Host-Detailseite startet **Wartungsmodus** eine Drain-Migration. Sie wählen den Zielhost und,
+bei Bedarf, den Ziel-Speicher sowie die Ziel-Bridge. Die Appliance verfolgt alle gestarteten Aufgaben;
+der Host wird erst nach erfolgreichem Abschluss als wartungsbereit markiert. Während Drain und
+Wartungsmodus wird der Host von Platzierungsempfehlungen ausgeschlossen und die Appliance lehnt neue
+VMs/Container auf diesem Host ab. Schlägt eine Migration fehl, bleibt der Host gesperrt und die
+Fehlerliste wird angezeigt. Nach Behebung kann der Wartungsmodus beendet werden.
+
+Unter **Instanzen** wechselt **Baum** zwischen Tabellen- und Baumansicht. Ordner können beliebig
+verschachtelt angelegt werden; Instanzen lassen sich aus der Tabelle oder direkt im Baum zuordnen.
+Ordner und Zuordnungen werden pro SSO-Benutzer in der Appliance gespeichert.
+
 ## Anmeldung und Berechtigungen (SSO)
 
 * Eigene Benutzer und Gruppen der Appliance, Passwörter mit scrypt, optional TOTP (2FA) mit

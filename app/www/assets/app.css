@@ -837,6 +837,22 @@ a.cell-main { color: var(--primary-ink); }
 .copy-inline:hover button, tr:hover .copy-inline button { opacity: 1; }
 .ip-list { display: flex; flex-direction: column; gap: 1px; font-family: var(--mono); font-size: 12.5px; max-width: 210px; }
 .single-node .col-node { display: none; }
+
+/* Instance folder tree */
+.instance-tree { padding: 16px; }
+.instance-tree-toolbar { margin-bottom: 12px; max-width: 360px; }
+.instance-tree-group { margin: 3px 0; }
+.instance-tree-group > summary { cursor: pointer; display: flex; align-items: center; gap: 7px; list-style: none; padding: 8px 10px; border-radius: 7px; color: var(--text); font-weight: 600; }
+.instance-tree-group > summary::-webkit-details-marker { display: none; }
+.instance-tree-group > summary:hover { background: var(--surface-2); }
+.instance-tree-children { margin-left: 19px; padding-left: 10px; border-left: 1px solid var(--border); }
+.instance-tree-leaf { display: flex; align-items: center; gap: 12px; min-height: 42px; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+.instance-tree-leaf .cell-main { min-width: 120px; }
+.instance-tree-leaf .cell-sub { flex: 1; }
+@media (max-width: 720px) {
+  .instance-tree-leaf { flex-wrap: wrap; gap: 7px; }
+  .instance-tree-leaf .cell-sub { flex-basis: 100%; }
+}
 @media (max-width: 1399px) { .table .col-lg { display: none; } }
 .notes { white-space: pre-wrap; word-break: break-word; font-size: 13.5px; color: var(--text); }
 .pending { color: var(--warning); font-size: 12px; display: block; margin-top: 2px; }

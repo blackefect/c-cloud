@@ -4,7 +4,7 @@ import {
   h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, toast, alertBox, badge, emptyState,
   tabsNav, meter, statusEl, kv, segmented, stat, nodeStatus, loading, infoDialog,
 } from '../ui.js';
-import { api } from '../api.js';
+import { api, cloud, can } from '../api.js';
 import { resources, trackTask } from '../store.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
 import { fmtBytes, fmtPct, fmtUptime, sortBy } from '../util.js';
@@ -89,6 +89,58 @@ async function bulkGuests(node, action) {
   trackTask(upid, { title: labels[action] }).catch(() => {});
 }
 
+async function setNodeMaintenance(node, current) {
+  if (current.state === 'maintenance' || current.state === 'error') {
+    const ok = await confirmDialog({
+      title: `Wartungsmodus auf ${node} beenden?`, confirmText: 'Beenden',
+      message: current.state === 'error'
+        ? `Die Drain-Migration ist mit ${current.errors?.length || 0} Fehler(n) beendet. Auf dem Host können noch Instanzen liegen. Der Host wird wieder als Ziel für neue Instanzen freigegeben.`
+        : 'Der Host wird wieder als Ziel für neue Instanzen freigegeben.',
+    });
+    if (!ok) return;
+    await cloud.del(`/cloud/maintenance/${enc(node)}`);
+    toastOk('Wartungsmodus beendet');
+    return;
+  }
+  const allNodes = resources.nodes().filter((n) => n.node !== node && n.status === 'online');
+  const states = await Promise.all(allNodes.map(async (n) => [n.node, await cloud.get(`/cloud/maintenance/${enc(n.node)}`).catch(() => ({ state: 'normal' }))]));
+  const available = allNodes.filter((n) => !['draining', 'maintenance', 'error'].includes((states.find(([name]) => name === n.node) || [null, {}])[1].state));
+  if (!available.length) throw new Error('Kein anderer online Host außerhalb des Wartungsmodus verfügbar.');
+  const source = resources.nodes().find((n) => n.node === node);
+  const connectionOf = (name) => (resources.nodes().find((n) => n.node === name) || {}).connection;
+  const storeOptions = async (target) => {
+    const list = await api.get(`/nodes/${enc(target)}/storage`).catch(() => []);
+    return (list || []).filter((s) => s.enabled !== 0 && s.enabled !== false && /(^|[,;])(images|rootdir)([,;]|$)/.test(String(s.content || '')))
+      .map((s) => [s.storage, `${s.storage}${s.type ? ` · ${s.type}` : ''}`]);
+  };
+  const initialTarget = available[0].node;
+  const choice = await formDialog({
+    title: `Host ${node} in Wartungsmodus versetzen`, icon: 'migrate', size: 'lg', submitText: 'Ziel auswählen',
+    intro: `Alle ${resources.guests().filter((g) => g.node === node).length} Instanz(en) werden auf einen anderen Host migriert. Erst nach erfolgreichem Abschluss bleibt ${node} für neue Instanzen gesperrt.`,
+    fields: [
+      { name: 'target', label: 'Ziel-Host', type: 'select', required: true,
+        options: available.map((n) => [n.node, `${n.node} · ${n.connection === source?.connection ? 'gleiche Verbindung' : 'andere Verbindung'}`]),
+        value: initialTarget, onChange: async (target, form) => form.setOptions('target_storage', await storeOptions(target)) },
+      { name: 'target_storage', label: 'Ziel-Speicher', type: 'select', options: () => storeOptions(initialTarget), empty: 'Automatisch / gleicher Speicher', keepUnknown: false,
+        help: 'Bei einer anderen Verbindung erforderlich. Proxmox prüft die Kompatibilität der einzelnen Disks.' },
+      { name: 'target_bridge', label: 'Ziel-Bridge (optional)', placeholder: 'gleicher Name wie auf der Quelle', optional: true,
+        showIf: (v) => connectionOf(v.target) !== source?.connection },
+    ],
+    onSubmit: (v) => {
+      if (connectionOf(v.target) !== source?.connection && !v.target_storage) throw new Error('Bitte einen Ziel-Speicher für die Migration auswählen.');
+      return v;
+    },
+  });
+  if (!choice) return;
+  const confirmed = await confirmDialog({
+    title: `Migration von ${node} starten?`, confirmText: 'Wartungsmodus starten', typeToConfirm: node,
+    message: `Alle Instanzen werden nacheinander auf ${choice.target} migriert. Währenddessen nimmt ${node} keine neuen Instanzen an. Die Migration kann je nach belegtem Speicher dauern.`,
+  });
+  if (!confirmed) return;
+  await cloud.post(`/cloud/maintenance/${enc(node)}`, choice);
+  toast({ kind: 'info', title: `Wartungsmigration für ${node} gestartet`, text: `Zielhost: ${choice.target}` });
+}
+
 async function detailPage(ctx) {
   const node = ctx.params.node;
   const tab = ctx.params.tab || 'overview';
@@ -96,13 +148,28 @@ async function detailPage(ctx) {
   const base = `#/node/${enc(node)}`;
   const body = h('div');
   const headerHost = h('div');
+  let maintenanceStatus = { state: 'normal' };
+  let maintenanceTimer = null;
 
   const renderHeader = (n) => mount(headerHost, pageHeader({
     title: node, icon: 'server',
     crumbs: [{ label: 'Hosts', href: '#/nodes' }, { label: node }],
     status: n ? nodeStatus(n) : null,
-    subtitle: n && n.uptime ? `Laufzeit ${fmtUptime(n.uptime)}` : null,
+    subtitle: [n && n.uptime ? `Laufzeit ${fmtUptime(n.uptime)}` : null,
+      maintenanceStatus.state === 'draining' ? `Wartungsmigration ${maintenanceStatus.completed || 0} / ${maintenanceStatus.total || 0}` : null,
+      maintenanceStatus.state === 'maintenance' ? 'Wartungsmodus aktiv' : null,
+      maintenanceStatus.state === 'error' ? `Wartungsmigration mit ${maintenanceStatus.errors?.length || 0} Fehler(n)` : null].filter(Boolean).join(' · ') || null,
     actions: [
+      can('nodes', 'Sys.Modify') ? btn(
+        maintenanceStatus.state === 'draining' ? 'Migration läuft' : maintenanceStatus.state === 'normal' ? 'Wartungsmodus' : 'Wartung beenden',
+        { icon: maintenanceStatus.state === 'normal' ? 'migrate' : 'check', size: 'sm', disabled: maintenanceStatus.state === 'draining',
+          title: maintenanceStatus.state === 'draining' ? 'Die Drain-Migration läuft' : null,
+          onClick: async () => { await setNodeMaintenance(node, maintenanceStatus); await refreshMaintenance(); } }) : null,
+      maintenanceStatus.state === 'error' ? btn('Fehler anzeigen', { size: 'sm', kind: 'ghost', icon: 'alert', onClick: () => infoDialog({
+        title: `Wartungsmigration auf ${node}`,
+        body: h('ul', { class: 'list' }, (maintenanceStatus.errors || []).map((e) => h('li', null,
+          h('strong', null, e.name || (e.vmid ? `VM/CT ${e.vmid}` : 'Fehler')), `: ${e.message}`))),
+      }) }) : null,
       btn('Shell', { icon: 'terminal', href: `${base}/shell` }),
       menuButton('Energie', [
         { label: 'Alle Instanzen starten', icon: 'play', onClick: () => bulkGuests(node, 'startall') },
@@ -113,6 +180,13 @@ async function detailPage(ctx) {
       ], { icon: 'power' }),
     ],
   }));
+  const refreshMaintenance = async () => {
+    try { maintenanceStatus = await cloud.get(`/cloud/maintenance/${enc(node)}`); }
+    catch { maintenanceStatus = { state: 'normal' }; }
+    renderHeader(resources.nodes().find((x) => x.node === node));
+    if (maintenanceTimer) clearTimeout(maintenanceTimer);
+    if (maintenanceStatus.state === 'draining') maintenanceTimer = setTimeout(refreshMaintenance, 3000);
+  };
   renderHeader(null);
   mount(ctx.el, headerHost,
     tabsNav([
@@ -128,6 +202,8 @@ async function detailPage(ctx) {
     ], tab),
     body);
   ctx.onCleanup(resources.subscribe((d) => renderHeader(resources.nodes(d).find((x) => x.node === node))));
+  ctx.onCleanup(() => { if (maintenanceTimer) clearTimeout(maintenanceTimer); });
+  refreshMaintenance();
 
   const fn = { overview: overviewTab, shell: shellTab, services: servicesTab, updates: updatesTab, disks: disksTab, firewall: fwTab, syslog: syslogTab, system: systemTab, tasks: tasksTab }[tab] || overviewTab;
   await fn(body, node, ctx);

@@ -26,6 +26,7 @@ import mimetypes
 import os
 import re
 import select
+import secrets
 import signal
 import socket
 import socketserver
@@ -38,7 +39,7 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -48,7 +49,7 @@ import inventory as inventory_mod  # noqa: E402
 import pve  # noqa: E402
 import sso as sso_mod  # noqa: E402
 import tenancy  # noqa: E402
-from common import ApiError, latin1, read_secret_file  # noqa: E402
+from common import ApiError, JsonFile, latin1, read_secret_file  # noqa: E402
 from pve import PveError  # noqa: E402
 
 CONFIG_FILE = os.environ.get("PVE_CLOUD_CONFIG", "/etc/pve-cloud/config.json")
@@ -434,6 +435,9 @@ class Handler(BaseHTTPRequestHandler):
     cap_cache = {}
     cap_lock = threading.Lock()
     tenant_admin_lock = threading.Lock()
+    maintenance_lock = threading.RLock()
+    maintenance_jobs = set()
+    folder_file = None
     ROUTES = []
 
     # -- connection setup ---------------------------------------------------
@@ -1223,9 +1227,9 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 return default
         allowed = self.allowed_connections(user)
-        nodes = None
-        if allowed is not None:
-            nodes = {r["node"] for r in self.inv.resources("node") if r["connection"] in allowed}
+        excluded = set((self.settings.load().get("maintenance") or {}).keys())
+        nodes = {r["node"] for r in self.inv.resources("node")
+                 if r["node"] not in excluded and (allowed is None or r["connection"] in allowed)}
         return self.inv.placement(
             qs_get(query, "type", "qemu"), num("cores", 1), num("memory", 1024), num("disk", 0),
             qs_get(query, "storage") or None, nodes)
@@ -1242,6 +1246,8 @@ class Handler(BaseHTTPRequestHandler):
         src, dst = self.inv.node_owner(node), self.inv.node_owner(target)
         if not src or not dst:
             raise ApiError(404, "Host nicht im Inventar")
+        if target in (self.settings.load().get("maintenance") or {}):
+            raise ApiError(409, "Der Zielhost befindet sich im Wartungsmodus")
         guest = next((g for g in self.inv.guests() if g["connection"] == src and int(g["vmid"]) == vmid), {})
         running = guest.get("status") == "running"
         online = str(body.get("online", 1)) not in ("0", "false") and running
@@ -1255,8 +1261,11 @@ class Handler(BaseHTTPRequestHandler):
                     params["with-local-disks"] = 1
                 if body.get("target_storage"):
                     params["targetstorage"] = body["target_storage"]
-            elif online:
-                params["restart"] = 1
+            else:
+                if online:
+                    params["restart"] = 1
+                if body.get("target_storage"):
+                    params["targetstorage"] = body["target_storage"]
             upid = self.user_call(src, user, "POST", base + "/migrate", params)
             return {"upid": upid, "kind": "cluster"}
         # between connections: remote migration
@@ -1294,12 +1303,180 @@ class Handler(BaseHTTPRequestHandler):
             params["restart"] = 1
         upid = self.user_call(src, user, "POST", base + "/remote_migrate", params)
         log.info("remote migration of %d from %s to %s (%s) by %s", vmid, src, dst, ep.node, user)
-        if pool:
-            threading.Thread(target=self._after_remote_migration, args=(src, node, upid, dst, pool, vmid), daemon=True).start()
+        threading.Thread(target=self._after_remote_migration,
+                         args=(src, node, upid, dst, pool, vmid, gtype), daemon=True).start()
         return {"upid": upid, "kind": "remote", "target_node": ep.node}
 
-    def _after_remote_migration(self, src, node, upid, dst, pool, vmid):
-        """Puts the migrated guest into the same pool on the target (remote_migrate has no pool option)."""
+    def h_maintenance(self, user, m, body, _q):
+        node = urllib.parse.unquote(m.group(1))
+        cid = self.inv.node_owner(node)
+        if not cid:
+            raise ApiError(404, "Host nicht im Inventar")
+        path = "/c/%s/nodes/%s" % (cid, node)
+        method = self.command
+        records = self.settings.load().get("maintenance") or {}
+        record = records.get(node)
+        if method == "GET":
+            if not self.priv(user, "Sys.Audit", path) and not self.priv(user, "Sys.Modify", path):
+                raise ApiError(403, "Keine Berechtigung")
+            if record and record.get("state") == "draining" and record.get("job") not in self.maintenance_jobs:
+                with self.maintenance_lock, self.settings.file.lock:
+                    data = self.settings.load()
+                    record = (data.get("maintenance") or {}).get(node) or record
+                    if record.get("state") == "draining" and record.get("job") not in self.maintenance_jobs:
+                        record.update({"state": "error", "error": "Wartungsmigration wurde durch einen Neustart unterbrochen"})
+                        self.settings.file.save(data)
+            return record or {"state": "normal"}
+        if not self.priv(user, "Sys.Modify", path):
+            raise ApiError(403, "Keine Berechtigung (Sys.Modify auf Host „%s“ erforderlich)" % node)
+        if method == "DELETE":
+            with self.maintenance_lock:
+                record = (self.settings.load().get("maintenance") or {}).get(node)
+                if record and record.get("state") == "draining":
+                    raise ApiError(409, "Die Migrationen laufen noch")
+                with self.settings.file.lock:
+                    data = self.settings.load()
+                    data.setdefault("maintenance", {}).pop(node, None)
+                    self.settings.file.save(data)
+            log.info("host %s left maintenance mode by %s", node, user)
+            return {"state": "normal"}
+        if method != "POST":
+            raise ApiError(405, "Method Not Allowed")
+        target = str(body.get("target") or "").strip()
+        if not target or target == node:
+            raise ApiError(400, "Einen anderen Zielhost auswählen")
+        if not self.inv.node_owner(target):
+            raise ApiError(404, "Zielhost nicht im Inventar")
+        nodes = {r["node"]: r for r in self.inv.resources("node")}
+        if nodes.get(node, {}).get("status") != "online":
+            raise ApiError(409, "Der Quellhost ist nicht online und kann nicht drainiert werden")
+        if nodes.get(target, {}).get("status") != "online":
+            raise ApiError(409, "Der Zielhost ist nicht online")
+        maintenance = self.settings.load().get("maintenance") or {}
+        if target in maintenance:
+            raise ApiError(409, "Der Zielhost befindet sich im Wartungsmodus")
+        src, dst = self.inv.node_owner(node), self.inv.node_owner(target)
+        target_storage = str(body.get("target_storage") or "").strip()
+        if src != dst and not target_storage:
+            raise ApiError(400, "Für eine Migration zwischen Verbindungen muss ein Ziel-Speicher ausgewählt werden")
+        target_bridge = str(body.get("target_bridge") or "").strip()
+        with self.maintenance_lock:
+            if node in (self.settings.load().get("maintenance") or {}):
+                raise ApiError(409, "Für diesen Host läuft bereits eine Wartungsmigration")
+            guests = [g for g in self.inv.guests() if g.get("node") == node]
+            job = secrets.token_hex(12)
+            record = {"state": "draining", "job": job, "target": target,
+                      "completed": 0, "total": len(guests), "errors": [], "started": int(time.time())}
+            with self.settings.file.lock:
+                data = self.settings.load()
+                data.setdefault("maintenance", {})[node] = record
+                self.settings.file.save(data)
+            self.maintenance_jobs.add(job)
+        threading.Thread(target=self._maintenance_worker,
+                         args=(node, target, target_storage, target_bridge, user, job, guests),
+                         name="maintenance-" + node, daemon=True).start()
+        log.info("host %s entered maintenance drain toward %s by %s", node, target, user)
+        return record
+
+    def _maintenance_worker(self, node, target, target_storage, target_bridge, user, job, guests):
+        errors, done = [], 0
+        def save(**updates):
+            with self.settings.file.lock:
+                data = self.settings.load()
+                item = (data.get("maintenance") or {}).get(node)
+                if not item or item.get("job") != job:
+                    return
+                item.update(updates)
+                self.settings.file.save(data)
+        try:
+            for guest in guests:
+                try:
+                    result = self.h_migrate(user, None, {
+                        "node": guest["node"], "target": target, "type": guest["type"],
+                        "vmid": guest["vmid"], "target_storage": target_storage or None,
+                        "target_bridge": target_bridge or None, "online": 1, "with_local_disks": 1,
+                    }, None)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"vmid": guest.get("vmid"), "name": guest.get("name"),
+                                   "message": getattr(exc, "message", str(exc))})
+                    save(completed=done, errors=errors)
+                    continue
+                deadline = time.monotonic() + 4 * 3600
+                finished = False
+                while time.monotonic() < deadline:
+                    try:
+                        conn = self.inv.connection(self.inv.node_owner(guest["node"]))
+                        status = conn.call("GET", "/nodes/%s/tasks/%s/status" % (q(guest["node"]), q(result["upid"])),
+                                           node=guest["node"], timeout=15) or {}
+                    except (PveError, ApiError, OSError, TimeoutError):
+                        time.sleep(3)
+                        continue
+                    if status.get("status") == "stopped":
+                        if str(status.get("exitstatus", "")).startswith(("OK", "WARNINGS")):
+                            done += 1
+                        else:
+                            errors.append({"vmid": guest.get("vmid"), "name": guest.get("name"),
+                                           "message": str(status.get("exitstatus") or "Migration fehlgeschlagen")})
+                        finished = True
+                        break
+                    time.sleep(3)
+                if not finished:
+                    errors.append({"vmid": guest.get("vmid"), "name": guest.get("name"),
+                                   "message": "Zeitüberschreitung beim Warten auf Migration"})
+                save(completed=done, errors=errors)
+            state = "error" if errors else "maintenance"
+            save(state=state, completed=done, errors=errors, finished=int(time.time()))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("maintenance drain of %s failed", node)
+            save(state="error", errors=errors + [{"message": str(exc)}], finished=int(time.time()))
+        finally:
+            self.maintenance_jobs.discard(job)
+
+    def h_instance_folders(self, user, _m, body, _q):
+        key = str(user)
+        store = self.folder_file
+        with store.lock:
+            data = store.load()
+            users = data.setdefault("users", {})
+            current = users.get(key) or {"folders": [], "assignments": {}}
+            if self.command == "GET":
+                return current
+            if self.command != "PUT":
+                raise ApiError(405, "Method Not Allowed")
+            folders = body.get("folders")
+            assignments = body.get("assignments")
+            if not isinstance(folders, list) or not isinstance(assignments, dict):
+                raise ApiError(400, "Ordner und Zuordnungen fehlen")
+            clean = []
+            for path in folders:
+                path = str(path).strip()
+                parts = path.split("/")
+                if len(parts) > 8 or any(not p or len(p) > 64 or not re.fullmatch(r"[\w .()-]+", p, re.UNICODE) for p in parts):
+                    raise ApiError(400, "Ungültiger Ordnername")
+                if path not in clean:
+                    clean.append(path)
+            if len(clean) > 200 or len(assignments) > 5000:
+                raise ApiError(400, "Zu viele Ordner oder Instanzen")
+            valid = set(clean)
+            for path in clean:
+                parent = path.rsplit("/", 1)[0] if "/" in path else ""
+                if parent and parent not in valid:
+                    raise ApiError(400, "Übergeordneter Ordner „%s“ fehlt" % parent)
+            out = {}
+            for ident, path in assignments.items():
+                ident, path = str(ident), str(path or "")
+                if not re.fullmatch(r"[\w.-]{1,80}:(qemu|lxc)/\d+", ident):
+                    raise ApiError(400, "Ungültige Instanzzuordnung")
+                if path and path not in valid:
+                    raise ApiError(400, "Der zugewiesene Ordner existiert nicht")
+                if path:
+                    out[ident] = path
+            users[key] = {"folders": sorted(clean, key=str.casefold), "assignments": out}
+            store.save(data)
+            return users[key]
+
+    def _after_remote_migration(self, src, node, upid, dst, pool, vmid, gtype):
+        """Restores guest pool and folder placement after remote_migrate completes."""
         conn = self.inv.connection(src)
         for _ in range(4 * 3600 // 5):
             try:
@@ -1309,15 +1486,31 @@ class Handler(BaseHTTPRequestHandler):
                 st = {}
             if st.get("status") == "stopped":
                 if str(st.get("exitstatus", "")).startswith(("OK", "WARNINGS")):
+                    if pool:
+                        try:
+                            dconn = self.inv.connection(dst)
+                            pools = {p.get("poolid") for p in dconn.call("GET", "/pools") or []}
+                            if pool not in pools:
+                                dconn.call("POST", "/pools", {"poolid": pool})
+                            dconn.call("PUT", "/pools", {"poolid": pool, "vms": vmid, "allow-move": 1})
+                            log.info("migrated guest %d added to pool %s on %s", vmid, pool, dst)
+                        except (PveError, ApiError) as exc:
+                            log.error("pool assignment after migration of %d failed: %s", vmid, getattr(exc, "message", exc))
                     try:
-                        dconn = self.inv.connection(dst)
-                        pools = {p.get("poolid") for p in dconn.call("GET", "/pools") or []}
-                        if pool not in pools:
-                            dconn.call("POST", "/pools", {"poolid": pool})
-                        dconn.call("PUT", "/pools", {"poolid": pool, "vms": vmid, "allow-move": 1})
-                        log.info("migrated guest %d added to pool %s on %s", vmid, pool, dst)
-                    except (PveError, ApiError) as exc:
-                        log.error("pool assignment after migration of %d failed: %s", vmid, getattr(exc, "message", exc))
+                        old_key = "%s:%s/%d" % (src, gtype, vmid)
+                        new_key = "%s:%s/%d" % (dst, gtype, vmid)
+                        with self.folder_file.lock:
+                            data = self.folder_file.load()
+                            changed = False
+                            for prefs in (data.get("users") or {}).values():
+                                assignments = prefs.get("assignments") or {}
+                                if old_key in assignments:
+                                    assignments[new_key] = assignments.pop(old_key)
+                                    changed = True
+                            if changed:
+                                self.folder_file.save(data)
+                    except (OSError, ValueError, AttributeError) as exc:
+                        log.error("folder assignment after migration of %d failed: %s", vmid, exc)
                 return
             time.sleep(5)
 
@@ -1486,6 +1679,12 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_exact(length) if length <= BUFFER_LIMIT else None
         cid, node = self.route(apipath, query, body)
         conn = self.inv.connection(cid)
+
+        create = tenancy.CREATE_RE.match(apipath)
+        if self.command == "POST" and create:
+            target_node = urllib.parse.unquote(create.group(1))
+            if target_node in (self.settings.load().get("maintenance") or {}):
+                return self.send_error_json(409, "Der Host befindet sich im Wartungsmodus und nimmt keine neuen Instanzen an")
 
         gate = None
         if self.command in ("POST", "PUT") and (tenancy.CREATE_RE.match(apipath) or tenancy.GUEST_OP_RE.match(apipath)):
@@ -1831,6 +2030,11 @@ for _r in [
     ("POST", "/cloud/connections/" + SEG + "/sync", "h_conn_sync", True),
     ("GET", "/cloud/placement", "h_placement", True),
     ("POST", "/cloud/migrate", "h_migrate", True),
+    ("GET", "/cloud/maintenance/([A-Za-z0-9._-]+)", "h_maintenance", True),
+    ("POST", "/cloud/maintenance/([A-Za-z0-9._-]+)", "h_maintenance", True),
+    ("DELETE", "/cloud/maintenance/([A-Za-z0-9._-]+)", "h_maintenance", True),
+    ("GET", "/cloud/instance-folders", "h_instance_folders", True),
+    ("PUT", "/cloud/instance-folders", "h_instance_folders", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
     ("PUT", "/cloud/appliance/settings", "h_appliance_settings", True),
     ("POST", "/cloud/appliance/certificate", "h_appliance_certificate", True),
@@ -1873,6 +2077,8 @@ def build(state_dir=None):
     os.makedirs(state, mode=0o700, exist_ok=True)
     key = read_secret_file(os.path.join(state, "session.key"))
     Handler.settings = appliance_mod.Settings(state)
+    Handler.folder_file = JsonFile(os.path.join(state, "instance-folders.json"), {"users": {}})
+    Handler.maintenance_jobs = set()
     sso = sso_mod.Sso(os.path.join(state, "sso.json"), key, issuer=Handler.settings.load().get("brand") or CFG["brand"])
     inv = inventory_mod.Inventory(state, sso)
     sso.on_change = inv.request_sync

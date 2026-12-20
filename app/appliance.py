@@ -73,7 +73,7 @@ def parse_names(raw):
 class Settings:
     """settings.json: what the setup wizard and the Appliance page configure."""
 
-    DEFAULT = {"brand": "", "names": [], "setup": {}}
+    DEFAULT = {"brand": "", "names": [], "setup": {}, "maintenance": {}}
 
     def __init__(self, state_dir):
         self.file = JsonFile(os.path.join(state_dir, "settings.json"), self.DEFAULT)
