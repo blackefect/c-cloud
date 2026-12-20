@@ -1,4 +1,4 @@
-import { h, mount, btn, card, pageHeader, meter, guestStatus, createTable, emptyState, menuButton, tagBadges, segmented, icon, toast, confirmDialog, copyInline } from '../ui.js';
+import { h, mount, btn, card, pageHeader, meter, guestStatus, createTable, emptyState, menuButton, tagBadges, segmented, icon, toast, confirmDialog, formDialog, copyInline } from '../ui.js';
 import { api, cloud } from '../api.js';
 import { resources, guestIps, requestIps, onIpUpdate, trackTask, tenancy, tenantOfPool } from '../store.js';
 import { fmtBytes, fmtPct, fmtUptime, guestName, guestUrl, debounce } from '../util.js';
