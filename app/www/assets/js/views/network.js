@@ -2,7 +2,7 @@
 
 import { h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, alertBox, badge, emptyState, tabsNav, statusEl } from '../ui.js';
 import { api, cloud } from '../api.js';
-import { onlineNodes, trackTask } from '../store.js';
+import { hostView as scope, onlineNodes, trackTask } from '../store.js';
 import { sortBy, isCidr4, isIp4, isCidr6, isIp6 } from '../util.js';
 
 const enc = encodeURIComponent;
@@ -388,7 +388,7 @@ function sdnView(el) {
 export default async function networkPage(ctx) {
   ctx.setTitle('Netzwerke');
   const tab = ctx.query.get('tab') || 'host';
-  const nodes = await onlineNodes();
+  const nodes = (await onlineNodes()).filter((name) => !scope.node || name === scope.node);
   const body = h('div');
   mount(ctx.el,
     pageHeader({ title: 'Netzwerke', subtitle: 'Bridges und virtuelle Netze, an die Instanzen angeschlossen werden' }),
@@ -398,5 +398,6 @@ export default async function networkPage(ctx) {
     ], tab),
     body);
   if (tab === 'sdn') sdnView(body);
+  else if (!nodes.length) mount(body, alertBox('info', 'Kein Host in dieser Auswahl ist online.'));
   else hostView(body, ctx, nodes);
 }

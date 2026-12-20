@@ -1,6 +1,6 @@
 import { h, mount, btn, card, pageHeader, meter, guestStatus, createTable, emptyState, menuButton, tagBadges, segmented, icon, toast, confirmDialog, formDialog, copyInline, showContextMenu } from '../ui.js';
 import { api, cloud } from '../api.js';
-import { resources, guestIps, requestIps, onIpUpdate, trackTask, tenancy, tenantOfPool } from '../store.js';
+import { hostView, resources, guestIps, requestIps, onIpUpdate, trackTask, tenancy, tenantOfPool } from '../store.js';
 import { fmtBytes, fmtPct, fmtUptime, guestName, guestUrl, debounce } from '../util.js';
 import { guestMenuItems, powerAction, openConsoleWindow, guestBase, POWER } from './guest-actions.js';
 
@@ -10,7 +10,7 @@ export default async function instances(ctx) {
   const state = {
     type: q.get('type') || 'all',
     status: q.get('status') || 'all',
-    node: q.get('node') || 'all',
+    node: hostView.node ? 'all' : q.get('node') || 'all',
     view: q.get('view') === 'tree' ? 'tree' : 'list',
     templates: q.get('templates') === '1',
     tenant: q.get('tenant') || 'all',
@@ -294,7 +294,8 @@ export default async function instances(ctx) {
 
   const rerender = debounce(() => table.rerender(), 150);
   ctx.onCleanup(onIpUpdate(rerender));
-  ctx.onCleanup(resources.subscribe((data) => {
+  ctx.onCleanup(resources.subscribe((raw) => {
+    const data = hostView.rows(raw);
     const guests = resources.guests(data);
     allGuests = guests;
     const nodes = resources.nodes(data).map((n) => n.node).sort();

@@ -2,7 +2,7 @@
 
 import { h, mount, icon, btn, showMenu, showFloating, closeFloating, closeAllModals, loading, errorBox, emptyState, statusEl } from './ui.js';
 import { session, restoreSession, logout, onAuthLost, can, context, setContext, onContext } from './api.js';
-import { appConfig, loadAppConfig, resources, onTasks, guestIps, setTaskLogOpener, showTaskLog, tenancy, loadTenancy, myTenant, TENANT_ROLES, loadConnections, inventory } from './store.js';
+import { hostView, appConfig, loadAppConfig, resources, onTasks, guestIps, setTaskLogOpener, showTaskLog, tenancy, loadTenancy, myTenant, TENANT_ROLES, loadConnections, inventory } from './store.js';
 import { renderLogin } from './views/login.js';
 import { renderSetupWizard } from './views/setup.js';
 import { guestName, guestUrl, initials, taskTitle, taskStatus, fmtRelative } from './util.js';
@@ -181,6 +181,7 @@ async function renderRoute() {
   current = null;
   closeMobileNav();
   updateNav(path);
+  mount(document.querySelector('.tb-scope'), buildContextSelect());
   const el = h('div', { class: 'content' });
   mount(contentHost, el);
   if (path !== lastPath) window.scrollTo(0, 0);
@@ -299,7 +300,7 @@ function buildSearch() {
   function renderResults() {
     const q = input.value.trim().toLowerCase();
     if (!q) { hide(); return; }
-    const data = resources.data || [];
+    const data = hostView.rows(resources.data);
     const groups = [];
     const guests = resources.guests(data).filter((g) => [g.name, String(g.vmid), g.tags, ...(guestIps(g) || [])]
       .some((s) => String(s || '').toLowerCase().includes(q))).slice(0, 8);
@@ -311,7 +312,7 @@ function buildSearch() {
     }
     const nodes = resources.nodes(data).filter((n) => n.node.toLowerCase().includes(q)).slice(0, 4);
     if (nodes.length) groups.push(['Hosts', nodes.map((n) => ({ href: `#/node/${encodeURIComponent(n.node)}`, icon: 'cpu', label: n.node, meta: n.status }))]);
-    const conns = can('appliance', 'Sys.Audit') ? context.list.filter((c) => `${c.name} ${c.id}`.toLowerCase().includes(q)).slice(0, 4) : [];
+    const conns = can('appliance', 'Sys.Audit') ? context.list.filter((c) => !hostView.node || c.id === context.id).filter((c) => `${c.name} ${c.id}`.toLowerCase().includes(q)).slice(0, 4) : [];
     if (conns.length) groups.push(['Verbindungen', conns.map((c) => ({ href: `#/connection/${encodeURIComponent(c.id)}`, icon: 'globe', label: c.name, meta: c.kind === 'cluster' ? 'Cluster' : 'Host' }))]);
     const st = resources.storages(data).filter((s) => s.storage.toLowerCase().includes(q)).slice(0, 4);
     if (st.length) groups.push(['Speicher', st.map((s) => ({ href: `#/storage/${encodeURIComponent(s.node)}/${encodeURIComponent(s.storage)}`, icon: 'database', label: s.storage, meta: s.node }))]);
@@ -367,13 +368,13 @@ function buildTaskButton() {
   let tasks = [];
   onTasks((list) => {
     tasks = list;
-    const running = list.filter((t) => taskStatus(t).running).length;
+    const running = hostView.rows(list).filter((t) => taskStatus(t).running).length;
     count.textContent = String(running);
     count.classList.toggle('hidden', !running);
   });
   b.addEventListener('click', () => {
     const body = h('div', { class: 'popover-body' });
-    const list = tasks.slice(0, 15);
+    const list = hostView.rows(tasks).slice(0, 15);
     if (!list.length) body.append(h('div', { class: 'search-empty' }, 'Keine aktuellen Aufgaben.'));
     for (const t of list) {
       const st = taskStatus(t);
@@ -428,7 +429,7 @@ function renderShell() {
     navToggle,
     h('a', { class: 'brand', href: '#/dashboard', title: appConfig.brand }, h('span', { class: 'brand-mark' }), h('span', { class: 'brand-name' }, appConfig.brand)),
     mt ? h('a', { class: 'tb-tenant', href: `#/tenant/${encodeURIComponent(mt.tenant.id)}`, title: `Mandant ${mt.tenant.name}` }, icon('building', 15), h('span', { class: 'ellipsis' }, mt.tenant.name)) : null,
-    buildContextSelect(),
+    h('div', { class: 'tb-scope' }),
     buildSearch(),
     h('div', { class: 'tb-right' },
       h('a', { class: 'tb-btn tb-hide-sm', href: '#/instances/new', title: 'Instanz erstellen' }, icon('plus', 17), 'Erstellen'),
@@ -441,15 +442,35 @@ function renderShell() {
   syncNavToggle();
 }
 
-/* Connection context: only shown when the appliance manages more than one cluster/host */
 function buildContextSelect() {
-  if (context.list.length < 2) return null;
-  const sel = h('select', { class: 'input input-sm tb-context', 'aria-label': 'Verbindung (Cluster/Host)', title: 'Verbindung für clusterweite Einstellungen (Speicher, Firewall, SDN, Backup-Jobs)' },
-    context.list.map((c) => h('option', { value: c.id }, `${c.kind === 'cluster' ? 'Cluster' : 'Host'} ${c.name}`)));
-  sel.value = context.id;
-  sel.addEventListener('change', () => setContext(sel.value));
-  onContext((id) => { sel.value = id; });
-  return h('div', { class: 'tb-context-wrap tb-hide-sm' }, icon('globe', 15), sel);
+  const hosts = inventory.connections.flatMap((c) => (c.nodes || []).map((n) => ({ ...n, cid: c.id })))
+    .sort((a, b) => a.node.localeCompare(b.node, 'de', { numeric: true }));
+  function choose(node, id) {
+    hostView.node = node;
+    localStorage.setItem('pvecloud-host-view', node);
+    const { path, query } = parseHash();
+    if (['/instances', '/tasks'].includes(path)) {
+      query.delete('node');
+      history.replaceState(null, '', '#' + path + (query.size ? '?' + query : ''));
+    }
+    if (context.id === id) renderRoute();
+    else setContext(id);
+  }
+  function picker(label, symbol, value, options, change) {
+    const sel = h('select', { class: 'input tb-context', 'aria-label': label },
+      options.map(([key, text]) => h('option', { value: key }, text)));
+    sel.value = value;
+    sel.title = label + ' · ' + sel.selectedOptions[0]?.textContent;
+    sel.addEventListener('change', () => change(sel.value));
+    return h('div', { class: 'tb-context-wrap' }, icon(symbol, 15), sel);
+  }
+  return [
+    hosts.length > 1 || hostView.node ? picker('Hostfilter', 'server', hostView.node,
+      [['', 'Alle Hosts'], ...hosts.map((n) => [n.node, n.node])],
+      (node) => choose(node, hosts.find((n) => n.node === node)?.cid || context.id)) : null,
+    context.list.length > 1 ? picker('Verbindung für Cluster-Einstellungen', 'globe', context.id,
+      context.list.map((c) => [c.id, c.name]), (id) => choose('', id)) : null,
+  ];
 }
 
 onContext(() => { if (session.username && contentHost) renderRoute(); });

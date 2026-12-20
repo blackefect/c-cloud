@@ -8,7 +8,7 @@ import { api, uploadFile, errorText, can } from '../api.js';
 
 // Downloading/uploading images needs Datastore.AllocateTemplate (not granted to tenants)
 const canTpl = () => can('storage', 'Datastore.AllocateTemplate');
-import { resources, onlineNodes, trackTask } from '../store.js';
+import { hostView as scope, resources, onlineNodes, trackTask } from '../store.js';
 import { fmtBytes, fmtDate, volName, sortBy, guestName } from '../util.js';
 import { storageList, contentList } from './common.js';
 import { cloneGuest, guestMenuItems } from './guest-actions.js';
@@ -156,7 +156,7 @@ export async function deleteVolume(node, vol) {
 export default async function imagesPage(ctx) {
   ctx.setTitle('Images & Vorlagen');
   const tab = ctx.query.get('tab') || 'cloud';
-  const nodes = await onlineNodes();
+  const nodes = (await onlineNodes()).filter((name) => !scope.node || name === scope.node);
   let node = ctx.query.get('node') && nodes.includes(ctx.query.get('node')) ? ctx.query.get('node') : nodes[0];
   const body = h('div');
   const nodeSel = nodes.length > 1 ? h('select', { class: 'input', style: { width: 'auto' }, 'aria-label': 'Host' }, nodes.map((n) => h('option', { value: n, selected: n === node }, `Host: ${n}`))) : null;
@@ -413,7 +413,7 @@ function vmTab(el, node, ctx) {
       },
     ],
   });
-  const unsub = resources.subscribe((d) => table.setRows(resources.guests(d).filter((g) => g.template)));
+  const unsub = resources.subscribe((d) => table.setRows(resources.guests(scope.rows(d)).filter((g) => g.template)));
   ctx.onCleanup(unsub);
-  mount(el, card({ title: 'VM- und Container-Vorlagen', subtitle: 'Vorlagen aller Hosts', body: table.el, flush: true }));
+  mount(el, card({ title: 'VM- und Container-Vorlagen', subtitle: scope.node || 'Vorlagen aller Hosts', body: table.el, flush: true }));
 }

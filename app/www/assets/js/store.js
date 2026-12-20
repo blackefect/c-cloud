@@ -23,6 +23,14 @@ export async function loadAppConfig() {
 /* ------------------------------------------------------------------------
    Inventory of the appliance: connected clusters / hosts
    ------------------------------------------------------------------------ */
+// Only scope displayed rows. Provisioning and migration need the full inventory.
+export const hostView = {
+  node: '',
+  rows(data) {
+    return this.node ? (data || []).filter((row) => row.node === this.node) : (data || []);
+  },
+};
+
 export const inventory = { connections: [], loaded: false };
 
 export async function loadConnections() {
@@ -32,6 +40,8 @@ export async function loadConnections() {
   } catch {
     inventory.connections = [];
   }
+  const saved = localStorage.getItem('pvecloud-host-view');
+  hostView.node = inventory.connections.some((c) => c.id === context.id && c.nodes?.some((n) => n.node === saved)) ? saved : '';
   setContext(context.id, inventory.connections.map((c) => ({ id: c.id, name: c.name, kind: c.kind })));
   return inventory.connections;
 }

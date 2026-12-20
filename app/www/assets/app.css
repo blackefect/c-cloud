@@ -199,10 +199,16 @@ body.nav-open .tb-menu-toggle { background: var(--topbar-hover); }
 .tb-tenant .icon { color: var(--topbar-muted); flex: none; }
 @media (max-width: 900px) { .tb-tenant { display: none; } }
 /* connection context (more than one cluster/host) */
-.tb-context-wrap { position: relative; flex: none; display: inline-flex; align-items: center; }
+.topbar .brand { flex: 0 1 190px; min-width: 46px; overflow: hidden; }
+.topbar .tb-search { min-width: 0; flex: 1 1 300px; }
+.topbar .tb-search input { min-width: 0; text-overflow: ellipsis; }
+.tb-right .tb-btn span.tb-hide-sm { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-scope { display: flex; gap: 8px; min-width: 0; flex: 0 1 auto; }
+.tb-scope:empty { display: none; }
+.tb-context-wrap { position: relative; flex: 1 1 190px; min-width: 0; max-width: 230px; display: inline-flex; align-items: center; }
 .tb-context-wrap .icon { position: absolute; left: 10px; color: var(--topbar-muted); pointer-events: none; }
-.tb-context {
-  height: 34px; min-width: 170px; max-width: 260px; padding: 0 28px 0 32px; background: var(--topbar-input);
+.topbar select.tb-context {
+  width: 100%; height: 34px; min-width: 0; text-overflow: ellipsis; padding: 0 28px 0 32px; background-color: var(--topbar-input);
   border: 1px solid var(--topbar-border); color: var(--topbar-text); font: 600 13px var(--font); border-radius: 0;
 }
 .tb-context:focus { border-color: var(--primary); outline: none; }
@@ -911,3 +917,18 @@ a.cell-main { color: var(--primary-ink); }
 .setup-head h1 { font-size: 26px; margin: 0; }
 .setup-head p { margin: 2px 0 0; }
 .setup-nav { display: flex; justify-content: space-between; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--border); }
+
+@media (max-width: 1320px) {
+  .topbar .tb-tenant { display: none; }
+  .tb-right .tb-btn span.tb-hide-sm { display: none; }
+}
+@media (max-width: 900px) {
+  body:has(.tb-scope:not(:empty)) { --topbar-h: 96px; }
+  .topbar:has(.tb-scope:not(:empty)) { padding-bottom: 44px; }
+  .tb-scope { position: absolute; bottom: 8px; left: 10px; right: 10px; }
+  .tb-context-wrap { max-width: none; }
+}
+@media (max-width: 420px) {
+  .topbar { gap: 3px; padding-right: 4px; }
+  .topbar .tb-btn { padding-inline: 5px; }
+}

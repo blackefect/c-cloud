@@ -5,7 +5,7 @@ import {
 } from '../ui.js';
 import { api, cloud, waitTask, taskPath, errorText, can, context, connectionName } from '../api.js';
 import {
-  resources, onlineNodes, appConfig, showTaskLog, refreshClusterTasks, tenancy, loadTenancy, myTenant, tenantById, tenantOfPool,
+  hostView, resources, onlineNodes, appConfig, showTaskLog, refreshClusterTasks, tenancy, loadTenancy, myTenant, tenantById, tenantOfPool,
 } from '../store.js';
 import {
   fmtBytes, buildPropString, buildQemuNet, parseQemuNet, parsePropString, parseSize, splitTags, volName, sortBy,
@@ -93,7 +93,7 @@ export default async function createPage(ctx) {
 
   const st = {
     kind: q.get('type') === 'ct' ? 'ct' : 'vm',
-    node: preTemplate ? preTemplate.node : (q.get('node') && nodes.includes(q.get('node')) ? q.get('node') : (recommended || nodes[0])),
+    node: preTemplate ? preTemplate.node : (q.get('node') && nodes.includes(q.get('node')) ? q.get('node') : (nodes.includes(hostView.node) ? hostView.node : recommended || nodes[0])),
     source: preTemplate ? 'template' : (['image', 'template', 'iso'].includes(q.get('source')) ? q.get('source') : 'image'),
     image: null, // { file, catalog, volid }
     importStorage: '',

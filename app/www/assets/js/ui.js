@@ -325,7 +325,7 @@ export function closeFloating() {
 function onOutside(e) {
   if (!floatEl) return;
   if (floatEl.contains(e.target)) return;
-  if (floatAnchor && floatAnchor.contains(e.target)) return; // anchor click toggles
+  if (floatAnchor?.contains?.(e.target)) return; // anchor click toggles
   closeFloating();
 }
 

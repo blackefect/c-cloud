@@ -2,7 +2,7 @@
 
 import { h, mount, btn, card, pageHeader, createTable, openModal, statusEl, kv, segmented, emptyState, toastOk } from '../ui.js';
 import { api, taskPath, displayUser } from '../api.js';
-import { resources, refreshClusterTasks } from '../store.js';
+import { hostView, resources, refreshClusterTasks } from '../store.js';
 import { parseUPID, taskTitle, taskLabel, taskStatus, fmtDate, fmtRelative, fmtDuration, downloadText, guestName } from '../util.js';
 
 const enc = encodeURIComponent;
@@ -130,8 +130,9 @@ export function taskTable({ node, vmid, limit = 100, title = 'Aufgaben' }) {
 export default async function tasksPage(ctx) {
   ctx.setTitle('Aufgaben');
   let filterMode = ctx.query.get('filter') || 'all';
-  let nodeFilter = ctx.query.get('node') || '';
+  let nodeFilter = hostView.node || ctx.query.get('node') || '';
   const nodeSel = h('select', { class: 'input', style: { width: 'auto', minWidth: '140px' }, 'aria-label': 'Host' }, h('option', { value: '' }, 'Alle Hosts'));
+  nodeSel.hidden = !!hostView.node;
   nodeSel.addEventListener('change', () => { nodeFilter = nodeSel.value; ctx.setQuery({ filter: filterMode, node: nodeFilter || null }); load(); });
   const seg = segmented([['all', 'Alle'], ['running', 'Laufend'], ['errors', 'Fehler']], filterMode, (v) => { filterMode = v; ctx.setQuery({ filter: v, node: nodeFilter || null }); table.rerender(); }, { size: 'sm' });
 

@@ -1,6 +1,6 @@
 import { h, mount, btn, card, pageHeader, stat, meter, guestStatus, statusEl, emptyState, segmented, createTable, nodeStatus } from '../ui.js';
 import { api, session, can, context, displayUser } from '../api.js';
-import { resources, onTasks, showTaskLog, myTenant, loadTenancy, TENANT_ROLES } from '../store.js';
+import { hostView, resources, onTasks, showTaskLog, myTenant, loadTenancy, TENANT_ROLES } from '../store.js';
 import { usageTiles } from './tenants.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
 import { fmtBytes, fmtPct, guestName, guestUrl, taskTitle, taskStatus, fmtRelative, fmtUptime } from '../util.js';
@@ -50,7 +50,7 @@ async function customerDashboard(ctx) {
       h('div', { class: 'stack' }, side)));
 
   const renderStats = (data) => {
-    const guests = resources.guests(data).filter((g) => !g.template);
+    const guests = resources.guests(hostView.rows(data)).filter((g) => !g.template);
     instTable.setRows(guests);
     const cur = myTenant();
     if (cur) { mount(stats, usageTiles(cur.tenant)); return; }
@@ -65,7 +65,7 @@ async function customerDashboard(ctx) {
   // usage of the tenant is computed by the backend from the guest configurations
   ctx.poll(async () => { if (myTenant()) { await loadTenancy(); if (ctx.alive) renderStats(resources.data); } }, 20000);
   ctx.onCleanup(onTasks((tasks) => {
-    const list = tasks.slice(0, 8);
+    const list = hostView.rows(tasks).slice(0, 8);
     mount(tasksBody, list.length ? list.map((t) => {
       const st = taskStatus(t);
       return h('div', { class: 'task-row', role: 'button', tabindex: '0', onclick: () => showTaskLog(t.upid), onkeydown: (e) => { if (e.key === 'Enter') showTaskLog(t.upid); } },
@@ -155,7 +155,8 @@ export default async function dashboard(ctx) {
     } catch (e) { console.warn(e); }
   }
 
-  function renderAll(data) {
+  function renderAll(raw) {
+    const data = hostView.rows(raw);
     const nodes = resources.nodes(data).sort((a, b) => a.node.localeCompare(b.node));
     const guests = resources.guests(data).filter((g) => !g.template);
     const running = guests.filter((g) => g.status === 'running');
@@ -228,7 +229,7 @@ export default async function dashboard(ctx) {
 
   ctx.onCleanup(resources.subscribe(renderAll));
   ctx.onCleanup(onTasks((tasks) => {
-    const list = tasks.slice(0, 8);
+    const list = hostView.rows(tasks).slice(0, 8);
     mount(tasksBody, list.length ? list.map((t) => {
       const st = taskStatus(t);
       return h('div', { class: 'task-row', role: 'button', tabindex: '0', onclick: () => showTaskLog(t.upid), onkeydown: (e) => { if (e.key === 'Enter') showTaskLog(t.upid); } },

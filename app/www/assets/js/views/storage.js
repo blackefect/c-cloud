@@ -5,7 +5,7 @@ import {
   meter, statusEl, kv, segmented, stat,
 } from '../ui.js';
 import { api } from '../api.js';
-import { resources, onlineNodes, trackTask } from '../store.js';
+import { hostView, resources, onlineNodes, trackTask } from '../store.js';
 import { fmtBytes, fmtDate, volName, guestName, uniq } from '../util.js';
 import { uploadDialog, downloadDialog } from './images.js';
 import { restoreBackup, toggleProtect, editBackupNotes } from './instance-tabs.js';
@@ -195,7 +195,8 @@ async function listPage(ctx) {
     pageHeader({ title: 'Speicher & Volumes', subtitle: 'Datenträger, Netzwerkspeicher und deren Inhalte', actions: [menuButton('Speicher hinzufügen', addMenu, { kind: 'primary', icon: 'plus' })] }),
     tiles,
     card({ body: table.el, flush: true }));
-  const unsub = resources.subscribe((d) => {
+  const unsub = resources.subscribe((raw) => {
+    const d = hostView.rows(raw);
     const st = resources.storages(d);
     table.setRows(st);
     const seen = new Map();

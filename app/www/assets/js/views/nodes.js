@@ -4,8 +4,8 @@ import {
   h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, toast, alertBox, badge, emptyState, showContextMenu,
   tabsNav, meter, statusEl, kv, segmented, stat, nodeStatus, loading, infoDialog,
 } from '../ui.js';
-import { api, cloud, can } from '../api.js';
-import { resources, trackTask } from '../store.js';
+import { api, cloud, can, context } from '../api.js';
+import { hostView, resources, trackTask } from '../store.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
 import { fmtBytes, fmtPct, fmtUptime, sortBy } from '../util.js';
 import { consoleUrl, openConsoleWindow } from './guest-actions.js';
@@ -53,10 +53,11 @@ async function listPage(ctx) {
   const clusterEntry = (cluster || []).find((x) => x.type === 'cluster');
   const ipOf = new Map((cluster || []).filter((x) => x.type === 'node').map((x) => [x.name, x.ip]));
   mount(ctx.el,
-    pageHeader({ title: 'Hosts', subtitle: clusterEntry ? `Cluster „${clusterEntry.name}“ · ${clusterEntry.quorate ? 'Quorum vorhanden' : 'KEIN Quorum'}` : 'Einzelner Host (kein Cluster)' }),
+    pageHeader({ title: 'Hosts', subtitle: !hostView.node && context.list.length > 1 ? 'Alle Verbindungen' : clusterEntry ? `Cluster „${clusterEntry.name}“ · ${clusterEntry.quorate ? 'Quorum vorhanden' : 'KEIN Quorum'}` : 'Einzelner Host (kein Cluster)' }),
     info,
     card({ body: table.el, flush: true }));
-  ctx.onCleanup(resources.subscribe((d) => {
+  ctx.onCleanup(resources.subscribe((raw) => {
+    const d = hostView.rows(raw);
     const nodes = resources.nodes(d).map((n) => ({ ...n, ip: ipOf.get(n.node) }));
     table.setRows(nodes);
     const online = nodes.filter((n) => n.status === 'online');
