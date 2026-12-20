@@ -1,7 +1,7 @@
 // Hosts: list and detail (overview, shell, services, updates, disks, firewall, syslog, system, tasks)
 
 import {
-  h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, toast, alertBox, badge, emptyState,
+  h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, toast, alertBox, badge, emptyState, showContextMenu,
   tabsNav, meter, statusEl, kv, segmented, stat, nodeStatus, loading, infoDialog,
 } from '../ui.js';
 import { api, cloud, can } from '../api.js';
@@ -23,6 +23,16 @@ async function listPage(ctx) {
   const table = createTable({
     rowKey: (n) => n.node, defaultSort: { key: 'node', dir: 'asc' },
     onRowClick: (n) => { location.hash = `#/node/${enc(n.node)}`; },
+    onRowContextMenu: (n, e) => showContextMenu(e.clientX, e.clientY, [
+      { label: 'Host öffnen', icon: 'server', onClick: () => { location.hash = `#/node/${enc(n.node)}`; } },
+      { label: 'Shell öffnen', icon: 'terminal', disabled: n.status !== 'online', onClick: () => openConsoleWindow({ type: 'shell', node: n.node, mode: 'xtermjs' }) },
+      'sep',
+      { label: 'Alle Instanzen starten', icon: 'play', onClick: () => bulkGuests(n.node, 'startall') },
+      { label: 'Alle Instanzen stoppen', icon: 'stop', danger: true, onClick: () => bulkGuests(n.node, 'stopall') },
+      'sep',
+      { label: 'Host neu starten', icon: 'restart', danger: true, onClick: () => powerNode(n.node, 'reboot') },
+      { label: 'Host herunterfahren', icon: 'power', danger: true, onClick: () => powerNode(n.node, 'shutdown') },
+    ]),
     columns: [
       { key: 'node', title: 'Host', sort: true, render: (n) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, '▣'), h('div', null, h('div', { class: 'cell-main' }, n.node), h('div', { class: 'cell-sub' }, n.ip || ''))) },
       { key: 'status', title: 'Status', sort: true, render: (n) => nodeStatus(n) },

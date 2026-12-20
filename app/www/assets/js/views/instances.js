@@ -1,4 +1,4 @@
-import { h, mount, btn, card, pageHeader, meter, guestStatus, createTable, emptyState, menuButton, tagBadges, segmented, icon, toast, confirmDialog, formDialog, copyInline } from '../ui.js';
+import { h, mount, btn, card, pageHeader, meter, guestStatus, createTable, emptyState, menuButton, tagBadges, segmented, icon, toast, confirmDialog, formDialog, copyInline, showContextMenu } from '../ui.js';
 import { api, cloud } from '../api.js';
 import { resources, guestIps, requestIps, onIpUpdate, trackTask, tenancy, tenantOfPool } from '../store.js';
 import { fmtBytes, fmtPct, fmtUptime, guestName, guestUrl, debounce } from '../util.js';
@@ -104,6 +104,7 @@ export default async function instances(ctx) {
     defaultSort: { key: 'vmid', dir: 'asc' },
     searchExtra: (g) => `${(guestIps(g) || []).join(' ')} ${g.tags || ''} ${g.pool || ''} ${(tenantOfPool(g.pool) || {}).name || ''}`,
     onRowClick: (g) => { location.hash = guestUrl(g); },
+    onRowContextMenu: (g, e) => showContextMenu(e.clientX, e.clientY, [...guestMenuItems(g), 'sep', { label: 'In Ordner verschieben', icon: 'folder', onClick: () => moveToFolder(g) }]),
     rowClass: (g) => (g.template ? 'dim' : null),
     columns: [
       {
@@ -203,11 +204,16 @@ export default async function instances(ctx) {
   treeSearch.addEventListener('input', renderTree);
 
   function treeLeaf(g) {
-    return h('div', { class: 'instance-tree-leaf' },
+    const leaf = h('div', { class: 'instance-tree-leaf' },
       h('a', { href: guestUrl(g), class: 'cell-main' }, guestName(g)),
       h('span', { class: 'cell-sub' }, `${g.type === 'lxc' ? 'Container' : 'VM'} · ${g.vmid} · ${g.node}`),
       guestStatus(g),
       btn('Ordner ändern', { size: 'sm', icon: 'folder', onClick: () => moveToFolder(g) }));
+    leaf.addEventListener('contextmenu', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      showContextMenu(e.clientX, e.clientY, [...guestMenuItems(g), 'sep', { label: 'In Ordner verschieben', icon: 'folder', onClick: () => moveToFolder(g) }]);
+    });
+    return leaf;
   }
 
   function renderTree() {

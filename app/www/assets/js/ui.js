@@ -395,6 +395,11 @@ export function showMenu(anchor, items, opts = {}) {
   return shown;
 }
 
+export function showContextMenu(x, y, items) {
+  const anchor = { getBoundingClientRect: () => ({ left: x, right: x + 1, top: y, bottom: y + 1 }) };
+  return showMenu(anchor, items, { align: 'left' });
+}
+
 export function menuButton(label, items, opts = {}) {
   const b = btn(label, { ...opts, caret: opts.caret !== false && !opts.iconOnly });
   b.setAttribute('aria-haspopup', 'menu');
@@ -830,7 +835,7 @@ function cmp(a, b) {
 
 export function createTable(opts) {
   const {
-    columns, rowKey = (r) => r.id, selectable = false, onSelectionChange, onRowClick, empty = 'Keine Einträge vorhanden.',
+    columns, rowKey = (r) => r.id, selectable = false, onSelectionChange, onRowClick, onRowContextMenu, empty = 'Keine Einträge vorhanden.',
     search = false, searchPlaceholder = 'Filtern …', toolbar, actions, defaultSort, rowClass, footer = true, compact,
     bulkActions, maxRows = 2000, searchExtra, filter,
   } = opts;
@@ -971,6 +976,11 @@ export function createTable(opts) {
             onRowClick(r, e);
           });
         }
+        if (onRowContextMenu) tr.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onRowContextMenu(r, e);
+        });
         frag.append(tr);
       }
       tbody.replaceChildren(frag);
