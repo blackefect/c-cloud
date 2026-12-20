@@ -39,7 +39,7 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -1530,6 +1530,29 @@ class Handler(BaseHTTPRequestHandler):
             "python": sys.version.split()[0],
         }
 
+    def h_network_labels(self, user, _m, body, _q):
+        if self.command == "GET":
+            if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
+                raise ApiError(403, "Keine Berechtigung")
+            return self.settings.load().get("network_labels") or {}
+        self.need(user, "Sys.Modify")
+        labels = body.get("labels") or {}
+        if not isinstance(labels, dict):
+            raise ApiError(400, "Netzwerknamen müssen hostweise angegeben werden")
+        clean = {}
+        for node, entries in labels.items():
+            if not isinstance(node, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", node) or not isinstance(entries, dict):
+                raise ApiError(400, "Ungültige Hostzuordnung")
+            clean[node] = {}
+            for iface, name in entries.items():
+                name = re.sub(r"\s+", " ", str(name or "")).strip()
+                if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", iface) or len(name) > 80:
+                    raise ApiError(400, "Ungültiger Interface-Name oder Netzwerkname")
+                if name:
+                    clean[node][iface] = name
+        self.settings.update(network_labels=clean)
+        return clean
+
     def _apply_settings(self, body):
         if "brand" in body:
             brand = re.sub(r"\s+", " ", str(body.get("brand") or "")).strip()
@@ -2045,6 +2068,8 @@ for _r in [
     ("GET", "/cloud/instance-folders", "h_instance_folders", True),
     ("PUT", "/cloud/instance-folders", "h_instance_folders", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
+    ("GET", "/cloud/network-labels", "h_network_labels", True),
+    ("PUT", "/cloud/network-labels", "h_network_labels", True),
     ("PUT", "/cloud/appliance/settings", "h_appliance_settings", True),
     ("POST", "/cloud/appliance/certificate", "h_appliance_certificate", True),
     ("POST", "/cloud/appliance/export", "h_appliance_export", True),

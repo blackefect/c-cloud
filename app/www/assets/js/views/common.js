@@ -85,9 +85,10 @@ const bridgeLabel = (i) => `${i.iface}${i.cidr ? ` – ${i.cidr}` : ''}${i.comme
  */
 export async function bridgeOptions(node, current) {
   const conn = connectionOfNode(node);
-  const [ifaces, vnets] = await Promise.all([
+  const [ifaces, vnets, labels] = await Promise.all([
     hostInterfaces(node),
     api.get('/cluster/sdn/vnets', null, connOpts(node)).then((l) => l || []).catch(() => []),
+    cloudRequest('GET', '/cloud/network-labels').catch(() => ({})),
   ]);
   const byName = new Map(ifaces.map((i) => [i.iface, i]));
   const vlans = linuxVlans(ifaces);
@@ -109,8 +110,9 @@ export async function bridgeOptions(node, current) {
     for (const [zone, vnet] of tvnets) { const v = vnets.find((x) => x.vnet === vnet); add(vnet, v ? vnetLabel(v) : `${vnet} – SDN ${zone}`); }
   }
   if (!fromTenant) {
-    for (const i of sortBy(ifaces.filter(isBridgeIface), (x) => x.iface)) add(i.iface, bridgeLabel(i));
-    for (const v of vlans) add(netChoice(v.bridge, v.tag), vlanLabel(v));
+    const named = (iface, fallback) => labels && labels[node] && labels[node][iface] ? `${labels[node][iface]} · ${fallback}` : fallback;
+    for (const i of sortBy(ifaces.filter(isBridgeIface), (x) => x.iface)) add(i.iface, named(i.iface, bridgeLabel(i)));
+    for (const v of vlans) add(netChoice(v.bridge, v.tag), named(v.iface, vlanLabel(v)));
     for (const v of vnets) add(v.vnet, vnetLabel(v));
   }
   if (current) {

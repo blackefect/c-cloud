@@ -1,7 +1,7 @@
 // Networks: host interfaces (bridges, bonds, VLANs) and SDN (zones, VNets, subnets)
 
 import { h, mount, btn, card, pageHeader, createTable, menuButton, formDialog, confirmDialog, toastOk, alertBox, badge, emptyState, tabsNav, statusEl } from '../ui.js';
-import { api } from '../api.js';
+import { api, cloud } from '../api.js';
 import { onlineNodes, trackTask } from '../store.js';
 import { sortBy, isCidr4, isIp4, isCidr6, isIp6 } from '../util.js';
 
@@ -79,6 +79,7 @@ function ifaceParams(type, v, cur) {
 function hostView(el, ctx, nodes) {
   let node = ctx.query.get('node') && nodes.includes(ctx.query.get('node')) ? ctx.query.get('node') : nodes[0];
   let ifaces = [];
+  let labels = {};
   const banner = h('div');
   const nodeSel = nodes.length > 1 ? h('select', { class: 'input', style: { width: 'auto' } }, nodes.map((n) => h('option', { value: n, selected: n === node }, n))) : null;
   if (nodeSel) nodeSel.addEventListener('change', () => { node = nodeSel.value; ctx.setQuery({ node }); load(); });
@@ -87,6 +88,7 @@ function hostView(el, ctx, nodes) {
     rowKey: (i) => i.iface, defaultSort: { key: 'iface', dir: 'asc' },
     toolbar: nodeSel ? h('div', { class: 'flex' }, h('span', { class: 'small muted' }, 'Host'), nodeSel) : null,
     columns: [
+      { key: 'label', title: 'Netzwerkname', sort: (i) => labels[node]?.[i.iface] || i.iface, render: (i) => labels[node]?.[i.iface] ? h('div', null, h('div', { class: 'cell-main' }, labels[node][i.iface]), h('div', { class: 'cell-sub mono' }, i.iface)) : h('span', { class: 'muted small' }, 'Nicht benannt') },
       { key: 'iface', title: 'Name', sort: true, render: (i) => h('div', null, h('div', { class: 'cell-main mono' }, i.iface), i.altnames ? h('div', { class: 'cell-sub' }, [].concat(i.altnames).join(', ')) : null) },
       { key: 'type', title: 'Typ', sort: true, render: (i) => IF_TYPES[i.type] || i.type },
       { key: 'active', title: 'Status', render: (i) => (Number(i.active) ? statusEl('Aktiv', 'ok') : statusEl('Inaktiv', 'off')) },
@@ -104,6 +106,8 @@ function hostView(el, ctx, nodes) {
       {
         key: 'actions', title: '', className: 'col-actions',
         render: (i) => (['bridge', 'bond', 'vlan', 'eth'].includes(i.type) ? menuButton('Aktionen', [
+          { label: labels[node]?.[i.iface] ? 'Netzwerk umbenennen' : 'Netzwerk benennen', icon: 'edit', onClick: () => renameNetwork(i) },
+          'sep',
           { label: 'Bearbeiten', icon: 'edit', onClick: () => edit(i) },
           i.type !== 'eth' ? 'sep' : null,
           i.type !== 'eth' ? { label: 'Löschen', icon: 'trash', danger: true, onClick: () => remove(i) } : null,
@@ -112,8 +116,25 @@ function hostView(el, ctx, nodes) {
     ],
   });
 
+  async function renameNetwork(i) {
+    const r = await formDialog({
+      title: 'Netzwerk benennen', icon: 'network', submitText: 'Speichern',
+      intro: `Der Anzeigename gilt für ${node} und wird bei der Instanzerstellung als Auswahl angezeigt.`,
+      fields: [{ name: 'name', label: 'Anzeigename', value: labels[node]?.[i.iface] || '', placeholder: 'z. B. Produktion', required: true, pattern: /^.{1,80}$/, patternMsg: '1 bis 80 Zeichen' }],
+      onSubmit: async (v) => {
+        const next = { ...labels, [node]: { ...(labels[node] || {}), [i.iface]: v.name.trim() } };
+        const saved = await cloud.put('/cloud/network-labels', { labels: next });
+        labels = saved || next;
+        table.setRows(ifaces);
+        toastOk('Netzwerkname gespeichert');
+      },
+    });
+    return r;
+  }
+
   async function load() {
     try {
+      labels = await cloud.get('/cloud/network-labels').catch(() => ({})) || {};
       const res = await api.get(`/nodes/${enc(node)}/network`, null, { full: true });
       ifaces = res.data || [];
       table.setRows(ifaces);
