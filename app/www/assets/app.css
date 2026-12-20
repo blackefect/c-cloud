@@ -257,8 +257,8 @@ body.nav-open .tb-menu-toggle { background: var(--topbar-hover); }
 .nav-footer a { color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; }
 .nav-backdrop { display: none; }
 
-.main { margin-left: var(--sidebar-w); padding-top: var(--topbar-h); min-height: 100vh; transition: margin-left .18s ease; }
-.content { padding: 24px 32px 56px; max-width: 1680px; }
+.main { margin-left: var(--sidebar-w); padding-top: var(--topbar-h); min-height: 100vh; min-height: 100dvh; transition: margin-left .18s ease; }
+.content { width: 100%; min-height: calc(100vh - var(--topbar-h)); min-height: calc(100dvh - var(--topbar-h)); padding: 24px 32px 56px; max-width: none; }
 
 /* wide screens: the menu button collapses the sidebar */
 @media (min-width: 1001px) {
