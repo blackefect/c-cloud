@@ -668,10 +668,6 @@ class Inventory:
     # ---------------------------------------------------------------- status
     def status(self):
         specs = self.specs()
-        guests_by_vmid = {}
-        for g in self.guests():
-            guests_by_vmid.setdefault(int(g.get("vmid", 0)), set()).add(g["connection"])
-        conflicts = sorted(v for v, c in guests_by_vmid.items() if len(c) > 1)
         out = []
         conns = self.connections()
         for cid, spec in sorted(specs.items(), key=lambda x: x[1].get("name", x[0]).lower()):
@@ -689,6 +685,6 @@ class Inventory:
                 "version": entry.get("version") or spec.get("version"),
                 "ok": entry.get("ok"), "error": entry.get("error"), "checked": entry.get("checked"),
                 "sync": self.sync_state.get(cid), "added": spec.get("added"), "added_by": spec.get("added_by"),
-                "conflicts": [v for v in conflicts if cid in guests_by_vmid.get(v, ())],
+                "conflicts": [],
             })
         return out

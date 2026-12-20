@@ -85,10 +85,10 @@ export default async function createPage(ctx) {
   const canDownload = can('storage', 'Datastore.AllocateTemplate');
   const presetTenant = mine ? mine.tenant : (tenancy.operator && q.get('tenant') ? tenantById(q.get('tenant')) : null);
   const flavors = (appConfig.flavors && appConfig.flavors.length ? appConfig.flavors : FALLBACK_FLAVORS);
-  const existingIds = new Set(resources.guests(d).map((g) => Number(g.vmid)));
+  const existingIds = () => new Set(resources.guests(d).filter((g) => g.connection === nodeConn.get(st.node)).map((g) => Number(g.vmid)));
   const load = makeLoader();
 
-  const preTemplate = q.get('template') ? resources.guest(Number(q.get('template')), d) : null;
+  const preTemplate = q.get('template') ? resources.guest(Number(q.get('template')), d, q.get('node') ? { node: q.get('node') } : {}) : null;
   const defFlavor = flavors.find((f) => f.id === 's') || flavors[0];
 
   const st = {
@@ -140,7 +140,7 @@ export default async function createPage(ctx) {
   const sourceLabel = () => {
     if (isVm()) {
       if (st.source === 'image') return st.image ? (catalogItem() ? catalogItem().name : st.image.file) : null;
-      if (st.source === 'template') { const g = st.template ? resources.guest(st.template) : null; return g ? `Vorlage ${guestName(g)}` : null; }
+      if (st.source === 'template') { const g = st.template ? resources.guest(st.template, undefined, { node: st.node }) : null; return g ? `Vorlage ${guestName(g)}` : null; }
       return st.iso ? volName(st.iso) : null;
     }
     if (!st.ct) return null;
@@ -175,17 +175,18 @@ export default async function createPage(ctx) {
   async function nextIdFor(t) {
     const range = t && t.vmid_range;
     if (!range) {
-      let id = await nextId();
-      while (existingIds.has(id)) id++;
+      let id = await nextId(st.node);
+      const taken = existingIds();
+      while (taken.has(id)) id++;
       return id;
     }
     let tries = 0;
     for (let id = range[0]; id <= range[1] && tries < 40; id++) {
-      if (existingIds.has(id)) continue;
+      if (existingIds().has(id)) continue;
       tries++;
       try {
         // returns the ID if it is free in the whole cluster, fails otherwise
-        if (Number(await api.get('/cluster/nextid', { vmid: id })) === id) return id;
+        if (Number(await api.get('/cluster/nextid', { vmid: id, node: st.node })) === id) return id;
       } catch { /* taken */ }
     }
     return range[0];
@@ -295,7 +296,7 @@ export default async function createPage(ctx) {
       const sel = h('select', { class: 'input', style: { width: 'auto' }, 'aria-label': 'Host', title: 'Die Empfehlung berücksichtigt freien Arbeitsspeicher, CPU-Last und Hardware-Virtualisierung' },
         nodes.map((n) => h('option', { value: n, selected: n === st.node }, `Host: ${n}${multi ? ` · ${connectionName(nodeConn.get(n))}` : ''}${n === recommended ? ' (empfohlen)' : ''}`)));
       sel.addEventListener('change', () => {
-        st.node = sel.value; st.image = null; st.ct = null; st.iso = ''; st.bridge = ''; st.storage = '';
+        st.node = sel.value; st.image = null; st.ct = null; st.iso = ''; st.bridge = ''; st.storage = ''; st.vmid = null;
         renderContent(); updateSummary();
       });
       top.append(sel);
@@ -461,7 +462,7 @@ export default async function createPage(ctx) {
     };
     const render = () => {
       grid.replaceChildren(...sortBy(all, (g) => guestName(g).toLowerCase()).map((g) => choice({
-        selected: st.template === Number(g.vmid),
+        selected: st.template === Number(g.vmid) && st.node === g.node,
         title: guestName(g), sub: `ID ${g.vmid} · ${g.node}`, mono: osMonogram(g.name),
         specs: [badge(`${g.maxcpu} vCPU`), badge(fmtBytes(g.maxmem)), badge(fmtBytes(g.maxdisk))],
         onClick: () => pick(g),
@@ -470,7 +471,7 @@ export default async function createPage(ctx) {
     mount(el, grid, info);
     render();
     if (st.template) {
-      const g = all.find((x) => Number(x.vmid) === st.template);
+      const g = all.find((x) => Number(x.vmid) === st.template && x.node === st.node) || all.find((x) => Number(x.vmid) === st.template);
       if (g) pick(g);
     }
     return {
@@ -767,7 +768,7 @@ export default async function createPage(ctx) {
     if (!st.vmid || !inRange(Number(st.vmid), targetTenant())) st.vmid = await nextIdFor(targetTenant());
     const vm = isVm();
     const snippet = snippetVolid();
-    const baseIdCheck = vmidValidator(existingIds);
+    const baseIdCheck = vmidValidator(existingIds());
     const tenantPools = async () => (await poolOptions()).map(([id, label]) => {
       const t = tenantOfPool(id);
       return [id, t ? (t.id === id ? `Mandant: ${t.name}` : `Mandant ${t.name}: ${id}`) : label];
@@ -1008,7 +1009,7 @@ export default async function createPage(ctx) {
       });
       plan.push({ label: `Disk auf ${st.disk} GiB vergrößern`, run: (setDetail) => resizeTo(setDetail, 'scsi0') });
     } else if (vm && st.source === 'template') {
-      const tg = resources.guest(st.template);
+      const tg = resources.guest(st.template, undefined, { node: st.node });
       const info = st.templateInfo;
       plan.push({
         label: 'Vorlage klonen',
@@ -1150,7 +1151,7 @@ export default async function createPage(ctx) {
         it.detail.textContent = errorText(e);
         refreshClusterTasks();
         resources.refresh().catch(() => {});
-        const created = resources.guest(st.vmid);
+        const created = resources.guest(st.vmid, undefined, { node: st.node });
         mount(resultEl, h('div', { class: 'mt-16' }, alertBox('danger', `Schritt „${it.label}“ ist fehlgeschlagen: ${errorText(e)}`, 'Erstellung fehlgeschlagen', [
           e.upid ? btn('Protokoll anzeigen', { size: 'sm', icon: 'list', onClick: () => showTaskLog(e.upid) }) : null,
           created ? btn('Zur Instanz', { size: 'sm', href: instUrl }) : null,

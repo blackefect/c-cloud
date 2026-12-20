@@ -122,7 +122,12 @@ export const resources = {
   nodes(d = resData) { return (d || []).filter((r) => r.type === 'node'); },
   storages(d = resData) { return (d || []).filter((r) => r.type === 'storage'); },
   pools(d = resData) { return (d || []).filter((r) => r.type === 'pool'); },
-  guest(vmid, d = resData) { return (d || []).find((r) => (r.type === 'qemu' || r.type === 'lxc') && Number(r.vmid) === Number(vmid)); },
+  guest(vmid, d = resData, scope = {}) {
+    const matches = (d || []).filter((r) => (r.type === 'qemu' || r.type === 'lxc') && Number(r.vmid) === Number(vmid)
+      && (!scope.node || r.node === scope.node) && (!scope.connection || r.connection === scope.connection)
+      && (!scope.type || r.type === scope.type));
+    return matches.length === 1 ? matches[0] : null;
+  },
 };
 
 document.addEventListener('visibilitychange', () => {

@@ -39,7 +39,7 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -1840,7 +1840,19 @@ class Handler(BaseHTTPRequestHandler):
     def aggregate(self, user, key, query):
         params = {k: v[0] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
         if key == "/cluster/nextid":
-            return self.next_id(user, params.get("vmid"))
+            node = params.get("node")
+            if node:
+                cid = self.inv.node_owner(node)
+                if not cid:
+                    return self.send_error_json(404, "Host nicht gefunden: %s" % node)
+            else:
+                cid = self.headers.get("X-PVE-Connection")
+                if not cid:
+                    conns = self.inv.connections()
+                    if len(conns) != 1:
+                        return self.send_error_json(400, "Bitte einen Zielhost für die VMID-Prüfung wählen")
+                    cid = next(iter(conns))
+            return self.next_id(user, cid, params.get("vmid"))
         results = self._each(user, key, params)
         failed = [cid for cid, _d, err in results if err]
         if failed and len(failed) == len(results) and results:
@@ -1864,33 +1876,30 @@ class Handler(BaseHTTPRequestHandler):
                 for item in data or []:
                     if isinstance(item, dict):
                         item = dict(item, connection=cid)
+                        if key == "/cluster/resources" and item.get("type") in ("qemu", "lxc"):
+                            item["id"] = "%s:%s" % (cid, item.get("id", "%s/%s" % (item.get("type"), item.get("vmid"))))
                     out.append(item)
             if key == "/cluster/tasks":
                 out.sort(key=lambda t: -(t.get("starttime") or 0))
         extra = [("X-PVE-Cloud-Partial", ",".join(failed))] if failed else ()
         return self.send_json(200, {"data": out}, extra=extra)
 
-    def next_id(self, user, wanted):
-        taken = self.inv.all_vmids()
-        results = self._each(user, "/cluster/nextid", {"vmid": wanted} if wanted else {})
+    def next_id(self, user, cid, wanted):
+        params = {"vmid": wanted} if wanted else {}
+        try:
+            data = self.user_call(cid, user, "GET", "/cluster/nextid", params)
+        except PveError as err:
+            if wanted:
+                return self.send_error_json(400, "VM %s ist auf dieser Verbindung bereits vergeben" % wanted,
+                                            {"vmid": "VM %s ist bereits vergeben" % wanted})
+            return self.send_error_json(err.status, str(err))
         if wanted:
             try:
                 vmid = int(wanted)
             except ValueError:
                 return self.send_error_json(400, "Parameter verification failed.", {"vmid": "ungültig"})
-            bad = [cid for cid, _d, err in results if err] if results else []
-            if vmid in taken or bad:
-                return self.send_error_json(400, "VM %d already exists" % vmid, {"vmid": "VM %d already exists" % vmid})
             return self.send_json(200, {"data": str(vmid)})
-        cands = [int(d) for _cid, d, err in results if not err and str(d).isdigit()]
-        cand = max(cands) if cands else 100
-        for _ in range(500):
-            if cand not in taken:
-                ok = all(not err for _c, _d, err in self._each(user, "/cluster/nextid", {"vmid": cand}))
-                if ok:
-                    return self.send_json(200, {"data": str(cand)})
-            cand += 1
-        return self.send_error_json(500, "Keine freie VMID gefunden")
+        return self.send_json(200, {"data": str(data)})
 
     # -- websockets, console, static assets of the hosts -----------------------------------
     def gateway_ws(self, user, apipath, target):

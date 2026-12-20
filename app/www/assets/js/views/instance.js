@@ -27,7 +27,7 @@ export default async function instance(ctx) {
     [status, config] = await Promise.all([api.get(`${base}/status/current`), api.get(`${base}/config`)]);
   } catch (e) {
     const res = await resources.load().catch(() => null);
-    const moved = res && resources.guest(vmid, res);
+    const moved = res && resources.guest(vmid, res, { type });
     if (moved && (moved.node !== node || moved.type !== type)) {
       location.replace(guestUrl(moved, ctx.params.tab));
       return;
@@ -194,7 +194,7 @@ function overviewTab(el, inst, getIps) {
     const st = inst.status;
     const g = inst.g();
     const running = st.status === 'running';
-    const res = resources.data ? resources.guest(vmid) : null;
+    const res = resources.data ? resources.guest(vmid, undefined, { node, type }) : null;
     const ipsNow = getIps();
     const meta = parsePropString(c.meta);
     const agent = parsePropString(c.agent, 'enabled');

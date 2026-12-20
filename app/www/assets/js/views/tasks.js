@@ -9,7 +9,7 @@ const enc = encodeURIComponent;
 
 function guestRef(t) {
   if (!t.id || !/^\d+$/.test(String(t.id))) return t.id || '';
-  const g = resources.data ? resources.guest(Number(t.id)) : null;
+  const g = resources.data ? resources.guest(Number(t.id), undefined, { node: t.node }) : null;
   if (!g) return `ID ${t.id}`;
   return h('a', { href: `#/instance/${enc(g.node)}/${g.type}/${g.vmid}`, onclick: (e) => e.stopPropagation() }, `${guestName(g)} (${g.vmid})`);
 }

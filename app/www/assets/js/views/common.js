@@ -172,8 +172,8 @@ export async function poolOptions() {
   return sortBy(pools || [], (p) => p.poolid).map((p) => [p.poolid, p.comment ? `${p.poolid} – ${p.comment}` : p.poolid]);
 }
 
-export async function nextId() {
-  return Number(await api.get('/cluster/nextid'));
+export async function nextId(node) {
+  return Number(await api.get('/cluster/nextid', node ? { node } : undefined));
 }
 
 export async function savedKeys() {

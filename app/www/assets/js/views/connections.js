@@ -255,7 +255,7 @@ async function listPage(ctx) {
       h('div', { class: 'grid grid-3' },
         card({ body: kv([['Verbindungen', String(list.length)], ['Hosts', String(totalNodes)], ['Instanzen', String(totalGuests)]]) }),
         card({ body: kv([['Erreichbar', `${list.filter((c) => c.ok).length} von ${list.length}`], ['Abgleich ok', `${list.filter((c) => c.sync && c.sync.ok).length} von ${list.length}`]]) }),
-        card({ body: h('div', { class: 'small muted' }, 'Knotennamen müssen im gesamten Inventar eindeutig sein. VM-IDs werden verbindungsübergreifend vergeben, damit Instanzen zwischen Hosts migriert werden können.') })),
+        card({ body: h('div', { class: 'small muted' }, 'VM-IDs sind innerhalb eines Proxmox-Clusters eindeutig. Getrennte Verbindungen können dieselbe VM-ID verwenden.') })),
       conflicts.length ? alertBox('warning', `Folgende VM-IDs existieren auf mehreren Verbindungen: ${conflicts.join(', ')}. Eine Migration zwischen diesen Verbindungen ist für diese Instanzen erst nach einer Umnummerierung möglich.`, 'Doppelte VM-IDs') : null,
       card({ title: 'Inventar', flush: true, body: tree }));
   }

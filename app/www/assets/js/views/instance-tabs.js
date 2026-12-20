@@ -211,7 +211,7 @@ export function backupColumns({ node, showGuest = false, onChange, existingVmid 
     showGuest ? {
       key: 'vmid', title: 'Instanz', sort: (b) => Number(b.vmid), search: (b) => `${b.vmid} ${guestLabel(b)}`,
       render: (b) => {
-        const g = resources.data ? resources.guest(b.vmid) : null;
+        const g = resources.data ? resources.guest(b.vmid, undefined, { node: nodeOf(b) }) : null;
         return h('div', null, g ? h('a', { class: 'cell-main', href: `#/instance/${enc(g.node)}/${g.type}/${g.vmid}/backups` }, guestName(g)) : h('span', { class: 'cell-main' }, guestLabel(b)),
           h('div', { class: 'cell-sub' }, `${isCt(b) ? 'Container' : 'VM'} ${b.vmid}${g ? '' : ' · gelöscht'}`));
       },
@@ -232,7 +232,7 @@ export function backupColumns({ node, showGuest = false, onChange, existingVmid 
         btn('Wiederherstellen', {
           size: 'sm', icon: 'restart',
           onClick: async () => {
-            const g = resources.data ? resources.guest(b.vmid) : null;
+            const g = resources.data ? resources.guest(b.vmid, undefined, { node: nodeOf(b) }) : null;
             const ex = existingVmid ? existingVmid === Number(b.vmid) : !!g;
             const choice = ex && !existingVmid ? await restoreChoice() : (existingVmid ? 'overwrite' : 'new');
             if (!choice) return;
