@@ -108,6 +108,9 @@ def run(check):
     status, msg = admin("POST", "/cloud/connections", {"host": "127.0.0.1", "port": px1.port, "fingerprint": "00" * 32,
                                                      "auth": {"type": "password", "password": "root-password"}})
     check("pinned certificate", status == 495 and "geändert" in msg)
+    check("wrong password of a host does not look like the end of the session", admin("POST", "/cloud/connections", {
+        "host": "127.0.0.1", "port": px1.port, "fingerprint": px1.fingerprint, "name": "alpha",
+        "auth": {"type": "password", "username": "root@pam", "password": "wrong"}})[0] == 400)
     add_host(admin, px1, "alpha")
     add_host(admin, px2, "beta")
     conns = admin("GET", "/cloud/connections")[1]

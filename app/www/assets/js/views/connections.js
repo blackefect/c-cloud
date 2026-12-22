@@ -2,14 +2,14 @@
 // Adding a host: certificate check (fingerprint pinning) → one-time administrator login → the
 // appliance creates its own service account and token there; the credentials are not stored.
 
-import { h, mount, btn, card, pageHeader, menuButton, confirmDialog, toastOk, alertBox, badge, emptyState, statusEl, kv, openModal, formDialog, createForm, loading, icon, errorBox, createTable } from '../ui.js';
+import { h, mount, btn, card, faint, pageHeader, moreMenu, confirmAction, toast, toastOk, alertBox, badge, emptyState, statusEl, kv, openModal, formDialog, createForm, loading, icon, errorBox, createTable } from '../ui.js';
 import { addPbs, renderPbs } from './pbs.js';
 import { cloud, can, errorText } from '../api.js';
 import { loadConnections, resources } from '../store.js';
-import { fmtDate, fmtRelative } from '../util.js';
+import { enc, fmtDate, fmtRelative, sumBy } from '../util.js';
+import { certName } from './common.js';
 
-const enc = encodeURIComponent;
-const cn = (dn) => { const m = /commonName=([^,]+)/.exec(dn || ''); return m ? m[1] : (dn || '–'); };
+const url = (c) => `/cloud/connections/${enc(c.id)}`;
 const canModify = () => can('appliance', 'Sys.Modify');
 
 function connStatus(c) {
@@ -22,7 +22,7 @@ function connStatus(c) {
 
 function syncStatus(c) {
   const s = c.sync;
-  if (!s) return h('span', { class: 'faint' }, 'noch nicht abgeglichen');
+  if (!s) return faint('noch nicht abgeglichen');
   return s.ok
     ? h('span', { title: fmtDate(s.at, true) }, statusEl(`Abgeglichen ${fmtRelative(s.at)}`, 'ok'))
     : h('span', { title: (s.errors || []).join('\n') }, statusEl(`${(s.errors || []).length} Fehler beim Abgleich`, 'err'));
@@ -30,12 +30,16 @@ function syncStatus(c) {
 
 const kindLabel = (c) => (c.kind === 'cluster' ? `Cluster${c.cluster ? ` „${c.cluster}“` : ''}` : 'Einzelner Host');
 const kvmBadge = (n) => (n.kvm === false ? badge('ohne KVM', 'warning') : n.kvm ? badge('KVM') : null);
+const nodeState = (n) => (n.status === 'online' ? statusEl('Online', 'ok') : statusEl(n.status || 'unbekannt', 'err'));
 
 /* ------------------------------------------------------------------------
    Add host wizard
    ------------------------------------------------------------------------ */
 export function addHostWizard(onDone) {
-  const state = { step: 1, host: '', port: 8006, cert: null, takeover: null };
+  const address = { host: '', port: 8006 };
+  let login = {};
+  let cert;
+  let takeover;
   const steps = ['Adresse', 'Zertifikat', 'Anmeldung', 'Ergebnis'];
   const errBox = h('div', { class: 'hidden mb-alert' });
   const content = h('div');
@@ -43,60 +47,52 @@ export function addHostWizard(onDone) {
   const showErr = (e) => { errBox.replaceChildren(alertBox('danger', errorText(e))); errBox.classList.remove('hidden'); };
   const m = openModal({ title: 'Host oder Cluster hinzufügen', icon: 'plus', size: 'lg', body: h('div', null, stepBar, errBox, content) });
 
-  const renderSteps = () => {
-    stepBar.replaceChildren(...steps.map((s, i) => h('span', { class: [i + 1 === state.step && 'active', i + 1 < state.step && 'done'] }, `${i + 1}. ${s}`)));
+  const show = (step, ...nodes) => {
+    mount(stepBar, steps.map((s, i) => h('span', { class: [i + 1 === step && 'active', i + 1 < step && 'done'] }, `${i + 1}. ${s}`)));
+    mount(content, nodes);
     errBox.classList.add('hidden');
   };
 
-  const step1 = () => {
-    state.step = 1;
-    renderSteps();
+  function step1() {
     const form = createForm([
-      { name: 'host', label: 'Adresse des Hosts (IP oder DNS-Name)', required: true, value: state.host, placeholder: 'z. B. 172.20.40.11', pattern: /^[A-Za-z0-9.\-:]+$/, patternMsg: 'IP-Adresse oder Hostname' },
-      { name: 'port', label: 'Port der Proxmox-VE-API', type: 'number', value: state.port, min: 1, max: 65535, half: true },
+      { name: 'host', label: 'Adresse des Hosts (IP oder DNS-Name)', required: true, placeholder: 'z. B. 172.20.40.11', pattern: /^[A-Za-z0-9.\-:]+$/, patternMsg: 'IP-Adresse oder Hostname' },
+      { name: 'port', label: 'Port der Proxmox-VE-API', type: 'number', required: true, min: 1, max: 65535, half: true },
       { type: 'info', content: alertBox('info', 'Bei einem Cluster genügt ein Knoten: Die weiteren Knoten werden automatisch erkannt und als Ausweichendpunkte genutzt.') },
-    ]);
-    mount(content, form.el);
+    ], address);
+    show(1, form.el);
     const next = btn('Weiter', {
       kind: 'primary', icon: 'chevronRight',
       onClick: async () => {
         if (!form.validate()) return;
-        const v = form.getValues();
-        state.host = v.host.trim();
-        state.port = Number(v.port) || 8006;
+        Object.assign(address, form.getValues());
         try {
-          state.cert = await cloud.post('/cloud/connections/probe', { host: state.host, port: state.port });
+          cert = await cloud.post('/cloud/connections/probe', address);
           step2();
         } catch (e) { showErr(e); }
       },
     });
     m.setButtons([btn('Abbrechen', { onClick: () => m.close() }), next]);
-  };
+  }
 
-  const step2 = () => {
-    state.step = 2;
-    renderSteps();
-    const c = state.cert;
+  function step2() {
     const confirm = h('input', { type: 'checkbox' });
-    mount(content, h('div', { class: 'flex-col gap-12' },
-      h('p', null, `${state.host}:${state.port} meldet sich mit folgendem Zertifikat. Die Appliance akzeptiert künftig nur noch genau dieses Zertifikat (Fingerabdruck-Pinning).`),
+    show(2, h('div', { class: 'flex-col gap-12' },
+      h('p', null, `${address.host}:${address.port} meldet sich mit folgendem Zertifikat. Die Appliance akzeptiert künftig nur noch genau dieses Zertifikat (Fingerabdruck-Pinning).`),
       kv([
-        ['Ausgestellt für', cn(c.subject)],
-        ['Aussteller', cn(c.issuer)],
-        ['Gültig', `${c.not_before || '?'} – ${c.not_after || '?'}`],
-        ['SHA-256-Fingerabdruck', h('div', { class: 'fp' }, c.fingerprint)],
+        ['Ausgestellt für', certName(cert.subject)],
+        ['Aussteller', certName(cert.issuer)],
+        ['Gültig', `${cert.not_before || '?'} – ${cert.not_after || '?'}`],
+        ['SHA-256-Fingerabdruck', h('div', { class: 'fp' }, cert.fingerprint)],
       ]),
       alertBox('warning', h('div', null, 'Vergleichen Sie den Fingerabdruck mit dem Host, z. B. auf dessen Konsole mit ',
         h('code', null, 'pvenode cert info'), ' oder in der Proxmox-VE-Oberfläche unter Host → System → Zertifikate. So schließen Sie einen Man-in-the-Middle aus.')),
       h('label', { class: 'check' }, confirm, h('span', null, 'Ich habe den Fingerabdruck geprüft und vertraue diesem Host.'))));
-    const next = btn('Weiter', { kind: 'primary', icon: 'chevronRight', disabled: true, onClick: () => step3() });
+    const next = btn('Weiter', { kind: 'primary', icon: 'chevronRight', disabled: true, onClick: step3 });
     confirm.addEventListener('change', () => { next.disabled = !confirm.checked; });
-    m.setButtons([btn('Zurück', { onClick: () => step1() }), next]);
-  };
+    m.setButtons([btn('Zurück', { onClick: step1 }), next]);
+  }
 
-  const step3 = () => {
-    state.step = 3;
-    renderSteps();
+  function step3() {
     const form = createForm([
       { name: 'name', label: 'Anzeigename', optional: true, placeholder: 'Standard: Cluster- bzw. Hostname', half: true },
       { name: 'type', label: 'Anmeldung', type: 'segmented', options: [['password', 'Benutzer & Passwort'], ['token', 'API-Token']], value: 'password' },
@@ -105,27 +101,24 @@ export function addHostWizard(onDone) {
       { name: 'otp', label: 'TOTP-Code', optional: true, showIf: (v) => v.type === 'password', half: true, inputmode: 'numeric', help: 'Nur falls für das Konto eine Zwei-Faktor-Anmeldung aktiv ist' },
       { name: 'tokenid', label: 'Token-ID', placeholder: 'root@pam!einrichtung', showIf: (v) => v.type === 'token', required: true, half: true },
       { name: 'secret', label: 'Geheimnis', type: 'password', showIf: (v) => v.type === 'token', required: true, half: true },
-      state.takeover ? { name: 'takeover', type: 'checkbox', label: `Verwaltung von Appliance ${state.takeover} übernehmen`, help: 'Die andere Appliance verliert ihren Zugriff auf diesen Host.' } : null,
+      takeover ? { name: 'takeover', type: 'checkbox', label: `Verwaltung von Appliance ${takeover} übernehmen`, help: 'Die andere Appliance verliert ihren Zugriff auf diesen Host.' } : null,
       { type: 'info', content: alertBox('info', 'Die Anmeldedaten werden nur einmal verwendet, um auf dem Host das Dienstkonto „appliance@pvecloud“ mit eigenem API-Token einzurichten. Sie werden nicht gespeichert. Benötigt werden Administrator-Rechte auf „/“.') },
-    ].filter(Boolean));
-    mount(content, form.el);
+    ], login);
+    show(3, form.el);
     const add = btn('Hinzufügen', {
       kind: 'primary', icon: 'plus',
       onClick: async () => {
         if (!form.validate()) return;
-        const v = form.getValues();
-        const auth = v.type === 'token'
-          ? { type: 'token', tokenid: v.tokenid, secret: v.secret }
-          : { type: 'password', username: v.username, password: v.password, otp: v.otp || undefined };
-        if (v.takeover) auth.takeover = true;
+        login = form.getValues();
+        const { name, ...auth } = login;
         m.setBusy(true);
         mount(content, loading('Host wird eingerichtet und abgeglichen …'));
         m.setButtons([]);
         try {
-          const r = await cloud.post('/cloud/connections', { host: state.host, port: state.port, fingerprint: state.cert.fingerprint, name: v.name || undefined, auth });
+          const r = await cloud.post('/cloud/connections', { ...address, fingerprint: cert.fingerprint, name, auth });
           step4(r);
         } catch (e) {
-          if (e.status === 409 && e.errors && e.errors.takeover) state.takeover = e.errors.takeover;
+          if (e.status === 409) takeover = e.errors?.takeover || takeover;
           step3();
           showErr(e);
         } finally {
@@ -133,13 +126,11 @@ export function addHostWizard(onDone) {
         }
       },
     });
-    m.setButtons([btn('Zurück', { onClick: () => step2() }), add]);
-  };
+    m.setButtons([btn('Zurück', { onClick: step2 }), add]);
+  }
 
-  const step4 = (r) => {
-    state.step = 4;
-    renderSteps();
-    mount(content, h('div', { class: 'flex-col gap-12' },
+  function step4(r) {
+    show(4, h('div', { class: 'flex-col gap-12' },
       (r.errors || []).length
         ? alertBox('warning', 'Der Host wurde hinzugefügt, beim Abgleich gab es aber Fehler. Details siehe unten; der Abgleich wird automatisch wiederholt.', 'Hinzugefügt mit Warnungen')
         : alertBox('success', 'Der Host ist jetzt Teil des Inventars. Benutzer, Gruppen und Berechtigungen des Single Sign-on wurden übertragen.', 'Hinzugefügt'),
@@ -149,58 +140,59 @@ export function addHostWizard(onDone) {
       onClick: async () => {
         m.close();
         await loadConnections();
-        resources.refresh().catch(() => {});
-        if (onDone) onDone(r);
+        resources.touch();
+        onDone();
       },
     })]);
-  };
+  }
 
   step1();
-  return m;
 }
 
 /* ------------------------------------------------------------------------
    Actions
    ------------------------------------------------------------------------ */
 async function renameConnection(c, onDone) {
-  const r = await formDialog({
-    title: `Verbindung ${c.name} umbenennen`, icon: 'edit',
-    fields: [{ name: 'name', label: 'Anzeigename', required: true, value: c.name, validate: (v) => (v.length > 64 ? 'Höchstens 64 Zeichen' : null) }],
-    onSubmit: (v) => cloud.put(`/cloud/connections/${enc(c.id)}`, { name: v.name }).then(() => true),
-  });
-  if (r) { toastOk('Umbenannt'); await loadConnections(); onDone(); }
+  if (await formDialog({
+    title: `Verbindung ${c.name} umbenennen`, icon: 'edit', done: 'Umbenannt',
+    fields: [{ name: 'name', label: 'Anzeigename', required: true, value: c.name, pattern: /^.{1,64}$/, patternMsg: 'Höchstens 64 Zeichen' }],
+    onSubmit: (v) => cloud.put(url(c), v),
+  })) { await loadConnections(); onDone(); }
 }
 
 async function syncConnection(c, onDone) {
-  const s = await cloud.post(`/cloud/connections/${enc(c.id)}/sync`);
-  if (s && s.ok) toastOk('Abgleich abgeschlossen', (s.actions || []).length ? `${s.actions.length} Änderung(en) übertragen` : 'Alles aktuell');
-  else toastOk('Abgleich mit Fehlern', (s && s.errors || []).slice(0, 3).join('\n'));
+  const s = await cloud.post(`${url(c)}/sync`);
+  if (s.ok) toastOk('Abgleich abgeschlossen', s.actions?.length ? `${s.actions.length} Änderung(en) übertragen` : 'Alles aktuell');
+  else toast({ kind: 'warning', title: 'Abgleich mit Fehlern', text: (s.errors || []).slice(0, 3).join('\n') });
   onDone();
 }
 
 async function removeConnection(c, onDone) {
-  const r = await confirmDialog({
-    title: `${c.name} aus dem Inventar entfernen?`, danger: true, confirmText: 'Entfernen', typeToConfirm: c.name,
+  if (await confirmAction({
+    title: `${c.name} aus dem Inventar entfernen?`, confirmText: 'Entfernen', typeToConfirm: c.name,
     message: 'Die Instanzen auf dem Host laufen unverändert weiter, werden aber nicht mehr über die Appliance verwaltet. Mandanten-Pools auf dem Host bleiben bestehen.',
     checks: [{ name: 'cleanup', label: 'Konten, Gruppen, Rollen und Berechtigungen der Appliance auf dem Host entfernen', checked: true, help: 'Empfohlen. Ohne Bereinigung bleiben „…@pvecloud“-Benutzer und „sso-…“-Gruppen auf dem Host zurück.' }],
-  });
-  if (!r) return;
-  const res = await cloud.del(`/cloud/connections/${enc(c.id)}`, { cleanup: r.cleanup ? 1 : 0 });
-  toastOk(`${c.name} entfernt`, (res && res.log || []).slice(-3).join('\n'));
-  await loadConnections();
-  resources.refresh().catch(() => {});
-  onDone();
+  }, async ({ cleanup }) => {
+    const res = await cloud.del(url(c), { cleanup });
+    toastOk(`${c.name} entfernt`, (res?.log || []).slice(-3).join('\n'));
+  })) {
+    await loadConnections();
+    resources.touch();
+    onDone();
+  }
 }
 
-function connectionMenu(c, reload) {
-  return menuButton('Aktionen', [
+function connectionMenu(c, reload, removed = reload) {
+  const [ep] = c.endpoints || [];
+  const modify = canModify();
+  return moreMenu([
     { label: 'Details', icon: 'info', href: `#/connection/${enc(c.id)}` },
-    canModify() ? { label: 'Jetzt abgleichen', icon: 'refresh', onClick: () => syncConnection(c, reload) } : null,
-    canModify() ? { label: 'Umbenennen', icon: 'edit', onClick: () => renameConnection(c, reload) } : null,
-    c.endpoints && c.endpoints[0] ? { label: 'Proxmox-VE-Oberfläche', icon: 'external', href: `https://${c.endpoints[0].host.includes(':') ? `[${c.endpoints[0].host}]` : c.endpoints[0].host}:${c.endpoints[0].port}/`, target: '_blank' } : null,
-    canModify() ? 'sep' : null,
-    canModify() ? { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: () => removeConnection(c, reload) } : null,
-  ].filter(Boolean), { iconOnly: true, icon: 'more', size: 'sm', kind: 'ghost' });
+    modify && { label: 'Jetzt abgleichen', icon: 'refresh', onClick: () => syncConnection(c, reload) },
+    modify && { label: 'Umbenennen', icon: 'edit', onClick: () => renameConnection(c, reload) },
+    ep && { label: 'Proxmox-VE-Oberfläche', icon: 'external', href: `https://${ep.host.includes(':') ? `[${ep.host}]` : ep.host}:${ep.port}/`, target: '_blank' },
+    modify && 'sep',
+    modify && { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: () => removeConnection(c, removed) },
+  ]);
 }
 
 /* ------------------------------------------------------------------------
@@ -210,12 +202,11 @@ async function listPage(ctx) {
   ctx.setTitle('Hosts & Cluster');
   const body = h('div', { class: 'flex-col gap-16' }, loading());
   const pbs = h('div', { class: 'mt-16' });
-  const reload = () => load();
   mount(ctx.el,
     pageHeader({
       title: 'Hosts & Cluster', icon: 'globe',
       subtitle: 'Proxmox VE und Proxmox Backup Server',
-      actions: canModify() ? [btn('PBS hinzufügen', { icon: 'archive', onClick: () => addPbs(reload) }), btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(reload) })] : null,
+      actions: canModify() ? [btn('PBS hinzufügen', { icon: 'archive', onClick: () => addPbs(load) }), btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(load) })] : null,
     }),
     body, pbs);
 
@@ -229,14 +220,11 @@ async function listPage(ctx) {
         body: emptyState({
           icon: 'globe', title: 'Noch keine Proxmox-VE-Hosts verbunden',
           text: 'Fügen Sie einen Proxmox-VE-Host oder einen Knoten eines Clusters hinzu. Die Appliance richtet dort ein eigenes Dienstkonto ein und überträgt Benutzer und Berechtigungen automatisch.',
-          action: canModify() ? btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(reload) }) : null,
+          action: canModify() ? btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(load) }) : null,
         }),
       }));
       return;
     }
-    const conflicts = [...new Set(list.flatMap((c) => c.conflicts || []))];
-    const totalNodes = list.reduce((a, c) => a + (c.nodes || []).length, 0);
-    const totalGuests = list.reduce((a, c) => a + (c.guests || 0), 0);
     const tree = h('div', { class: 'inv-tree' });
     for (const c of list) {
       tree.append(h('div', { class: 'inv-row' },
@@ -246,27 +234,26 @@ async function listPage(ctx) {
           h('div', { class: 'meta' }, [kindLabel(c), c.version ? `PVE ${String(c.version).split('/').pop()}` : null, `${c.guests || 0} Instanzen`].filter(Boolean).join(' · '))),
         h('div', { class: 'tb-hide-sm' }, syncStatus(c)),
         connStatus(c),
-        connectionMenu(c, reload)));
+        connectionMenu(c, load)));
       for (const n of c.nodes || []) {
         tree.append(h('div', { class: 'inv-row sub' },
           icon('cpu', 16),
           h('div', { class: 'grow' }, h('a', { href: `#/node/${enc(n.node)}` }, n.node), ' ', kvmBadge(n)),
-          n.status === 'online' ? statusEl('Online', 'ok') : statusEl(n.status || 'unbekannt', 'err')));
+          nodeState(n)));
       }
     }
     mount(body,
       h('div', { class: 'grid grid-3' },
-        card({ body: kv([['Verbindungen', String(list.length)], ['Hosts', String(totalNodes)], ['Instanzen', String(totalGuests)]]) }),
-        card({ body: kv([['Erreichbar', `${list.filter((c) => c.ok).length} von ${list.length}`], ['Abgleich ok', `${list.filter((c) => c.sync && c.sync.ok).length} von ${list.length}`]]) }),
+        card({ body: kv([['Verbindungen', String(list.length)], ['Hosts', String(sumBy(list, (c) => c.nodes?.length))], ['Instanzen', String(sumBy(list, (c) => c.guests))]]) }),
+        card({ body: kv([['Erreichbar', `${list.filter((c) => c.ok).length} von ${list.length}`], ['Abgleich ok', `${list.filter((c) => c.sync?.ok).length} von ${list.length}`]]) }),
         card({ body: h('div', { class: 'small muted' }, 'VM-IDs sind innerhalb eines Proxmox-Clusters eindeutig. Getrennte Verbindungen können dieselbe VM-ID verwenden.') })),
-      conflicts.length ? alertBox('warning', `Folgende VM-IDs existieren auf mehreren Verbindungen: ${conflicts.join(', ')}. Eine Migration zwischen diesen Verbindungen ist für diese Instanzen erst nach einer Umnummerierung möglich.`, 'Doppelte VM-IDs') : null,
       card({ title: 'Inventar', flush: true, body: tree }));
   }
 
   ctx.poll(load, 15000);
   if (ctx.query.get('add') === '1' && canModify()) {
     ctx.setQuery({});
-    addHostWizard(reload);
+    addHostWizard(load);
   }
 }
 
@@ -277,7 +264,6 @@ async function detailPage(ctx) {
   const id = ctx.params.id;
   const body = h('div', null, loading());
   mount(ctx.el, body);
-  const reload = () => load();
 
   async function load() {
     let list;
@@ -303,8 +289,8 @@ async function detailPage(ctx) {
       rowKey: (n) => n.node, footer: false, compact: true,
       columns: [
         { key: 'node', title: 'Host', render: (n) => h('a', { class: 'strong', href: `#/node/${enc(n.node)}` }, n.node) },
-        { key: 'status', title: 'Status', render: (n) => (n.status === 'online' ? statusEl('Online', 'ok') : statusEl(n.status || 'unbekannt', 'err')) },
-        { key: 'kvm', title: 'Virtualisierung', render: (n) => (n.kvm === false ? h('span', null, badge('ohne KVM', 'warning'), ' nur Container sinnvoll') : n.kvm ? badge('KVM verfügbar', 'success') : h('span', { class: 'faint' }, 'unbekannt')) },
+        { key: 'status', title: 'Status', render: nodeState },
+        { key: 'kvm', title: 'Virtualisierung', render: (n) => (n.kvm === false ? h('span', null, badge('ohne KVM', 'warning'), ' nur Container sinnvoll') : n.kvm ? badge('KVM verfügbar', 'success') : faint('unbekannt')) },
       ],
     });
     nodes.setRows(c.nodes || []);
@@ -315,9 +301,9 @@ async function detailPage(ctx) {
         crumbs: [['Hosts & Cluster', '#/connections'], [c.name]],
         subtitle: kindLabel(c),
         actions: [
-          canModify() ? btn('Jetzt abgleichen', { icon: 'refresh', onClick: () => syncConnection(c, reload) }) : null,
-          connectionMenu(c, () => { if (!list.some((x) => x.id === id)) location.hash = '#/connections'; else reload(); }),
-        ].filter(Boolean),
+          canModify() ? btn('Jetzt abgleichen', { icon: 'refresh', onClick: () => syncConnection(c, load) }) : null,
+          connectionMenu(c, load, () => { location.hash = '#/connections'; }),
+        ],
       }),
       c.error ? alertBox('danger', c.error, 'Verbindung gestört') : null,
       h('div', { class: 'grid grid-main-side' },
@@ -349,13 +335,9 @@ async function detailPage(ctx) {
             body: h('div', { class: 'small flex-col gap-8' },
               h('div', null, 'Dienstkonto ', h('code', null, 'appliance@pvecloud'), ' mit API-Token, Rolle Administrator auf „/“.'),
               h('div', null, 'Jeder SSO-Benutzer erhält dort das Konto ', h('code', null, '<name>@pvecloud'), ' mit eigenem Token – Proxmox VE prüft und filtert damit jede Anfrage selbst.')),
-          }),
-          (c.conflicts || []).length ? alertBox('warning', `VM-IDs, die auch auf anderen Verbindungen existieren: ${c.conflicts.join(', ')}`) : null)));
+          }))));
   }
   ctx.poll(load, 15000);
 }
 
-export default async function connectionsPage(ctx) {
-  if (ctx.params.id) return detailPage(ctx);
-  return listPage(ctx);
-}
+export default (ctx) => (ctx.params.id ? detailPage(ctx) : listPage(ctx));

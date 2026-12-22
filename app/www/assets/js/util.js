@@ -3,13 +3,15 @@
 const nf = (d) => new Intl.NumberFormat('de-DE', { maximumFractionDigits: d, minimumFractionDigits: 0 });
 const NF = [nf(0), nf(1), nf(2)];
 
+const noNumber = (n) => n === null || n === undefined || Number.isNaN(Number(n));
+
 export function num(n, digits = 0) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return '–';
+  if (noNumber(n)) return '–';
   return NF[Math.min(digits, 2)].format(Number(n));
 }
 
 export function fmtBytes(n, digits = 1) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return '–';
+  if (noNumber(n)) return '–';
   n = Number(n);
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   let i = 0;
@@ -18,15 +20,9 @@ export function fmtBytes(n, digits = 1) {
   return `${num(n, d)} ${units[i]}`;
 }
 
-export function fmtRate(n) {
-  if (n === null || n === undefined || Number.isNaN(Number(n))) return '–';
-  return `${fmtBytes(n)}/s`;
-}
+export const fmtRate = (n) => (noNumber(n) ? '–' : `${fmtBytes(n)}/s`);
 
-export function fmtPct(frac, digits = 1) {
-  if (frac === null || frac === undefined || Number.isNaN(Number(frac))) return '–';
-  return `${num(frac * 100, digits)} %`;
-}
+export const fmtPct = (frac, digits = 1) => (noNumber(frac) ? '–' : `${num(frac * 100, digits)} %`);
 
 export function fmtUptime(sec) {
   sec = Number(sec || 0);
@@ -81,6 +77,19 @@ export function fmtRelative(epoch) {
   return fmtDay(epoch);
 }
 
+/** Path segments of requests and links. */
+export const enc = encodeURIComponent;
+
+const isEmpty = (v) => v === undefined || v === null || v === '';
+
+/** Parameters of an edit form: empty values are left out – and deleted if `current` has them. */
+export function updateParams(values, current) {
+  const out = Object.fromEntries(Object.entries(values).filter(([, v]) => !isEmpty(v)));
+  const del = Object.keys(values).filter((k) => isEmpty(values[k]) && !isEmpty((current || {})[k]));
+  if (del.length) out.delete = del.join(',');
+  return out;
+}
+
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function debounce(fn, ms = 200) {
@@ -98,6 +107,9 @@ export function sortBy(arr, fn) {
   });
 }
 
+/** Sum of fn over a list; missing values count as 0. */
+export const sumBy = (list, fn) => list.reduce((n, x) => n + (Number(fn(x)) || 0), 0);
+
 export function groupBy(arr, fn) {
   const out = new Map();
   for (const x of arr) {
@@ -112,6 +124,7 @@ export function groupBy(arr, fn) {
 export function parsePropString(str, defaultKey) {
   const out = {};
   if (str === undefined || str === null) return out;
+  if (typeof str === 'object') return { ...str }; // some answers contain the parsed form
   String(str).split(',').forEach((part, idx) => {
     if (part === '') return;
     const eq = part.indexOf('=');
@@ -157,6 +170,8 @@ export function buildQemuNet(o) {
   }
   return parts.join(',');
 }
+
+export const isUpid = (v) => typeof v === 'string' && v.startsWith('UPID:');
 
 /** Parses "UPID:node:pid:pstart:starttime:type:id:user:" */
 export function parseUPID(upid) {
@@ -206,16 +221,12 @@ export function taskStatus(t) {
   return { kind: 'err', label: 'Fehler' };
 }
 
-export function guestTypeLabel(type) {
-  return type === 'qemu' ? 'VM' : type === 'lxc' ? 'Container' : type;
-}
-
 export function guestName(g) {
   return g.name || `${g.type === 'lxc' ? 'CT' : 'VM'} ${g.vmid}`;
 }
 
 export function guestUrl(g, tab) {
-  return `#/instance/${encodeURIComponent(g.node)}/${g.type}/${g.vmid}${tab ? `/${tab}` : ''}`;
+  return `#/instance/${enc(g.node)}/${g.type}/${g.vmid}${tab ? `/${tab}` : ''}`;
 }
 
 export function splitTags(tags) {
@@ -260,16 +271,16 @@ export function copyText(text) {
   return Promise.resolve();
 }
 
-export function downloadText(filename, text, type = 'text/plain') {
-  const blob = new Blob([text], { type });
-  const url = URL.createObjectURL(blob);
+/** Offers text or bytes as a file to save. */
+export function download(filename, content, type = 'text/plain') {
+  const url = URL.createObjectURL(new Blob([content], { type }));
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 /** volid "local:iso/debian.iso" -> "debian.iso" */
@@ -279,32 +290,15 @@ export function volName(volid) {
   return afterColon.split('/').pop();
 }
 
-export function volStorage(volid) {
-  const s = String(volid || '');
-  return s.includes(':') ? s.slice(0, s.indexOf(':')) : '';
-}
+export const isIp4 = (v) => /^\d{1,3}(\.\d{1,3}){3}$/.test(v || '') && v.split('.').every((x) => Number(x) <= 255);
+export const isIp6 = (v) => /^[0-9a-fA-F:]+$/.test(v || '') && v.split(':').length > 2;
 
-export function isValidHostname(v) {
-  return /^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(v);
+function isCidr(v, isIp, max) {
+  const m = /^(.+)\/(\d{1,3})$/.exec(v || '');
+  return !!m && isIp(m[1]) && Number(m[2]) <= max;
 }
-
-export function isCidr4(v) {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(v || '');
-  return !!m && m.slice(1, 5).every((x) => Number(x) <= 255) && Number(m[5]) <= 32;
-}
-
-export function isIp4(v) {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v || '');
-  return !!m && m.slice(1, 5).every((x) => Number(x) <= 255);
-}
-
-export function isCidr6(v) {
-  return /^[0-9a-fA-F:]+\/\d{1,3}$/.test(v || '') && (v.match(/:/g) || []).length >= 2;
-}
-
-export function isIp6(v) {
-  return /^[0-9a-fA-F:]+$/.test(v || '') && (v.match(/:/g) || []).length >= 2;
-}
+export const isCidr4 = (v) => isCidr(v, isIp4, 32);
+export const isCidr6 = (v) => isCidr(v, isIp6, 128);
 
 export function parseSshKeys(text) {
   return String(text || '').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
@@ -316,18 +310,12 @@ export function validSshKey(line) {
 
 /** PVE wants qemu sshkeys double URL-encoded (value itself must be URI-encoded). */
 export function encodeSshKeys(text) {
-  return encodeURIComponent(parseSshKeys(text).join('\n') + '\n').replace(/'/g, '%27');
+  return enc(parseSshKeys(text).join('\n') + '\n').replace(/'/g, '%27');
 }
 
 export function decodeSshKeys(value) {
   try { return decodeURIComponent(value || '').trim(); } catch { return value || ''; }
 }
-
-export function pathEnc(...segments) {
-  return segments.map((s) => encodeURIComponent(String(s))).join('/');
-}
-
-export function bytesFromGiB(g) { return Math.round(Number(g) * 1024 * 1024 * 1024); }
 
 /** Parses a PVE size string like "32G", "512M", "1T" into bytes. */
 export function parseSize(str) {
@@ -337,40 +325,8 @@ export function parseSize(str) {
   return Math.round(parseFloat(m[1]) * mul);
 }
 
-export function randomBytes(n) {
-  const a = new Uint8Array(n);
-  crypto.getRandomValues(a);
-  return a;
-}
-
-export function base32(bytes) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  let bits = 0; let value = 0; let out = '';
-  for (const b of bytes) {
-    value = (value << 8) | b; bits += 8;
-    while (bits >= 5) { out += alphabet[(value >>> (bits - 5)) & 31]; bits -= 5; }
-  }
-  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
-  return out;
-}
-
-export function b64urlToBytes(s) {
-  const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4);
-  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-}
-
-export function bytesToB64url(buf) {
-  const bytes = new Uint8Array(buf);
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
 export function bytesToB64(buf) {
-  const bytes = new Uint8Array(buf);
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s);
+  return btoa(Array.from(new Uint8Array(buf), (b) => String.fromCharCode(b)).join(''));
 }
 
 export function initials(name) {

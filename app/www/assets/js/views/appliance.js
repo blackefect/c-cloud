@@ -3,30 +3,18 @@
 
 import { h, mount, btn, card, pageHeader, toastOk, alertBox, kv, loading, errorBox, formDialog } from '../ui.js';
 import { cloud, can } from '../api.js';
-import { fmtUptime, fmtDate } from '../util.js';
+import { download, fmtUptime, fmtDate } from '../util.js';
+import { certName } from './common.js';
 
-const cn = (dn) => { const m = /commonName=([^,]+)/.exec(dn || ''); return m ? m[1] : (dn || '–'); };
 const RUNTIME = { docker: 'Docker-Container', host: 'direkt auf dem Host (Entwicklung)' };
 
-function download(name, b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-  const a = h('a', { href: url, download: name });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
-}
-
 async function editName(info, reload) {
-  const r = await formDialog({
-    title: 'Name der Appliance', icon: 'edit', values: { brand: info.brand },
+  if (await formDialog({
+    title: 'Name der Appliance', icon: 'edit', values: info,
     fields: [{ name: 'brand', label: 'Name', required: true, pattern: /^.{1,40}$/, patternMsg: 'höchstens 40 Zeichen', help: 'Kopfzeile, Browser-Tab, Authenticator-Apps' }],
-    onSubmit: (v) => cloud.put('/cloud/appliance/settings', { brand: v.brand.trim() }),
-  });
-  if (r) { toastOk('Gespeichert', 'Der neue Name erscheint nach dem Neuladen der Seite.'); reload(); }
+    onSubmit: (v) => cloud.put('/cloud/appliance/settings', v),
+    done: ['Gespeichert', 'Der neue Name erscheint nach dem Neuladen der Seite.'],
+  })) reload();
 }
 
 async function changeCertificate(info) {
@@ -40,30 +28,27 @@ async function changeCertificate(info) {
       { name: 'key', label: 'Privater Schlüssel (PEM, unverschlüsselt)', type: 'textarea', rows: 6, mono: true, required: true, showIf: (v) => v.mode === 'custom' },
       { type: 'info', content: alertBox('info', 'Das neue Zertifikat ist sofort aktiv; die Seite wird danach neu geladen und der Browser fragt ggf. erneut nach.') },
     ],
-    onSubmit: (v) => cloud.post('/cloud/appliance/certificate', v.mode === 'custom' ? { mode: 'custom', cert: v.cert, key: v.key } : { mode: 'self-signed', names: v.names }),
+    onSubmit: (v) => cloud.post('/cloud/appliance/certificate', v),
   });
   if (r) setTimeout(() => location.reload(), 1500);
 }
 
-async function exportConfig() {
-  await formDialog({
-    title: 'Konfiguration sichern', icon: 'download', submitText: 'Sicherung herunterladen',
-    intro: 'Die Sicherung enthält die komplette Konfiguration: Benutzer mit Passwort-Hashes und 2FA, Hosts mit ihren API-Tokens, Mandanten, SSH-Schlüssel und Einstellungen. Sie wird mit dem Kennwort verschlüsselt (AES-256, HMAC-SHA256) – ohne dieses Kennwort ist sie nicht wiederherstellbar.',
-    fields: [
-      { name: 'password', label: 'Ihr Passwort (zur Bestätigung)', type: 'password', required: true, autocomplete: 'current-password' },
-      { name: 'passphrase', label: 'Kennwort der Sicherung (mind. 10 Zeichen)', type: 'password', required: true, autocomplete: 'new-password',
-        validate: (x) => (x.length < 10 ? 'mindestens 10 Zeichen' : null) },
-      { name: 'passphrase2', label: 'Kennwort wiederholen', type: 'password', required: true, autocomplete: 'new-password',
-        validate: (x, v) => (x !== v.passphrase ? 'stimmt nicht überein' : null) },
-    ],
-    onSubmit: async (v) => {
-      const r = await cloud.post('/cloud/appliance/export', { password: v.password, passphrase: v.passphrase });
-      download(r.filename, r.data);
-      toastOk('Sicherung erstellt', r.filename);
-      return true;
-    },
-  });
-}
+const exportConfig = () => formDialog({
+  title: 'Konfiguration sichern', icon: 'download', submitText: 'Sicherung herunterladen',
+  intro: 'Die Sicherung enthält die komplette Konfiguration: Benutzer mit Passwort-Hashes und 2FA, Hosts mit ihren API-Tokens, Mandanten, SSH-Schlüssel und Einstellungen. Sie wird mit dem Kennwort verschlüsselt (AES-256, HMAC-SHA256) – ohne dieses Kennwort ist sie nicht wiederherstellbar.',
+  fields: [
+    { name: 'password', label: 'Ihr Passwort (zur Bestätigung)', type: 'password', required: true, autocomplete: 'current-password' },
+    { name: 'passphrase', label: 'Kennwort der Sicherung (mind. 10 Zeichen)', type: 'password', required: true, autocomplete: 'new-password',
+      validate: (x) => (x.length < 10 ? 'mindestens 10 Zeichen' : null) },
+    { name: 'passphrase2', label: 'Kennwort wiederholen', type: 'password', required: true, autocomplete: 'new-password',
+      validate: (x, v) => (x !== v.passphrase ? 'stimmt nicht überein' : null) },
+  ],
+  onSubmit: async (v) => {
+    const r = await cloud.post('/cloud/appliance/export', { password: v.password, passphrase: v.passphrase });
+    download(r.filename, Uint8Array.from(atob(r.data), (x) => x.charCodeAt(0)), 'application/octet-stream');
+    toastOk('Sicherung erstellt', r.filename);
+  },
+});
 
 export default async function appliancePage(ctx) {
   ctx.setTitle('Appliance');
@@ -117,8 +102,8 @@ export default async function appliancePage(ctx) {
           actions: modify ? [btn('Ändern', { icon: 'edit', size: 'sm', onClick: () => changeCertificate(info) })] : null,
           body: cert.error ? alertBox('danger', cert.error) : h('div', { class: 'flex-col gap-8' },
             kv([
-              ['Ausgestellt für', cn(cert.subject)],
-              ['Aussteller', cn(cert.issuer)],
+              ['Ausgestellt für', certName(cert.subject)],
+              ['Aussteller', certName(cert.issuer)],
               ['Gültig bis', cert.not_after || '–'],
               ['Adressen', (info.names || []).join(', ') || '–'],
             ]),

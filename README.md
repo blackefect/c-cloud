@@ -102,6 +102,13 @@ Unter **Instanzen** wechselt **Baum** zwischen Tabellen- und Baumansicht. Ordner
 verschachtelt angelegt werden; Instanzen lassen sich aus der Tabelle oder direkt im Baum zuordnen.
 Ordner und Zuordnungen werden pro SSO-Benutzer in der Appliance gespeichert.
 
+## Proxmox Backup Server
+
+Oberfläche → **Backup Server → PBS hinzufügen**: Adresse, Zertifikat prüfen, API-Token des PBS
+angeben. Danach zeigt die Appliance Datastores, Sicherungen und Aufgaben, startet Prüfung und
+Speicherbereinigung und bindet Datastores als Speicher auf den Hosts ein. Sicherungen lassen sich
+so auch auf einem anderen Host oder Cluster wiederherstellen.
+
 ## Anmeldung und Berechtigungen (SSO)
 
 * Eigene Benutzer und Gruppen der Appliance, Passwörter mit scrypt, optional TOTP (2FA) mit
@@ -136,5 +143,5 @@ ihre eigene Oberfläche (Port 8006) erreichbar.
 
 ## Entwicklung
 
-* `python3 -I tests/run.py` – Unit-Tests
+* `python3 -I tests/run.py` – Unit- und Integrationstests (gegen simulierte Proxmox-Hosts, ohne Netz)
 * Architektur: `ARCHITEKTUR.md`

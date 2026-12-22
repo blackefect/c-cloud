@@ -534,8 +534,8 @@ class Inventory:
                 res = pve.request(host, port, fingerprint, "POST", "/access/ticket",
                                   {"username": username, "tfa-challenge": res["ticket"], "password": "totp:" + otp})
         except PveError as exc:
-            if exc.status == 401:
-                raise ApiError(401, "Anmeldung an %s fehlgeschlagen: Benutzername oder Passwort falsch" % host) from exc
+            if exc.status == 401:  # not passed on: 401 means the end of the appliance session to the browser
+                raise ApiError(400, "Anmeldung an %s fehlgeschlagen: Benutzername oder Passwort falsch" % host) from exc
             raise ApiError(exc.status, exc.message) from exc
         ticket, csrf = res["ticket"], res["CSRFPreventionToken"]
         return lambda m, p, params=None: pve.request(host, port, fingerprint, m, p, params, cookie=ticket, csrf=csrf)

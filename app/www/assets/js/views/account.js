@@ -1,36 +1,31 @@
 // "Mein Konto": profile, password, two-factor authentication (single sign-on of the appliance), appearance
 
-import { h, mount, btn, card, pageHeader, formDialog, toastOk, alertBox, statusEl, kv, segmented, openModal, secretBox } from '../ui.js';
+import { h, mount, btn, card, pageHeader, formDialog, passwordFields, toastOk, alertBox, statusEl, kv, segmented, openModal, secretBox, isDark, setTheme } from '../ui.js';
 import { cloud, cloudRequest, session, logout, renewTicket } from '../api.js';
 import { appConfig } from '../store.js';
-import { fmtDate, downloadText, initials } from '../util.js';
-import { getTheme, setTheme } from '../main.js';
+import { download, fmtDate, initials } from '../util.js';
 
 let qrPromise = null;
-export function loadQr() {
-  if (window.QRCode) return Promise.resolve(window.QRCode);
-  if (!qrPromise) {
-    qrPromise = new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = '/qrcode.min.js';
-      s.onload = () => resolve(window.QRCode);
-      s.onerror = () => { qrPromise = null; reject(new Error('QR-Code-Bibliothek konnte nicht geladen werden (kein Host erreichbar)')); };
-      document.head.append(s);
-    });
-  }
+function loadQr() {
+  qrPromise = qrPromise || new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = '/qrcode.min.js';
+    s.onload = () => resolve(window.QRCode);
+    s.onerror = () => { qrPromise = null; reject(new Error('QR-Code-Bibliothek konnte nicht geladen werden (kein Host erreichbar)')); };
+    document.head.append(s);
+  });
   return qrPromise;
 }
 
-export function showRecoveryCodes(codes, name, onDone) {
-  const text = codes.join('\n');
+function showRecoveryCodes(codes, name, onDone) {
   const m = openModal({
     title: 'Ihre Wiederherstellungscodes', icon: 'key', dismissable: false,
     body: h('div', { class: 'flex-col gap-16' },
       alertBox('warning', 'Bewahren Sie diese Codes sicher auf (z. B. im Passwortmanager oder ausgedruckt). Jeder Code funktioniert genau einmal, falls Sie keinen Zugriff auf Ihre Authenticator-App haben. Sie werden nicht erneut angezeigt.'),
       h('div', { class: 'recovery-codes' }, codes.map((c) => h('span', null, c)))),
     buttons: [
-      btn('Herunterladen', { icon: 'download', onClick: () => downloadText(`wiederherstellungscodes-${name}.txt`, `${appConfig.brand} – Wiederherstellungscodes für ${name}\n\n${text}\n`) }),
-      btn('Fertig', { kind: 'primary', onClick: () => { m.close(); if (onDone) onDone(); } }),
+      btn('Herunterladen', { icon: 'download', onClick: () => download(`wiederherstellungscodes-${name}.txt`, `${appConfig.brand} – Wiederherstellungscodes für ${name}\n\n${codes.join('\n')}\n`) }),
+      btn('Fertig', { kind: 'primary', onClick: () => { m.close(); onDone(); } }),
     ],
   });
 }
@@ -90,7 +85,7 @@ export default async function accountPage(ctx) {
       title: 'Zwei-Faktor-Anmeldung deaktivieren?', danger: true, submitText: 'Deaktivieren', icon: 'alert',
       intro: 'Ihr Konto ist danach nur noch durch das Passwort geschützt. Die Wiederherstellungscodes werden ungültig.',
       fields: [{ name: 'password', label: 'Ihr Passwort', type: 'password', required: true, autocomplete: 'current-password' }],
-      onSubmit: (v) => cloudRequest('DELETE', '/cloud/account/totp', { password: v.password }).then(() => true),
+      onSubmit: (v) => cloudRequest('DELETE', '/cloud/account/totp', { password: v.password }),
     });
     if (r) { toastOk('Zwei-Faktor-Anmeldung deaktiviert'); renewTicket().catch(() => {}); load(); }
   };
@@ -102,7 +97,7 @@ export default async function accountPage(ctx) {
       title: 'Profil',
       actions: [btn('Bearbeiten', { size: 'sm', icon: 'edit', onClick: editProfile })],
       body: h('div', { class: 'flex gap-16', style: { alignItems: 'center' } },
-        h('div', { class: 'avatar avatar-lg', style: { width: '56px', height: '56px', display: 'grid', placeItems: 'center', background: 'var(--primary)', color: '#fff', fontSize: '20px', fontWeight: '700', flex: 'none' } }, initials(name || me.userid)),
+        h('div', { class: 'avatar-lg' }, initials(name || me.userid)),
         h('div', { style: { flex: '1' } }, kv([
           ['Benutzer', h('span', { class: 'strong' }, me.userid)],
           ['Name', name || '–'],
@@ -135,19 +130,15 @@ export default async function accountPage(ctx) {
       intro: 'Nach der Änderung werden alle anderen Sitzungen abgemeldet.',
       fields: [
         { name: 'current', label: 'Aktuelles Passwort', type: 'password', required: true, autocomplete: 'current-password' },
-        { name: 'password', label: 'Neues Passwort', type: 'password', required: true, autocomplete: 'new-password', validate: (v) => (v.length < 8 ? 'Mindestens 8 Zeichen' : null) },
-        { name: 'password2', label: 'Neues Passwort wiederholen', type: 'password', required: true, autocomplete: 'new-password', validate: (v, all) => (v !== all.password ? 'Passwörter stimmen nicht überein' : null) },
+        ...passwordFields('Neues Passwort', 'Neues Passwort wiederholen'),
       ],
       onSubmit: async (v) => {
         await cloud.post('/cloud/account/password', { current: v.current, password: v.password });
         await renewTicket().catch(() => {});
-        return true;
       },
     });
     if (r) toastOk('Passwort geändert');
   };
-
-  const themeSeg = segmented([['light', 'Hell'], ['dark', 'Dunkel']], getTheme(), (v) => { setTheme(v); });
 
   mount(ctx.el,
     pageHeader({ title: 'Mein Konto', subtitle: 'Anmeldung, Sicherheit und Darstellung' }),
@@ -158,9 +149,10 @@ export default async function accountPage(ctx) {
           title: 'Sicherheit',
           body: h('div', { class: 'flex-col gap-12' },
             h('div', null, h('div', { class: 'strong' }, 'Passwort'), h('div', { class: 'small muted mb-8' }, 'Konto des Single Sign-on der Appliance – gilt für alle verbundenen Hosts'), btn('Passwort ändern', { icon: 'lock', onClick: changePassword })),
-            h('div', null, h('div', { class: 'strong' }, 'Sitzung'), h('div', { class: 'small muted mb-8' }, 'Die Anmeldung wird automatisch verlängert, solange die Oberfläche geöffnet ist.'), btn('Abmelden', { icon: 'logout', kind: 'danger-outline', onClick: () => { logout(); setTimeout(() => location.reload(), 150); } }))),
+            h('div', null, h('div', { class: 'strong' }, 'Sitzung'), h('div', { class: 'small muted mb-8' }, 'Die Anmeldung wird automatisch verlängert, solange die Oberfläche geöffnet ist.'), btn('Abmelden', { icon: 'logout', kind: 'danger-outline', onClick: () => logout() }))),
         }),
-        card({ title: 'Darstellung', body: h('div', null, h('div', { class: 'small muted mb-8' }, 'Farbschema dieser Oberfläche'), themeSeg) }),
+        card({ title: 'Darstellung', body: h('div', null, h('div', { class: 'small muted mb-8' }, 'Farbschema dieser Oberfläche'),
+          segmented([['light', 'Hell'], ['dark', 'Dunkel']], isDark() ? 'dark' : 'light', setTheme)) }),
         card({
           title: 'Über',
           body: kv([

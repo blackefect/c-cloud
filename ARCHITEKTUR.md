@@ -71,7 +71,7 @@ erfolgen beim ersten Start im Einrichtungsassistenten der Weboberfläche.
 |---|---|
 | `/nodes/<node>/...` | Verbindung, zu der der Knoten gehört (Knotennamen sind im Inventar eindeutig) |
 | `GET /nodes`, `/cluster/resources`, `/cluster/tasks`, `/cluster/status` | alle Verbindungen, zusammengeführt (Feld `connection`) |
-| `GET /cluster/nextid` | im ganzen Inventar freie VMID (VMIDs bleiben inventarweit eindeutig) |
+| `GET /cluster/nextid` | freie VMID der gewählten Verbindung (Header, Zielhost); dieselbe VMID darf auf mehreren Clustern vorkommen, eine Instanz ist deshalb immer durch Verbindung **und** VMID bestimmt |
 | `/pools...` | Verbindung aus Header `X-PVE-Connection`, sonst Verbindung der genannten VMIDs; `GET /pools` zusammengeführt |
 | übrige `/cluster/...`, `/storage...` | Verbindung aus Header `X-PVE-Connection`, bei nur einer Verbindung diese |
 | `/access/...` | gesperrt (außer `GET /access/permissions`) – Benutzer und Rechte verwaltet das SSO |
@@ -111,6 +111,24 @@ sich die Limits nicht mehr über Port 8006 umgehen.
   VLAN direkt als Netzwerk; die Netzwerkkarte erhält `bridge=vmbr0,tag=21`. Freie VLAN-Tags können
   sie nicht setzen. VLANs ohne Schnittstelle auf dem Host lassen sich weiterhin von Hand eintragen.
 
+## Wartungsmodus, Ordner, Netzwerknamen
+
+* **Wartungsmodus** (`/cloud/maintenance/<knoten>`): Die Appliance verschiebt die Instanzen eines Hosts
+  nacheinander auf den Zielhost und verfolgt die Aufgaben. Solange er aktiv ist, lehnt das Gateway
+  Erstellen, Klonen, Wiederherstellen und Migration auf diesen Host ab, und die Platzierung lässt ihn aus.
+* **Instanzordner** (`/cloud/instance-folders`) sind eine persönliche Ansicht je Benutzer und haben
+  keine Wirkung auf Rechte oder Hosts.
+* **Netzwerknamen** (`/cloud/network-labels`) sind Anzeigenamen je Host und Schnittstelle, z. B.
+  „Office-LAN“ für `vmbr0`.
+
+## Proxmox Backup Server
+
+Ein PBS wird mit Adresse, bestätigtem Zertifikats-Fingerabdruck und API-Token eingetragen
+(`/cloud/pbs`). Die Appliance zeigt Datastores, Sicherungen und Aufgaben, startet Prüfung und
+Speicherbereinigung und trägt einen Datastore als Speicher auf den verbundenen Hosts ein. Darüber
+lassen sich Sicherungen auch auf einem anderen Cluster wiederherstellen. Das Token bleibt in
+`secrets.json` und wird nie an den Browser gegeben.
+
 ## Ersteinrichtung (nur beim ersten Start)
 
 1. Der Container erzeugt beim ersten Start ein selbst signiertes Zertifikat und einen
@@ -147,12 +165,12 @@ sich die Limits nicht mehr über Port 8006 umgehen.
 ```
 /app/                  Programm (server.py, Module, www/)
 /data/                 Docker-Volume pve-cloud-data – alles, was die Appliance weiß:
-  settings.json        Name, Adressen, Status der Ersteinrichtung
+  settings.json        Name, Adressen, Status der Ersteinrichtung, Netzwerknamen, Wartungsmodus
   sso.json             Benutzer, Gruppen, Rollen, Berechtigungen
   connections.json     Verbindungen, Endpunkte, Fingerabdrücke
   secrets.json         Token-Geheimnisse (0600)
   session.key          Schlüssel für Sitzungen (0600), instance.key: Kennung der Appliance
-  tenants.json, ssh-keys.json
+  tenants.json, ssh-keys.json, instance-folders.json
   tls/cert.pem, key.pem  Zertifikat (über die Oberfläche änderbar)
   config.json          optionale Einstellungen für Fortgeschrittene (Größen, Anmeldelimits …)
 ```
@@ -161,9 +179,18 @@ sich die Limits nicht mehr über Port 8006 umgehen.
 
 ```
 ├── app/                         Programm (wird ins Image kopiert)
+│   ├── server.py                HTTPS-Server, Routen /cloud/*, Gateway /api2/*, Konsole
+│   ├── inventory.py, pve.py     Verbindungen, Synchronisation, Platzierung; HTTP-Client mit Pinning
+│   ├── sso.py, pveroles.py      Benutzer, Gruppen, Rollen, Berechtigungen, TOTP
+│   ├── tenancy.py               Mandanten: Freigaben, Limits, Prüfung der Anfragen
+│   ├── appliance.py, common.py  Einstellungen, Zertifikat, Sicherung; gemeinsame Hilfen
+│   └── www/                     Oberfläche: ES-Module ohne Build-Schritt
+│       └── assets/js/           api.js, store.js, ui.js, util.js, main.js (Routen), views/ (Seiten)
 ├── Dockerfile, docker-compose.yml
 ├── deploy.sh                    Image bauen und Container starten/aktualisieren (Docker-Host)
 ├── deploy/create-docker-host.sh Docker-Host als LXC auf einem Proxmox-VE-Host anlegen
 ├── deploy/register-host.sh      Einmal-Token zum Hinzufügen eines Hosts ohne Passwort
-└── tests/                       Unit-Tests (python3 -I tests/run.py)
+└── tests/                       python3 -I tests/run.py: Unit-Tests (run.py) und Integrationstests
+                                 (integration.py) der laufenden Appliance gegen simulierte
+                                 Proxmox-VE-Hosts und Backup Server (fakepve.py)
 ```

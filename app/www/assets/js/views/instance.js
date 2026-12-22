@@ -2,14 +2,12 @@ import { h, mount, btn, card, pageHeader, guestStatus, emptyState, menuButton, t
 import { api } from '../api.js';
 import { resources, fetchGuestIps, tenantOfPool } from '../store.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
-import { fmtBytes, fmtUptime, fmtDate, guestName, guestUrl, osLabel, parsePropString } from '../util.js';
-import { guestMenuItems, powerMenuItems, powerAction, consoleUrl, openConsoleWindow, cloneGuest } from './guest-actions.js';
+import { enc, fmtBytes, fmtDate, fmtUptime, guestName, guestUrl, osLabel, parsePropString, sortBy } from '../util.js';
+import { guestBase, guestMenuItems, powerMenuItems, powerAction, consoleFrame, openConsoleWindow, cloneGuest } from './guest-actions.js';
 import { hardwareTab, cloudInitTab } from './instance-hw.js';
 import { snapshotsTab, backupsTab, optionsTab } from './instance-tabs.js';
 import { firewallPanel } from './firewall.js';
 import { taskTable } from './tasks.js';
-
-const enc = encodeURIComponent;
 
 export default async function instance(ctx) {
   const { node, type } = ctx.params;
@@ -19,16 +17,17 @@ export default async function instance(ctx) {
     mount(ctx.el, emptyState({ icon: 'alert', title: 'Ungültige Adresse' }));
     return;
   }
-  const base = `/nodes/${enc(node)}/${type}/${vmid}`;
+  const base = guestBase({ node, type, vmid });
 
   let status;
   let config;
+  const load = async () => { [status, config] = await Promise.all([api.get(`${base}/status/current`), api.get(`${base}/config`)]); };
   try {
-    [status, config] = await Promise.all([api.get(`${base}/status/current`), api.get(`${base}/config`)]);
+    await load();
   } catch (e) {
-    const res = await resources.load().catch(() => null);
-    const moved = res && resources.guest(vmid, res, { type });
-    if (moved && (moved.node !== node || moved.type !== type)) {
+    await resources.load().catch(() => null);
+    const moved = resources.guest(vmid, { type });
+    if (moved && moved.node !== node) {
       location.replace(guestUrl(moved, ctx.params.tab));
       return;
     }
@@ -50,6 +49,7 @@ export default async function instance(ctx) {
     lock: status.lock || config.lock,
     tags: config.tags,
     maxcpu: status.cpus,
+    maxmem: status.maxmem,
   });
   ctx.setTitle(guestName(g()));
 
@@ -65,36 +65,29 @@ export default async function instance(ctx) {
     get status() { return status; },
     g,
     async refresh() {
-      [status, config] = await Promise.all([api.get(`${base}/status/current`), api.get(`${base}/config`)]);
+      await load();
       renderHeader();
-      if (tabApi && tabApi.onConfig) tabApi.onConfig(config);
+      tabApi?.onConfig?.();
     },
   };
 
   function renderHeader() {
     const gg = g();
     const running = gg.status === 'running';
-    const actions = [];
-    if (gg.template) {
-      actions.push(btn('Instanz aus Vorlage erstellen', { kind: 'primary', icon: 'copy', onClick: () => cloneGuest(gg) }));
-    } else {
-      actions.push(btn('Konsole', { icon: 'terminal', href: guestUrl(gg, 'console') }));
-      if (running) {
-        actions.push(btn('Herunterfahren', { icon: 'power', onClick: () => powerAction(gg, 'shutdown').then(() => inst.refresh()) }));
-        actions.push(menuButton('Energie', () => powerMenuItems(gg)));
-      } else {
-        actions.push(btn('Starten', { kind: 'primary', icon: 'play', onClick: () => powerAction(gg, 'start').then(() => inst.refresh()) }));
-      }
-    }
-    actions.push(menuButton('Aktionen', () => guestMenuItems(gg, { includePower: false, includeOpen: false, onDeleted: () => { location.hash = '#/instances'; } })));
-
-    const sub = [
-      h('span', null, `${type === 'lxc' ? 'Container' : 'VM'} · ID ${vmid}`),
-      h('span', { class: 'sep' }),
-      h('a', { href: `#/node/${enc(node)}` }, `Host ${node}`),
+    const power = (action) => () => powerAction(gg, action).then(inst.refresh);
+    const actions = [
+      ...(gg.template ? [btn('Instanz aus Vorlage erstellen', { kind: 'primary', icon: 'copy', onClick: () => cloneGuest(gg) })] : [
+        btn('Konsole', { icon: 'terminal', href: guestUrl(gg, 'console') }),
+        ...(running
+          ? [btn('Herunterfahren', { icon: 'power', onClick: power('shutdown') }), menuButton('Energie', () => powerMenuItems(gg))]
+          : [btn('Starten', { kind: 'primary', icon: 'play', onClick: power('start') })]),
+      ]),
+      menuButton('Aktionen', () => guestMenuItems(gg, { includePower: false, includeOpen: false, onDeleted: () => { location.hash = '#/instances'; } })),
     ];
-    if (ips && ips.length) sub.push(h('span', { class: 'sep' }), copyInline(ips[0]));
-    if (config.tags) sub.push(h('span', { class: 'sep' }), tagBadges(config.tags));
+    const sep = () => h('span', { class: 'sep' });
+    const sub = [`${type === 'lxc' ? 'Container' : 'VM'} · ID ${vmid}`, sep(), h('a', { href: `#/node/${enc(node)}` }, `Host ${node}`)];
+    if (ips?.length) sub.push(sep(), copyInline(ips[0]));
+    if (config.tags) sub.push(sep(), tagBadges(config.tags));
     mount(headerHost, pageHeader({
       crumbs: [['Instanzen', '#/instances'], [guestName(gg)]],
       icon: type === 'lxc' ? 'container' : 'vm',
@@ -105,32 +98,19 @@ export default async function instance(ctx) {
     }));
   }
 
-  const hasCloudInit = () => Object.entries(config).some(([k, v]) => /^(ide|sata|scsi|virtio)\d+$/.test(k) && String(v).includes('cloudinit'));
-  function renderTabs() {
-    const gg = g();
-    mount(tabsHost, tabsNav([
-      { id: 'overview', label: 'Übersicht', href: guestUrl(gg, 'overview') },
-      !gg.template ? { id: 'console', label: 'Konsole', href: guestUrl(gg, 'console') } : null,
-      { id: 'hardware', label: 'Ressourcen', href: guestUrl(gg, 'hardware') },
-      type === 'qemu' ? { id: 'cloudinit', label: 'Cloud-Init', href: guestUrl(gg, 'cloudinit'), badge: hasCloudInit() ? null : undefined } : null,
-      { id: 'snapshots', label: 'Snapshots', href: guestUrl(gg, 'snapshots') },
-      { id: 'backups', label: 'Backups', href: guestUrl(gg, 'backups') },
-      { id: 'firewall', label: 'Firewall', href: guestUrl(gg, 'firewall') },
-      { id: 'options', label: 'Optionen', href: guestUrl(gg, 'options') },
-      { id: 'tasks', label: 'Aufgaben', href: guestUrl(gg, 'tasks') },
-    ], tab));
-  }
-
   async function loadIps() {
-    if (status.status !== 'running') { if (ips) { ips = null; renderHeader(); } return; }
-    try {
-      const list = await fetchGuestIps(g());
-      if (JSON.stringify(list) !== JSON.stringify(ips)) { ips = list; renderHeader(); if (tabApi && tabApi.onIps) tabApi.onIps(ips); }
-    } catch { /* agent not available */ if (ips === null) { ips = []; } }
+    const list = status.status === 'running' ? await fetchGuestIps(g()).catch(() => ips || []) : null;
+    if (JSON.stringify(list) === JSON.stringify(ips)) return;
+    ips = list;
+    renderHeader();
+    tabApi?.onIps?.();
   }
 
   renderHeader();
-  renderTabs();
+  mount(tabsHost, tabsNav([
+    ['overview', 'Übersicht'], !config.template && ['console', 'Konsole'], ['hardware', 'Ressourcen'], type === 'qemu' && ['cloudinit', 'Cloud-Init'],
+    ['snapshots', 'Snapshots'], ['backups', 'Backups'], ['firewall', 'Firewall'], ['options', 'Optionen'], ['tasks', 'Aufgaben'],
+  ].map((t) => t && { id: t[0], label: t[1], href: guestUrl(g(), t[0]) }), tab));
 
   switch (tab) {
     case 'overview': tabApi = overviewTab(body, inst, () => ips); break;
@@ -144,21 +124,20 @@ export default async function instance(ctx) {
     case 'tasks': { const t = taskTable({ node, vmid }); mount(body, card({ body: t.el, flush: true })); ctx.onCleanup(t.destroy); break; }
     default: mount(body, emptyState({ icon: 'alert', title: 'Unbekannter Bereich' }));
   }
-  if (tabApi && tabApi.destroy) ctx.onCleanup(tabApi.destroy);
+  if (tabApi?.destroy) ctx.onCleanup(tabApi.destroy);
 
-  let lastKey = `${status.status}|${status.lock}|${status.qmpstatus}`;
+  const stateKey = (st) => `${st.status}|${st.lock}|${st.qmpstatus}`;
   ctx.poll(async () => {
     const st = await api.get(`${base}/status/current`).catch(() => null);
     if (!st || !ctx.alive) return;
+    const changed = stateKey(st) !== stateKey(status);
     status = st;
-    const key = `${st.status}|${st.lock}|${st.qmpstatus}`;
-    if (key !== lastKey) {
-      lastKey = key;
+    if (changed) {
       config = await api.get(`${base}/config`).catch(() => config);
       renderHeader();
-      if (tabApi && tabApi.onConfig) tabApi.onConfig(config);
+      tabApi?.onConfig?.();
     }
-    if (tabApi && tabApi.onStatus) tabApi.onStatus(st);
+    tabApi?.onStatus?.(st);
   }, 4000);
   ctx.poll(loadIps, 30000);
 }
@@ -172,17 +151,19 @@ function overviewTab(el, inst, getIps) {
   const detailsBody = h('div');
   const notesBody = h('div');
   const connBody = h('div');
-  let osName = null;
+  let osName;
 
-  const cpu = timeChart({ series: [{ key: 'cpu', label: 'CPU', color: 'var(--series-1)' }], kind: 'percent', height: 150 });
-  const mem = timeChart({ series: [{ key: 'mem', label: 'Belegt', color: 'var(--series-1)' }], kind: 'bytes', height: 150 });
-  const net = timeChart({ series: [{ key: 'netin', label: 'Eingehend', color: 'var(--series-1)' }, { key: 'netout', label: 'Ausgehend', color: 'var(--series-2)' }], kind: 'rate', height: 150 });
-  const disk = timeChart({ series: [{ key: 'diskread', label: 'Lesen', color: 'var(--series-1)' }, { key: 'diskwrite', label: 'Schreiben', color: 'var(--series-2)' }], kind: 'rate', height: 150 });
+  const chart = (kind, ...series) => timeChart({ kind, height: 150, series: series.map(([key, label], n) => ({ key, label, color: `var(--series-${n + 1})` })) });
+  const cpu = chart('percent', ['cpu', 'CPU']);
+  const mem = chart('bytes', ['mem', 'Belegt']);
+  const net = chart('rate', ['netin', 'Eingehend'], ['netout', 'Ausgehend']);
+  const disk = chart('rate', ['diskread', 'Lesen'], ['diskwrite', 'Schreiben']);
+  const charts = [['CPU-Auslastung', cpu], ['Arbeitsspeicher', mem], ['Netzwerk', net], ['Disk-I/O', disk]];
 
   const loadRrd = async () => {
     const data = await api.get(`${base}/rrddata`, { timeframe, cf: 'AVERAGE' }).catch(() => []);
-    const pts = (data || []).sort((a, b) => a.time - b.time);
-    const last = [...pts].reverse().find((d) => d.maxmem);
+    const pts = sortBy(data || [], (d) => d.time);
+    const last = pts.findLast((d) => d.maxmem);
     cpu.update(pts);
     mem.update(pts, last ? { value: last.maxmem, label: 'Zugewiesen' } : null);
     net.update(pts);
@@ -194,7 +175,8 @@ function overviewTab(el, inst, getIps) {
     const st = inst.status;
     const g = inst.g();
     const running = st.status === 'running';
-    const res = resources.data ? resources.guest(vmid, undefined, { node, type }) : null;
+    const pool = resources.guest(vmid, { node, type })?.pool;
+    const tenant = tenantOfPool(pool);
     const ipsNow = getIps();
     const meta = parsePropString(c.meta);
     const agent = parsePropString(c.agent, 'enabled');
@@ -212,9 +194,8 @@ function overviewTab(el, inst, getIps) {
         : ipsNow.length ? h('div', { class: 'ip-list' }, ipsNow.map((ip) => copyInline(ip)))
           : h('span', { class: 'muted' }, type === 'qemu' ? 'Unbekannt – QEMU Guest Agent im Gast installieren und aktivieren' : 'Unbekannt')],
       ['Laufzeit', running ? fmtUptime(st.uptime) : '–'],
-      tenantOfPool(res && res.pool)
-        ? ['Mandant', h('a', { href: `#/tenant/${enc(tenantOfPool(res.pool).id)}` }, tenantOfPool(res.pool).name)]
-        : ['Projekt', res && res.pool ? h('a', { href: `#/pool/${enc(res.pool)}` }, res.pool) : '–'],
+      tenant ? ['Mandant', h('a', { href: `#/tenant/${enc(tenant.id)}` }, tenant.name)]
+        : ['Projekt', pool ? h('a', { href: `#/pool/${enc(pool)}` }, pool) : '–'],
       ['Tags', tagBadges(c.tags)],
       type === 'qemu' ? ['Guest Agent', agent.enabled === '1' ? 'Aktiviert' : 'Deaktiviert'] : null,
       st.ha && st.ha.managed ? ['Hochverfügbarkeit', st.ha.state || 'verwaltet'] : null,
@@ -230,7 +211,7 @@ function overviewTab(el, inst, getIps) {
         copyInline(`ssh ${user}@${ip4.includes(':') ? `[${ip4}]` : ip4}`),
         h('div', { class: 'flex flex-wrap' },
           btn('Konsole im Browser', { size: 'sm', icon: 'terminal', href: guestUrl(g, 'console') }),
-          btn('Neues Fenster', { size: 'sm', icon: 'external', onClick: () => openConsoleWindow({ type, node, vmid, name: g.name }) })))
+          btn('Neues Fenster', { size: 'sm', icon: 'external', onClick: () => openConsoleWindow(g) })))
       : h('div', { class: 'flex-col gap-12' },
         h('div', { class: 'muted small' }, running ? 'Noch keine IP-Adresse bekannt.' : 'Die Instanz ist gestoppt.'),
         g.template ? null : btn('Konsole öffnen', { size: 'sm', icon: 'terminal', href: guestUrl(g, 'console') })));
@@ -241,10 +222,10 @@ function overviewTab(el, inst, getIps) {
   const editNotes = async () => {
     const r = await formDialog({
       title: 'Notizen bearbeiten', size: 'lg',
-      fields: [{ name: 'description', label: 'Notizen', type: 'textarea', rows: 10, value: inst.config.description || '', noTrim: true }],
-      onSubmit: (v) => api.put(`${base}/config`, v.description.trim() ? { description: v.description } : { delete: 'description' }),
+      fields: [{ name: 'description', label: 'Notizen', type: 'textarea', rows: 10, value: inst.config.description || '' }],
+      onSubmit: (v) => api.put(`${base}/config`, v.description ? { description: v.description } : { delete: 'description' }),
     });
-    if (r) { toastOk('Notizen gespeichert'); await inst.refresh(); renderDetails(); }
+    if (r) { toastOk('Notizen gespeichert'); await inst.refresh(); }
   };
 
   mount(el,
@@ -256,11 +237,7 @@ function overviewTab(el, inst, getIps) {
     card({
       title: 'Metriken',
       actions: [segmented(TIMEFRAMES, timeframe, (v) => { timeframe = v; loadRrd(); }, { size: 'sm' })],
-      body: h('div', { class: 'grid grid-2' },
-        h('div', null, h('div', { class: 'strong mb-8' }, 'CPU-Auslastung'), cpu.el),
-        h('div', null, h('div', { class: 'strong mb-8' }, 'Arbeitsspeicher'), mem.el),
-        h('div', null, h('div', { class: 'strong mb-8' }, 'Netzwerk'), net.el),
-        h('div', null, h('div', { class: 'strong mb-8' }, 'Disk-I/O'), disk.el)),
+      body: h('div', { class: 'grid grid-2' }, charts.map(([title, c]) => h('div', null, h('div', { class: 'strong mb-8' }, title), c.el))),
     }));
 
   renderDetails();
@@ -269,16 +246,14 @@ function overviewTab(el, inst, getIps) {
 
   if (type === 'qemu' && inst.status.status === 'running' && parsePropString(inst.config.agent, 'enabled').enabled === '1') {
     api.get(`${base}/agent/get-osinfo`).then((r) => {
-      const info = r && r.result;
-      if (info && (info['pretty-name'] || info.name)) { osName = info['pretty-name'] || info.name; renderDetails(); }
+      osName = r?.result?.['pretty-name'] || r?.result?.name;
+      renderDetails();
     }).catch(() => {});
   }
 
   return {
-    onStatus: renderDetails,
-    onConfig: renderDetails,
-    onIps: renderDetails,
-    destroy() { clearInterval(timer); cpu.destroy(); mem.destroy(); net.destroy(); disk.destroy(); },
+    onStatus: renderDetails, onConfig: renderDetails, onIps: renderDetails,
+    destroy() { clearInterval(timer); for (const [, c] of charts) c.destroy(); },
   };
 }
 
@@ -293,18 +268,13 @@ function consoleTab(el, inst) {
     : [['xtermjs', 'Terminal (xterm.js)'], ['novnc', 'noVNC']];
   const prefKey = `pvecloud-console-${type}`;
   let mode = localStorage.getItem(prefKey);
-  if (!modes.some(([m]) => m === mode)) mode = type === 'qemu' ? (String(c.vga || '').startsWith('serial') && c.serial0 ? 'xtermjs' : 'novnc') : 'xtermjs';
+  if (!modes.some(([m]) => m === mode)) mode = type === 'lxc' || (c.serial0 && String(c.vga || '').startsWith('serial')) ? 'xtermjs' : 'novnc';
 
-  const frame = h('iframe', { class: 'console-frame', title: 'Konsole', allow: 'fullscreen; clipboard-read; clipboard-write' });
-  const load = () => {
-    frame.src = consoleUrl({ type, node, vmid, name: inst.g().name, mode });
-  };
+  const target = () => ({ type, node, vmid, name: inst.g().name, mode });
+  const { frame, load, buttons } = consoleFrame('Konsole', target);
   const bar = h('div', { class: 'console-bar' },
     modes.length > 1 ? segmented(modes, mode, (m) => { mode = m; localStorage.setItem(prefKey, m); load(); }, { size: 'sm' }) : null,
-    h('span', { class: 'spacer' }),
-    btn('Neu verbinden', { size: 'sm', icon: 'refresh', onClick: () => load() }),
-    btn('Vollbild', { size: 'sm', icon: 'external', onClick: () => frame.requestFullscreen && frame.requestFullscreen() }),
-    btn('Neues Fenster', { size: 'sm', icon: 'external', onClick: () => openConsoleWindow({ type, node, vmid, name: inst.g().name, mode }) }));
+    h('span', { class: 'spacer' }), buttons);
   mount(el, bar,
     inst.status.status !== 'running' ? h('div', { class: 'mb-12' }, alertBox('info', 'Die Instanz ist gestoppt. Sie können sie direkt in der Konsole über „Start Now“ oder oben über „Starten“ einschalten.')) : null,
     frame,

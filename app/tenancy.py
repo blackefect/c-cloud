@@ -351,6 +351,9 @@ def normalize_spec(data, tid=None, others=None, existing=None, known_cids=()):
                 raise ValueError("VM-ID-Bereich überschneidet sich mit Mandant „%s“ (%d–%d)" % (other.get("name"), orng[0], orng[1]))
         vmid_range = [low, high]
 
+    def kept(key):  # entries of a connection that was removed meanwhile stay valid (and restrictive)
+        return (existing or {}).get(key) or []
+
     def str_list(key, regex, label):
         vals = data.get(key) or []
         if not isinstance(vals, list):
@@ -361,13 +364,13 @@ def normalize_spec(data, tid=None, others=None, existing=None, known_cids=()):
             m = regex.match(val)
             if not m:
                 raise ValueError("%s: ungültiger Eintrag „%s“" % (label, val[:40]))
-            if known_cids and m.group(1) not in known_cids:
+            if known_cids and m.group(1) not in known_cids and val not in kept(key):
                 raise ValueError("%s: unbekannte Verbindung „%s“" % (label, m.group(1)))
             out.add(val)
         return sorted(out)
 
     conns = data.get("connections") or []
-    if not isinstance(conns, list) or any(c not in known_cids for c in conns):
+    if not isinstance(conns, list) or any(c not in known_cids and c not in kept("connections") for c in conns):
         raise ValueError("Verbindungen: unbekannter Eintrag")
     return {
         "id": tid,

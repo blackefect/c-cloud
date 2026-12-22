@@ -1,8 +1,8 @@
-import { h, mount, btn, card, formDialog, confirmDialog, toastOk, icon, menuButton, errorBox, pageHeader, createTable, loading, alertBox, emptyState } from '../ui.js';
-import { cloud, api, context } from '../api.js';
+import { h, mount, btn, card, formDialog, confirmAction, toastOk, icon, menuButton, errorBox, pageHeader, createTable, loading, alertBox, emptyState } from '../ui.js';
+import { cloud, api, connectionName, context } from '../api.js';
 import { resources } from '../store.js';
 import { restoreBackup } from './instance-tabs.js';
-import { fmtDate, fmtBytes } from '../util.js';
+import { enc, fmtDate, fmtBytes } from '../util.js';
 
 export async function addPbs(done) {
   const address = await formDialog({
@@ -18,8 +18,8 @@ export async function addPbs(done) {
     },
   });
   if (!address) return;
-  const saved = await formDialog({
-    title: 'Backup Server verbinden', icon: 'archive', submitText: 'Prüfen und hinzufügen',
+  if (await formDialog({
+    title: 'Backup Server verbinden', done: 'Backup Server hinzugefügt', icon: 'archive', submitText: 'Prüfen und hinzufügen',
     intro: h('div', null, h('strong', null, address.host + ' · Port ' + address.port),
       h('p', null, 'Vergleiche den SHA-256-Fingerabdruck mit dem Zertifikat auf dem PBS.'),
       h('div', { class: 'mono small', style: { overflowWrap: 'anywhere' } }, address.fingerprint)),
@@ -29,23 +29,21 @@ export async function addPbs(done) {
         help: 'Der Manager speichert den Token für den Zugriff auf die freigegebenen Datastores.' },
     ],
     onSubmit: (v) => cloud.post('/cloud/pbs', { ...address, ...v }),
-  });
-  if (saved) { toastOk('Backup Server hinzugefügt'); done(); }
+  })) done();
 }
 
 async function attach(server, connections) {
-  const saved = await formDialog({
-    title: 'Als Backup-Speicher einbinden', icon: 'archive', submitText: 'Einbinden',
+  if (await formDialog({
+    title: 'Als Backup-Speicher einbinden', done: 'Backup-Speicher eingebunden', icon: 'archive', submitText: 'Einbinden',
     intro: `Der Manager überträgt den gespeicherten PBS-Token von „${server.name}“ an die gewählte Proxmox-VE-Verbindung. Der Speicher gilt für alle Hosts dieser Verbindung.`,
     fields: [
       { name: 'connection', label: 'Proxmox VE', type: 'select', empty: 'Verbindung wählen', required: true, options: connections.map((c) => [c.id, c.name]) },
       { name: 'storage', label: 'Speicher-ID in Proxmox VE', required: true, placeholder: 'pbs-berlin' },
-      { name: 'datastore', label: 'Datastore', type: 'select', required: true, options: server.stores.map((s) => [s, s]) },
+      { name: 'datastore', label: 'Datastore', type: 'select', required: true, options: server.stores },
       { name: 'namespace', label: 'Namespace', optional: true },
     ],
     onSubmit: (v) => cloud.post(`/cloud/pbs/${server.id}/attach`, v),
-  });
-  if (saved) { toastOk('Backup-Speicher eingebunden'); resources.refresh().catch(() => {}); }
+  })) resources.touch();
 }
 
 export async function renderPbs(el, connections, modify) {
@@ -68,8 +66,8 @@ export async function renderPbs(el, connections, modify) {
           { label: 'Als Backup-Speicher einbinden', icon: 'database', disabled: !connections.length || !s.stores.length, onClick: () => attach(s, connections) },
           'sep',
           { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: async () => {
-            if (!await confirmDialog({ title: s.name + ' entfernen?', message: 'Der Manager entfernt den Eintrag und den gespeicherten Token. Bereits eingerichtete VE-Speicher und Backups bleiben erhalten.', danger: true, confirmText: 'Entfernen' })) return;
-            await cloud.del(path); await reload();
+            if (await confirmAction({ title: s.name + ' entfernen?', message: 'Der Manager entfernt den Eintrag und den gespeicherten Token. Bereits eingerichtete VE-Speicher und Backups bleiben erhalten.', confirmText: 'Entfernen' },
+              () => cloud.del(path))) await reload();
           } },
         ]) : null);
     });
@@ -78,11 +76,9 @@ export async function renderPbs(el, connections, modify) {
 }
 
 async function restoreOnCluster(server, store, ns, snapshot) {
-  const nodes = resources.nodes(await resources.refresh()).filter((n) => n.status === 'online');
-  const label = (n) => (context.list.find((c) => c.id === n.connection)?.name || n.connection) + ' · ' + n.node;
-  const type = snapshot['backup-type'];
-  const id = snapshot['backup-id'];
-  const time = snapshot['backup-time'];
+  const nodes = resources.onlineNodes(await resources.refresh());
+  const label = (n) => connectionName(n.connection) + ' · ' + n.node;
+  const { 'backup-type': type, 'backup-id': id, 'backup-time': time } = snapshot;
   const origin = [server.name, store, ns, type + '/' + id, fmtDate(time, true)].filter(Boolean).join(' · ');
   async function findBackup(target) {
     const configs = await api.get('/storage', null, { connection: target.connection });
@@ -109,7 +105,6 @@ async function restoreOnCluster(server, store, ns, snapshot) {
       empty: 'Online-Host auswählen', options: nodes.map((n) => [n.node, label(n)]) }],
     onSubmit: async (v) => {
       const target = nodes.find((n) => n.node === v.node);
-      if (!target) throw new Error('Kein Zielhost ausgewählt.');
       return { target, backup: await findBackup(target) };
     },
   });
@@ -136,7 +131,7 @@ export default async function pbsPage(ctx) {
     btn('PBS hinzufügen', { icon: 'plus', onClick: () => addPbs(reload) }),
     server ? btn('Speicher einbinden', { icon: 'database', disabled: !server.stores.length || !context.list.length,
       onClick: () => attach(server, context.list) }) : null,
-  ].filter(Boolean) }), body);
+  ] }), body);
   if (!server) { mount(body, emptyState({ icon: 'archive', title: 'Noch kein Backup Server verbunden' })); return; }
   const base = '/cloud/pbs/' + server.id;
   const select = (name, options, value) => h('select', { class: 'input', style: { width: 'auto', maxWidth: '100%' }, 'aria-label': name, value },
@@ -167,12 +162,10 @@ export default async function pbsPage(ctx) {
     async function start(action, snapshot) {
       const gc = action === 'gc';
       const target = snapshot ? scope + ' · ' + snapshot['backup-type'] + '/' + snapshot['backup-id'] + ' · ' + fmtDate(snapshot['backup-time'], true) : scope;
-      if (!await confirmDialog({ title: gc ? 'Garbage Collection starten?' : 'Integrität prüfen?',
-        message: gc ? 'Ungenutzte Datenblöcke im gesamten Datastore ' + server.name + ' / ' + store + ' bereinigen. Dies betrifft alle Namespaces.' : 'Prüfung auf ' + target + ' starten? Dies kann längere Zeit dauern.',
-        confirmText: 'Starten' })) return;
-      await cloud.post(base + '/' + action, { store, ns, snapshot });
-      toastOk('PBS-Aufgabe gestartet');
-      await tasks();
+      if (await confirmAction({
+        title: gc ? 'Garbage Collection starten?' : 'Integrität prüfen?', confirmText: 'Starten', danger: false, done: 'PBS-Aufgabe gestartet',
+        message: gc ? `Ungenutzte Datenblöcke im gesamten Datastore ${server.name} / ${store} bereinigen. Dies betrifft alle Namespaces.` : `Prüfung auf ${target} starten? Dies kann längere Zeit dauern.`,
+      }, () => cloud.post(base + '/' + action, { store, ns, snapshot }))) await tasks();
     }
     const [status, snaps] = await Promise.allSettled([cloud.get(base + '/status', { store }), cloud.get(base + '/snapshots', { store, ns })]);
     if (run !== generation || !ctx.alive) return;
@@ -186,10 +179,11 @@ export default async function pbsPage(ctx) {
         { key: 'size', title: 'Größe', render: (s) => s.size ? fmtBytes(s.size) : '–' },
         { key: 'comment', title: 'Notiz' },
         { key: 'verification', title: 'Prüfung', render: (s) => s.verification?.state || 'Ausstehend' },
-        { key: 'actions', title: '', render: (s) => h('div', { class: 'row-actions' },
-          btn('Prüfen', { size: 'sm', onClick: () => start('verify', s) }),
-          ['vm', 'ct'].includes(s['backup-type']) && /^\d+$/.test(s['backup-id'])
-            ? btn('Wiederherstellen', { size: 'sm', icon: 'restart', onClick: () => restoreOnCluster(server, store, ns, s) }) : null) },
+      ],
+      rowActions: (s) => [
+        btn('Prüfen', { size: 'sm', onClick: () => start('verify', s) }),
+        ['vm', 'ct'].includes(s['backup-type']) && /^\d+$/.test(s['backup-id'])
+          ? btn('Wiederherstellen', { size: 'sm', icon: 'restart', onClick: () => restoreOnCluster(server, store, ns, s) }) : null,
       ],
     });
     if (snaps.status === 'fulfilled') table.setRows(snaps.value); else table.setError(snaps.reason);

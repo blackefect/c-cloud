@@ -1,6 +1,6 @@
 // API client: Proxmox VE API through the appliance gateway, appliance API (/cloud), SSO session
 
-import { parseUPID, sleep } from './util.js';
+import { enc, isUpid, parseUPID, sleep } from './util.js';
 
 export class ApiError extends Error {
   constructor(status, message, errors) {
@@ -16,8 +16,6 @@ export const session = {
   display: null,
   csrf: null,
   cap: {},
-  tfa: false,
-  connections: 0,
   pveuser: null,
   lastRenew: 0,
 };
@@ -28,7 +26,7 @@ export const session = {
 const CTX_KEY = 'pvecloud-context';
 export const context = { id: localStorage.getItem(CTX_KEY) || '', list: [] };
 const contextListeners = new Set();
-export function onContext(fn) { contextListeners.add(fn); return () => contextListeners.delete(fn); }
+export function onContext(fn) { contextListeners.add(fn); }
 export function setContext(id, list) {
   if (list) context.list = list;
   const ids = context.list.map((c) => c.id);
@@ -53,43 +51,43 @@ function encodeParams(params) {
     if (Array.isArray(v)) { v.forEach((x) => usp.append(k, x)); continue; }
     usp.append(k, typeof v === 'boolean' ? (v ? '1' : '0') : String(v));
   }
-  return usp;
+  return usp.toString();
 }
 
-export async function request(method, path, params, opts = {}) {
-  let url = '/api2/json' + path;
-  const init = { method, headers: {}, credentials: 'same-origin', cache: 'no-store' };
-  const usp = encodeParams(params);
-  if (method === 'GET' || method === 'DELETE') {
-    const qs = usp.toString();
-    if (qs) url += (url.includes('?') ? '&' : '?') + qs;
-  } else {
-    init.body = usp.toString();
+function withQuery(path, params) {
+  const qs = encodeParams(params);
+  return qs ? `${path}${path.includes('?') ? '&' : '?'}${qs}` : path;
+}
+
+async function send(url, init, opts = {}) {
+  if (init.method !== 'GET' && session.csrf) init.headers.CSRFPreventionToken = session.csrf;
+  let res; let text;
+  try {
+    res = await fetch(url, { ...init, credentials: 'same-origin', cache: 'no-store' });
+    text = await res.text();
+  } catch {
+    throw new ApiError(0, 'Netzwerkfehler – die Appliance ist nicht erreichbar.');
+  }
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* empty or not json */ }
+  if (!res.ok) {
+    if (res.status === 401 && !opts.noAuthHandler && session.username) authLostHandler();
+    throw new ApiError(res.status, String((json && json.message) || res.statusText || `HTTP ${res.status}`).trim(), json && json.errors);
+  }
+  return opts.full ? json || {} : json && json.data;
+}
+
+/** Proxmox VE API. Options: connection (default: the selected one), full (whole answer), noAuthHandler. */
+function request(method, path, params, opts = {}) {
+  const init = { method, headers: {} };
+  const url = '/api2/json' + (method === 'GET' || method === 'DELETE' ? withQuery(path, params) : path);
+  if (method === 'POST' || method === 'PUT') {
+    init.body = encodeParams(params);
     init.headers['Content-Type'] = 'application/x-www-form-urlencoded';
   }
-  if (method !== 'GET' && session.csrf) init.headers.CSRFPreventionToken = session.csrf;
-  const conn = opts.connection !== undefined ? opts.connection : context.id;
+  const conn = opts.connection ?? context.id;
   if (conn) init.headers['X-PVE-Connection'] = conn;
-  if (opts.signal) init.signal = opts.signal;
-  let res;
-  try {
-    res = await fetch(url, init);
-  } catch (e) {
-    if (e && e.name === 'AbortError') throw e;
-    throw new ApiError(0, 'Netzwerkfehler – der Server ist nicht erreichbar.');
-  }
-  const text = await res.text();
-  let json = null;
-  if (text) {
-    try { json = JSON.parse(text); } catch { /* not json */ }
-  }
-  if (!res.ok) {
-    const msg = String((json && json.message) || res.statusText || `HTTP ${res.status}`).trim();
-    if (res.status === 401 && !opts.noAuthHandler && session.username) authLostHandler();
-    throw new ApiError(res.status, msg, json && json.errors);
-  }
-  if (opts.full) return json || {};
-  return json ? json.data : null;
+  return send(url, init, opts);
 }
 
 export const api = {
@@ -139,13 +137,10 @@ export function uploadFile(path, fields, file, onProgress) {
 /* ------------------------------------------------------------------------
    Tasks
    ------------------------------------------------------------------------ */
-export function taskPath(upid) {
-  const { node } = parseUPID(upid);
-  return `/nodes/${encodeURIComponent(node)}/tasks/${encodeURIComponent(upid)}`;
-}
+export const taskPath = (upid) => `/nodes/${enc(parseUPID(upid).node)}/tasks/${enc(upid)}`;
 
 export async function waitTask(upid, { onUpdate, interval = 1200 } = {}) {
-  if (!upid || typeof upid !== 'string' || !upid.startsWith('UPID:')) return null;
+  if (!isUpid(upid)) return null;
   for (;;) {
     let st;
     try {
@@ -175,14 +170,8 @@ function applyLogin(data) {
   session.display = data.display || data.username;
   session.csrf = data.CSRFPreventionToken;
   session.cap = data.cap || {};
-  session.tfa = !!data.tfa;
-  session.connections = data.connections || 0;
   session.pveuser = data.pveuser || null;
   session.lastRenew = Date.now();
-  scheduleRenew();
-}
-
-function scheduleRenew() {
   clearInterval(renewTimer);
   renewTimer = setInterval(() => { renewTicket().catch(() => {}); }, RENEW_MS);
 }
@@ -196,34 +185,34 @@ document.addEventListener('visibilitychange', () => {
 /** Extends the session and reloads the permissions (cap). */
 export async function renewTicket() {
   if (!session.username) throw new ApiError(401, 'Keine Sitzung');
-  applyLogin(await cloudRequest('POST', '/cloud/session', {}));
+  applyLogin(await cloud.post('/cloud/session'));
 }
 
 /** Returns {ok:true} or {tfa:{ticket}} (second step with loginTfa). */
 export async function login(username, password) {
-  const data = await cloudRequest('POST', '/cloud/login', { username, password }, { noAuthHandler: true });
+  const data = await cloud.post('/cloud/login', { username, password }, { noAuthHandler: true });
   if (data && data.tfa) return { tfa: { username, ticket: data.tfa_ticket } };
   applyLogin(data);
   return { ok: true };
 }
 
 export async function loginTfa(pending, code) {
-  applyLogin(await cloudRequest('POST', '/cloud/login', { tfa_ticket: pending.ticket, otp: code }, { noAuthHandler: true }));
+  applyLogin(await cloud.post('/cloud/login', { tfa_ticket: pending.ticket, otp: code }, { noAuthHandler: true }));
 }
 
 /** First start: setup code from the console of the appliance + first administrator. */
 export async function setupAppliance(code, username, password, profile = {}) {
-  applyLogin(await cloudRequest('POST', '/cloud/setup', { code, username, password, ...profile }, { noAuthHandler: true }));
+  applyLogin(await cloud.post('/cloud/setup', { code, username, password, ...profile }, { noAuthHandler: true }));
 }
 
 /** First start: restores the configuration of another appliance (the server restarts itself). */
 export function restoreAppliance(code, passphrase, data) {
-  return cloudRequest('POST', '/cloud/setup/restore', { code, passphrase, data }, { noAuthHandler: true });
+  return cloud.post('/cloud/setup/restore', { code, passphrase, data }, { noAuthHandler: true });
 }
 
 export async function restoreSession() {
   try {
-    applyLogin(await cloudRequest('GET', '/cloud/session', undefined, { noAuthHandler: true }));
+    applyLogin(await cloud.get('/cloud/session', null, { noAuthHandler: true }));
     return true;
   } catch (e) {
     if (e.status === 0 || e.status >= 500) throw e;
@@ -231,12 +220,26 @@ export async function restoreSession() {
   }
 }
 
-export function logout() {
-  clearInterval(renewTimer);
-  if (session.username) cloudRequest('POST', '/cloud/logout', {}, { noAuthHandler: true }).catch(() => {});
+const LOGOUT_MESSAGE = 'pvecloud-logout-message';
+
+/**
+ * Ends the session and reloads the page, so that nothing of the user stays in memory.
+ * With a message (lost session) it is shown at the login, which leads back to the current page.
+ */
+export async function logout(message) {
+  if (!session.username) return;
+  const done = cloud.post('/cloud/logout', {}, { noAuthHandler: true }).catch(() => {});
   session.username = null;
-  session.csrf = null;
-  session.cap = {};
+  if (message) sessionStorage.setItem(LOGOUT_MESSAGE, message);
+  else history.replaceState(null, '', '/#/dashboard');
+  await Promise.race([done, sleep(2000)]);
+  location.reload();
+}
+
+export function logoutMessage() {
+  const message = sessionStorage.getItem(LOGOUT_MESSAGE);
+  sessionStorage.removeItem(LOGOUT_MESSAGE);
+  return message;
 }
 
 /** Short user name for tasks/logs: "bob@pvecloud!sso" -> "bob", service account -> "Appliance". */
@@ -247,38 +250,20 @@ export function displayUser(u) {
 }
 
 /** Checks a privilege from the "cap" structure returned on login. */
-export function can(group, priv) {
-  const g = session.cap && session.cap[group];
-  return !!(g && g[priv]);
-}
+export const can = (group, priv) => !!session.cap[group]?.[priv];
 
 /* ------------------------------------------------------------------------
-   Backend extras (SSH key store, tenants)
+   Appliance API (/cloud/…): JSON in, {data} out
    ------------------------------------------------------------------------ */
-export async function cloudRequest(method, path, body, opts = {}) {
-  const init = { method, credentials: 'same-origin', headers: { 'X-Requested-With': 'pve-cloud' }, cache: 'no-store' };
-  if (method !== 'GET' && session.csrf) init.headers.CSRFPreventionToken = session.csrf;
+export function cloudRequest(method, path, body, opts) {
+  const init = { method, headers: { 'X-Requested-With': 'pve-cloud' } };
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  let res;
-  try { res = await fetch(path, init); } catch { throw new ApiError(0, 'Netzwerkfehler – die Appliance ist nicht erreichbar.'); }
-  let json = null;
-  try { json = await res.json(); } catch { /* ignore */ }
-  if (!res.ok) {
-    if (res.status === 401 && !opts.noAuthHandler && session.username) authLostHandler();
-    throw new ApiError(res.status, String((json && json.message) || res.statusText).trim(), json && json.errors);
-  }
-  return json ? json.data : null;
+  return send(path, init, opts);
 }
 
-function withQuery(path, params) {
-  const qs = encodeParams(params).toString();
-  return qs ? `${path}${path.includes('?') ? '&' : '?'}${qs}` : path;
-}
-
-/** Appliance API (/cloud/…): JSON in, {data} out. */
 export const cloud = {
   get: (path, params, opts) => cloudRequest('GET', withQuery(path, params), undefined, opts),
   post: (path, body, opts) => cloudRequest('POST', path, body || {}, opts),

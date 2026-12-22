@@ -1,44 +1,31 @@
 // SSH keys: stored per PVE user by the backend, generated in the browser
 
-import { h, mount, btn, card, pageHeader, createTable, formDialog, confirmDialog, toastOk, alertBox, badge, emptyState, openModal, copyBtn, copyInline } from '../ui.js';
-import { cloudRequest, session } from '../api.js';
-import { fmtDate, downloadText, bytesToB64, validSshKey } from '../util.js';
+import { h, mount, btn, card, pageHeader, createTable, formDialog, confirmDialog, toastOk, alertBox, badge, emptyState, openModal, copyBtn, copyInline, iconBtn } from '../ui.js';
+import { cloud, session } from '../api.js';
+import { bytesToB64, download, enc, fmtDate, validSshKey } from '../util.js';
 
 /* ------------------------------------------------------------------------
    OpenSSH key encoding
    ------------------------------------------------------------------------ */
 const te = new TextEncoder();
 
-function concat(...parts) {
-  const len = parts.reduce((n, p) => n + p.length, 0);
-  const out = new Uint8Array(len);
-  let o = 0;
-  for (const p of parts) { out.set(p, o); o += p.length; }
-  return out;
-}
+const concat = (...parts) => Uint8Array.from(parts.flatMap((p) => [...p]));
 function u32(n) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n); return b; }
 function sshStr(x) { const b = typeof x === 'string' ? te.encode(x) : x; return concat(u32(b.length), b); }
 function mpint(bytes) {
   let b = bytes;
   while (b.length > 1 && b[0] === 0) b = b.slice(1);
-  if (b[0] & 0x80) b = concat(new Uint8Array([0]), b);
+  if (b[0] & 0x80) b = concat([0], b);
   return sshStr(b);
 }
-function b64url(s) {
-  const pad = s.replace(/-/g, '+').replace(/_/g, '/');
-  const bin = atob(pad + '==='.slice((pad.length + 3) % 4));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
-}
-function wrap(b64, n = 70) { return b64.match(new RegExp(`.{1,${n}}`, 'g')).join('\n'); }
+const b64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 
 function opensshPrivate(keyType, pubBlob, privFields, comment) {
   const check = crypto.getRandomValues(new Uint8Array(4));
   let priv = concat(check, check, sshStr(keyType), privFields, sshStr(comment));
-  const pad = [];
-  for (let i = 1; (priv.length + pad.length) % 8 !== 0; i++) pad.push(i);
-  priv = concat(priv, new Uint8Array(pad));
+  for (let i = 1; priv.length % 8; i++) priv = concat(priv, [i]);
   const blob = concat(te.encode('openssh-key-v1\0'), sshStr('none'), sshStr('none'), sshStr(''), u32(1), sshStr(pubBlob), sshStr(priv));
-  return `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrap(bytesToB64(blob))}\n-----END OPENSSH PRIVATE KEY-----\n`;
+  return `-----BEGIN OPENSSH PRIVATE KEY-----\n${bytesToB64(blob).match(/.{1,70}/g).join('\n')}\n-----END OPENSSH PRIVATE KEY-----\n`;
 }
 
 async function generateEd25519(comment) {
@@ -49,7 +36,6 @@ async function generateEd25519(comment) {
   const pubBlob = concat(sshStr('ssh-ed25519'), sshStr(pub));
   const privFields = concat(sshStr(pub), sshStr(concat(seed, pub)));
   return {
-    type: 'ssh-ed25519',
     publickey: `ssh-ed25519 ${bytesToB64(pubBlob)} ${comment}`,
     privatekey: opensshPrivate('ssh-ed25519', pubBlob, privFields, comment),
   };
@@ -58,19 +44,17 @@ async function generateEd25519(comment) {
 async function generateEcdsa(comment) {
   const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
   const jwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
-  const q = concat(new Uint8Array([4]), b64url(jwk.x), b64url(jwk.y));
-  const d = b64url(jwk.d);
+  const q = concat([4], b64url(jwk.x), b64url(jwk.y));
   const pubBlob = concat(sshStr('ecdsa-sha2-nistp256'), sshStr('nistp256'), sshStr(q));
-  const privFields = concat(sshStr('nistp256'), sshStr(q), mpint(d));
+  const privFields = concat(sshStr('nistp256'), sshStr(q), mpint(b64url(jwk.d)));
   return {
-    type: 'ecdsa-sha2-nistp256',
     publickey: `ecdsa-sha2-nistp256 ${bytesToB64(pubBlob)} ${comment}`,
     privatekey: opensshPrivate('ecdsa-sha2-nistp256', pubBlob, privFields, comment),
   };
 }
 
-export async function generateKeyPair(type, comment) {
-  if (!window.crypto || !crypto.subtle) throw new Error('Ihr Browser unterstützt keine Schlüsselerzeugung (WebCrypto nicht verfügbar).');
+async function generateKeyPair(type, comment) {
+  if (!crypto.subtle) throw new Error('Ihr Browser unterstützt keine Schlüsselerzeugung (WebCrypto nicht verfügbar).');
   if (type === 'ed25519') {
     try { return await generateEd25519(comment); } catch { /* fall back */ }
   }
@@ -80,11 +64,11 @@ export async function generateKeyPair(type, comment) {
 /* ------------------------------------------------------------------------
    Page
    ------------------------------------------------------------------------ */
-function keyTypeLabel(t) {
-  return { 'ssh-ed25519': 'Ed25519', 'ssh-rsa': 'RSA', 'ecdsa-sha2-nistp256': 'ECDSA P-256', 'ecdsa-sha2-nistp384': 'ECDSA P-384', 'ecdsa-sha2-nistp521': 'ECDSA P-521', 'sk-ssh-ed25519@openssh.com': 'Ed25519-SK', 'sk-ecdsa-sha2-nistp256@openssh.com': 'ECDSA-SK', 'ssh-dss': 'DSA' }[t] || t;
-}
-
-const NAME_RE = /^[\w .@+-]{1,64}$/;
+const KEY_TYPES = {
+  'ssh-ed25519': 'Ed25519', 'ssh-rsa': 'RSA', 'ecdsa-sha2-nistp256': 'ECDSA P-256', 'ecdsa-sha2-nistp384': 'ECDSA P-384', 'ecdsa-sha2-nistp521': 'ECDSA P-521', 'sk-ssh-ed25519@openssh.com': 'Ed25519-SK', 'sk-ecdsa-sha2-nistp256@openssh.com': 'ECDSA-SK', 'ssh-dss': 'DSA',
+};
+const keyTypeLabel = (t) => KEY_TYPES[t] || t;
+const nameField = (opts) => ({ name: 'name', label: 'Name', required: true, pattern: /^[\w .@+-]{1,64}$/, patternMsg: '1–64 Zeichen: Buchstaben, Ziffern, Leerzeichen, . _ - @ +', ...opts });
 
 export default async function keysPage(ctx) {
   ctx.setTitle('SSH-Schlüssel');
@@ -100,30 +84,22 @@ export default async function keysPage(ctx) {
       { key: 'type', title: 'Typ', sort: true, render: (k) => badge(keyTypeLabel(k.type)) },
       { key: 'fingerprint', title: 'Fingerprint', render: (k) => copyInline(k.fingerprint, h('span', { class: 'mono small' }, k.fingerprint)) },
       { key: 'created', title: 'Hinzugefügt', sort: true, render: (k) => fmtDate(k.created) },
-      {
-        key: 'actions', title: '', className: 'col-actions',
-        render: (k) => h('div', { class: 'row-actions' },
-          copyBtn(k.publickey, 'Öffentlichen Schlüssel kopieren'),
-          btn('Löschen', { iconOnly: true, icon: 'trash', size: 'sm', kind: 'ghost', onClick: () => remove(k) })),
-      },
     ],
+    rowActions: (k) => [copyBtn(k.publickey, 'Öffentlichen Schlüssel kopieren'), iconBtn('Löschen', 'trash', () => remove(k))],
   });
 
-  async function load() {
-    try { table.setRows((await cloudRequest('GET', '/cloud/keys')) || []); } catch (e) { table.setError(e); }
-  }
+  const load = () => table.load(() => cloud.get('/cloud/keys'));
 
   async function add() {
     const r = await formDialog({
       title: 'SSH-Schlüssel hinzufügen', icon: 'key', size: 'lg', submitText: 'Hinzufügen',
       fields: [
-        { name: 'name', label: 'Name', required: true, placeholder: 'z. B. Laptop', pattern: NAME_RE, patternMsg: '1–64 Zeichen: Buchstaben, Ziffern, Leerzeichen, . _ - @ +' },
+        nameField({ placeholder: 'z. B. Laptop' }),
         {
           name: 'publickey', label: 'Öffentlicher Schlüssel', type: 'textarea', mono: true, rows: 5, required: true,
           placeholder: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… benutzer@rechner',
           help: 'Inhalt der Datei ~/.ssh/id_ed25519.pub (bzw. id_rsa.pub). Niemals den privaten Schlüssel einfügen!',
           validate: (v) => (v.includes('PRIVATE KEY') ? 'Das ist ein privater Schlüssel – bitte nur den öffentlichen Schlüssel einfügen.' : validSshKey(v.replace(/\s+/g, ' ').trim()) ? null : 'Kein gültiger öffentlicher SSH-Schlüssel'),
-          button: undefined,
         },
         {
           name: 'file', type: 'custom',
@@ -140,7 +116,7 @@ export default async function keysPage(ctx) {
           },
         },
       ],
-      onSubmit: (v) => cloudRequest('POST', '/cloud/keys', { name: v.name, publickey: v.publickey }),
+      onSubmit: (v) => cloud.post('/cloud/keys', { name: v.name, publickey: v.publickey }),
     });
     if (r) { toastOk('Schlüssel hinzugefügt'); load(); }
   }
@@ -150,13 +126,12 @@ export default async function keysPage(ctx) {
       title: 'Schlüsselpaar erzeugen', icon: 'key', submitText: 'Erzeugen',
       intro: 'Das Schlüsselpaar wird lokal in Ihrem Browser erzeugt. Nur der öffentliche Schlüssel wird gespeichert – der private Schlüssel wird ausschließlich Ihnen zum Download angeboten.',
       fields: [
-        { name: 'name', label: 'Name', required: true, value: `cloud-${new Date().toISOString().slice(0, 10)}`, pattern: NAME_RE, patternMsg: '1–64 Zeichen: Buchstaben, Ziffern, Leerzeichen, . _ - @ +' },
+        nameField({ value: `cloud-${new Date().toISOString().slice(0, 10)}` }),
         { name: 'type', label: 'Typ', type: 'segmented', options: [['ed25519', 'Ed25519 (empfohlen)'], ['ecdsa', 'ECDSA P-256']], value: 'ed25519' },
       ],
       onSubmit: async (v) => {
-        const comment = `${v.name.replace(/\s+/g, '-')}@${(session.username || 'pve').replace(/[^\w.@-]/g, '')}`;
-        const kp = await generateKeyPair(v.type, comment);
-        await cloudRequest('POST', '/cloud/keys', { name: v.name, publickey: kp.publickey });
+        const kp = await generateKeyPair(v.type, `${v.name.replace(/\s+/g, '-')}@${session.username.replace(/[^\w.@-]/g, '')}`);
+        await cloud.post('/cloud/keys', { name: v.name, publickey: kp.publickey });
         return { ...v, ...kp };
       },
     });
@@ -164,20 +139,19 @@ export default async function keysPage(ctx) {
     load();
     const file = r.name.replace(/[^\w.-]+/g, '_');
     let downloaded = false;
-    const dl = btn('Privaten Schlüssel herunterladen', {
-      kind: 'primary', icon: 'download',
-      onClick: () => { downloadText(file, r.privatekey, 'application/x-pem-file'); downloaded = true; },
-    });
     const m = openModal({
       title: 'Schlüsselpaar erzeugt', icon: 'key', size: 'lg', dismissable: false,
       body: h('div', { class: 'flex-col gap-16' },
         alertBox('warning', 'Laden Sie den privaten Schlüssel jetzt herunter. Er wird nicht gespeichert und kann später nicht erneut angezeigt werden.', 'Nur einmal verfügbar'),
-        h('div', null, h('div', { class: 'field-label' }, `Öffentlicher Schlüssel (${keyTypeLabel(r.type)})`), h('pre', { class: 'code-block', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, r.publickey)),
+        h('div', null, h('div', { class: 'field-label' }, `Öffentlicher Schlüssel (${keyTypeLabel(r.publickey.split(' ')[0])})`), h('pre', { class: 'code-block', style: { whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, r.publickey)),
         h('div', null, h('div', { class: 'field-label' }, 'Verwendung'),
           h('pre', { class: 'code-block' }, `# Linux / macOS\nmv ~/Downloads/${file} ~/.ssh/${file}\nchmod 600 ~/.ssh/${file}\nssh -i ~/.ssh/${file} benutzer@<IP-Adresse>`))),
       buttons: [
-        btn('Öffentlichen Schlüssel herunterladen', { icon: 'download', onClick: () => downloadText(`${file}.pub`, `${r.publickey}\n`) }),
-        dl,
+        btn('Öffentlichen Schlüssel herunterladen', { icon: 'download', onClick: () => download(`${file}.pub`, `${r.publickey}\n`) }),
+        btn('Privaten Schlüssel herunterladen', {
+          kind: 'primary', icon: 'download',
+          onClick: () => { download(file, r.privatekey, 'application/x-pem-file'); downloaded = true; },
+        }),
         btn('Fertig', {
           onClick: async () => {
             if (!downloaded) {
@@ -198,7 +172,7 @@ export default async function keysPage(ctx) {
       confirmText: 'Löschen', danger: true,
     });
     if (!ok) return;
-    await cloudRequest('DELETE', `/cloud/keys/${encodeURIComponent(k.name)}`);
+    await cloud.del(`/cloud/keys/${enc(k.name)}`);
     toastOk('Schlüssel gelöscht');
     load();
   }

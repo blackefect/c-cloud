@@ -79,8 +79,6 @@ const P = {
   hash: '<path d="M5 9h15M4 15h15M10 3.5L8 20.5M16 3.5l-2 17"/>',
 };
 
-export const ICON_NAMES = Object.keys(P);
-
 export function iconSvg(name, size = 16) {
   const body = P[name] || P.info;
   return `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">${body}</svg>`;

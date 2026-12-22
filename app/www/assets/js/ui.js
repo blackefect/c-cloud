@@ -9,7 +9,7 @@ export { icon };
 /* ------------------------------------------------------------------------
    Hyperscript
    ------------------------------------------------------------------------ */
-const BOOL_PROPS = new Set(['checked', 'disabled', 'selected', 'multiple', 'readOnly', 'required', 'indeterminate', 'hidden', 'autofocus']);
+const BOOL_PROPS = new Set(['checked', 'disabled', 'selected', 'readOnly', 'open']);
 
 export function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -22,7 +22,9 @@ export function h(tag, attrs, ...children) {
     for (const [k, v] of Object.entries(attrs)) {
       if (v === null || v === undefined || v === false) continue;
       if (k === 'class') el.className = Array.isArray(v) ? v.filter(Boolean).join(' ') : v;
-      else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+      else if (k === 'style' && typeof v === 'object') {
+        for (const [prop, x] of Object.entries(v)) if (prop.startsWith('--')) el.style.setProperty(prop, x); else el.style[prop] = x;
+      }
       else if (k === 'dataset') Object.assign(el.dataset, v);
       else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
       else if (k === 'value') value = v;
@@ -85,6 +87,18 @@ export function btn(label, opts = {}) {
 /* ------------------------------------------------------------------------
    Status & badges
    ------------------------------------------------------------------------ */
+/** Small icon button (toolbars, table rows). */
+export const iconBtn = (label, ic, onClick, opts) => btn(label, { iconOnly: true, icon: ic, size: 'sm', kind: 'ghost', onClick, ...opts });
+export const refreshBtn = (onClick) => iconBtn('Aktualisieren', 'refresh', onClick, { kind: null });
+
+export const isDark = () => document.documentElement.dataset.theme === 'dark';
+export const themeIcon = () => icon(isDark() ? 'sun' : 'moon', 17);
+export function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem('pvecloud-theme', theme);
+  document.querySelector('.tb-theme')?.replaceChildren(themeIcon());
+}
+
 export function statusEl(label, kind, pulse) {
   return h('span', { class: ['status', kind, pulse && 'pulse'] }, label);
 }
@@ -117,11 +131,17 @@ export function badge(text, kind) {
   return h('span', { class: ['badge', kind] }, text);
 }
 
+/** Several badges: list of texts or tag string of Proxmox VE; null if there are none. */
 export function tagBadges(tags) {
-  const list = splitTags(tags);
-  if (!list.length) return null;
-  return h('span', { class: 'tags' }, list.map((t) => badge(t)));
+  const list = Array.isArray(tags) ? tags : splitTags(tags);
+  return list.length ? h('span', { class: 'tags' }, list.map((t) => badge(t))) : null;
 }
+
+export const faint = (text = '–') => h('span', { class: 'faint' }, text);
+
+/** Table cell with a main line and a smaller second line. */
+export const cell2 = (main, sub, href) => h('div', null,
+  h(href ? 'a' : 'div', { class: 'cell-main', href }, main), sub ? h('div', { class: 'cell-sub' }, sub) : null);
 
 export function meter({ frac, label, text, size, title }) {
   const f = Math.max(0, Math.min(1, Number(frac) || 0));
@@ -146,26 +166,17 @@ export function card({ title, subtitle, actions, body, flush, footer, className,
 export function pageHeader({ title, subtitle, crumbs, actions, icon: ic, status }) {
   return h('div', { class: 'page-header' },
     h('div', { class: 'page-header-main' },
-      crumbs && crumbs.length ? h('nav', { class: 'crumbs', 'aria-label': 'Brotkrümel' },
-        crumbs.map((c, i) => {
-          const [label, href] = Array.isArray(c) ? c : [c.label, c.href];
-          return [
-          i > 0 ? icon('chevronRight', 12) : null,
-          href ? h('a', { href }, label) : h('span', null, label),
-          ];
-        })) : null,
+      crumbs ? h('nav', { class: 'crumbs', 'aria-label': 'Brotkrümel' },
+        crumbs.map(([label, href], i) => [i > 0 ? icon('chevronRight', 12) : null, h(href ? 'a' : 'span', { href }, label)])) : null,
       h('h1', { class: 'page-title' }, ic ? h('span', { class: 'page-title-icon' }, icon(ic, 20)) : null, title, status || null),
       subtitle ? h('div', { class: 'page-subtitle' }, subtitle) : null),
     actions ? h('div', { class: 'page-actions' }, actions) : null);
 }
 
-export function tabsNav(items, active, onSelect) {
-  return h('nav', { class: 'tabs', role: 'tablist' }, items.filter(Boolean).map((it) => {
-    const attrs = { class: ['tab', it.id === active && 'active'], role: 'tab', 'aria-selected': it.id === active ? 'true' : 'false' };
-    const content = [it.icon ? icon(it.icon, 15) : null, it.label, it.badge !== undefined && it.badge !== null ? badge(String(it.badge)) : null];
-    if (it.href) return h('a', { ...attrs, href: it.href }, content);
-    return h('button', { ...attrs, type: 'button', onclick: () => onSelect && onSelect(it.id) }, content);
-  }));
+export function tabsNav(items, active) {
+  return h('nav', { class: 'tabs', role: 'tablist' }, items.filter(Boolean).map((it) => h('a', {
+    class: ['tab', it.id === active && 'active'], role: 'tab', 'aria-selected': String(it.id === active), href: it.href,
+  }, it.icon ? icon(it.icon, 15) : null, it.label, it.badge !== undefined ? badge(String(it.badge)) : null)));
 }
 
 export function segmented(options, value, onChange, { size } = {}) {
@@ -235,33 +246,21 @@ export function copyInline(text, display) {
   return h('span', { class: 'copy-inline' }, h('span', { class: 'mono', title: String(text) }, display ?? text), copyBtn(text));
 }
 
-export function checkbox(label, checked, onChange, { disabled, help } = {}) {
-  const input = h('input', { type: 'checkbox', checked, disabled });
-  if (onChange) input.addEventListener('change', () => onChange(input.checked));
-  const el = h('div', null, h('label', { class: 'check' }, input, h('span', null, label)), help ? h('div', { class: 'check-help' }, help) : null);
-  el.input = input;
-  return el;
-}
-
 export function switchToggle(checked, onChange, { disabled, label, title } = {}) {
   const input = h('input', { type: 'checkbox', checked, disabled, 'aria-label': label || title || 'Umschalten' });
-  if (onChange) {
-    input.addEventListener('change', async () => {
-      const prev = !input.checked;
-      input.disabled = true;
-      try {
-        await onChange(input.checked);
-      } catch (e) {
-        input.checked = prev;
-        toastError(e);
-      } finally {
-        input.disabled = !!disabled;
-      }
-    });
-  }
-  const el = h('label', { class: 'switch', title }, input, label ? h('span', null, label) : null);
-  el.input = input;
-  return el;
+  input.addEventListener('change', async () => {
+    const prev = !input.checked;
+    input.disabled = true;
+    try {
+      await onChange(input.checked);
+    } catch (e) {
+      input.checked = prev;
+      toastError(e);
+    } finally {
+      input.disabled = !!disabled;
+    }
+  });
+  return h('label', { class: 'switch', title }, input, label ? h('span', null, label) : null);
 }
 
 /* ------------------------------------------------------------------------
@@ -294,7 +293,6 @@ export function toast({ kind = 'info', title, text, timeout, actions }) {
   if (ms > 0) timer = setTimeout(dismiss, ms);
   el.addEventListener('mouseenter', () => clearTimeout(timer));
   el.addEventListener('mouseleave', () => { if (ms > 0) timer = setTimeout(dismiss, 2500); });
-  return { el, dismiss };
 }
 
 export function toastError(e, title = 'Fehler') {
@@ -324,9 +322,7 @@ export function closeFloating() {
 
 function onOutside(e) {
   if (!floatEl) return;
-  if (floatEl.contains(e.target)) return;
-  if (floatAnchor?.contains?.(e.target)) return; // anchor click toggles
-  closeFloating();
+  if (!floatEl.contains(e.target) && !floatAnchor?.contains?.(e.target)) closeFloating(); // anchor click toggles
 }
 
 function onFloatKey(e) {
@@ -387,21 +383,19 @@ export function showMenu(anchor, items, opts = {}) {
     });
     menu.append(item);
   }
-  const shown = showFloating(anchor, menu, opts);
-  if (shown) {
-    const first = menu.querySelector('.menu-item:not([disabled])');
-    if (first && opts.focus !== false) first.focus({ preventScroll: true });
-  }
-  return shown;
+  if (showFloating(anchor, menu, opts)) menu.querySelector('.menu-item:not([disabled])')?.focus({ preventScroll: true });
 }
 
-export function showContextMenu(x, y, items) {
-  const anchor = { getBoundingClientRect: () => ({ left: x, right: x + 1, top: y, bottom: y + 1 }) };
-  return showMenu(anchor, items, { align: 'left' });
+/** Opens a menu at the mouse position (event "contextmenu"). */
+export function showContextMenu(e, items) {
+  e.preventDefault();
+  e.stopPropagation();
+  const { clientX: x, clientY: y } = e;
+  showMenu({ getBoundingClientRect: () => ({ left: x, right: x + 1, top: y, bottom: y + 1 }) }, items, { align: 'left' });
 }
 
 export function menuButton(label, items, opts = {}) {
-  const b = btn(label, { ...opts, caret: opts.caret !== false && !opts.iconOnly });
+  const b = btn(label, { ...opts, caret: !opts.iconOnly });
   b.setAttribute('aria-haspopup', 'menu');
   b.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -409,6 +403,9 @@ export function menuButton(label, items, opts = {}) {
   });
   return b;
 }
+
+/** "…" button with the actions of a table row. */
+export const moreMenu = (items, label = 'Aktionen') => menuButton(label, items, { iconOnly: true, icon: 'more', size: 'sm', kind: 'ghost' });
 
 /* ------------------------------------------------------------------------
    Modals
@@ -425,16 +422,14 @@ export function openModal({ title, body, buttons = [], size, onClose, dismissabl
   const bodyEl = h('div', { class: ['modal-body', flush && 'flush'] }, body);
   let busy = false;
   let closed = false;
-  let api;
   const close = (result) => {
     if (closed) return;
     closed = true;
     document.removeEventListener('keydown', onKey);
     backdrop.remove();
-    const idx = modalStack.indexOf(api);
-    if (idx >= 0) modalStack.splice(idx, 1);
+    modalStack.splice(modalStack.indexOf(api), 1);
     if (onClose) onClose(result);
-    if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus({ preventScroll: true });
+    if (prevFocus?.isConnected) prevFocus.focus?.({ preventScroll: true });
   };
   const closeBtn = h('button', { class: 'btn btn-ghost btn-sm btn-icon', type: 'button', 'aria-label': 'Schließen', onclick: () => { if (!busy) close(); } }, icon('x', 16));
   const titleEl = h('div', { class: 'modal-title' }, ic ? icon(ic, 18) : null, h('span', { class: 'ellipsis' }, title));
@@ -443,21 +438,20 @@ export function openModal({ title, body, buttons = [], size, onClose, dismissabl
   const backdrop = h('div', { class: 'modal-backdrop' }, dialog);
   backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop && dismissable && !busy) close(); });
   function onKey(e) {
-    if (e.key === 'Escape' && modalStack[modalStack.length - 1] === api && dismissable && !busy && !floatEl) {
+    if (e.key === 'Escape' && modalStack.at(-1) === api && dismissable && !busy && !floatEl) {
       e.stopPropagation();
       close();
     }
   }
   const setButtons = (btns) => {
-    footerEl.replaceChildren();
-    append(footerEl, btns);
+    mount(footerEl, btns);
     footerEl.classList.toggle('hidden', !footerEl.childNodes.length);
   };
   setButtons(buttons);
   document.addEventListener('keydown', onKey);
   document.body.append(backdrop);
-  api = {
-    el: dialog, body: bodyEl, footer: footerEl, close, setButtons,
+  const api = {
+    body: bodyEl, close, setButtons,
     setBusy(b) { busy = b; closeBtn.disabled = b; },
     setTitle(t) { titleEl.lastChild.textContent = t; },
     get closed() { return closed; },
@@ -471,15 +465,16 @@ export function openModal({ title, body, buttons = [], size, onClose, dismissabl
   return api;
 }
 
-export function confirmDialog({ title, message, confirmText = 'Bestätigen', danger = false, typeToConfirm, details, cancelText = 'Abbrechen', checks }) {
+/** Resolves to false (cancelled), true or – with `checks` – the state of the checkboxes by name. */
+export function confirmDialog({ title, message, confirmText = 'Bestätigen', danger = false, typeToConfirm, checks = [] }) {
   return new Promise((resolve) => {
     let input = null;
-    const checkEls = (checks || []).map((c) => checkbox(c.label, !!c.checked, null, { help: c.help }));
+    const boxes = checks.map((c) => h('input', { type: 'checkbox', checked: c.checked }));
     const confirmBtn = btn(confirmText, { kind: danger ? 'danger' : 'primary', onClick: () => m.close(true) });
     const body = h('div', { class: 'flex-col gap-12' },
       typeof message === 'string' ? h('div', { style: { whiteSpace: 'pre-line' } }, message) : message,
-      details || null,
-      checkEls.length ? h('div', { class: 'flex-col' }, checkEls) : null,
+      checks.length ? h('div', { class: 'flex-col' }, checks.map((c, i) => h('div', null,
+        h('label', { class: 'check' }, boxes[i], h('span', null, c.label)), c.help ? h('div', { class: 'check-help' }, c.help) : null))) : null,
       typeToConfirm ? h('div', { class: 'field' },
         h('label', { class: 'field-label' }, 'Zur Bestätigung ', h('code', null, typeToConfirm), ' eingeben'),
         input = h('input', { class: 'input', autocomplete: 'off', spellcheck: 'false' })) : null);
@@ -490,110 +485,87 @@ export function confirmDialog({ title, message, confirmText = 'Bestätigen', dan
     }
     const m = openModal({
       title, body, size: 'sm', icon: danger ? 'alert' : null,
-      buttons: [btn(cancelText, { onClick: () => m.close(false) }), confirmBtn],
-      onClose: (r) => {
-        if (r !== true) return resolve(false);
-        if (checks && checks.length) {
-          const out = {};
-          checks.forEach((c, i) => { out[c.name] = checkEls[i].input.checked; });
-          return resolve(out);
-        }
-        return resolve(true);
-      },
+      buttons: [btn('Abbrechen', { onClick: () => m.close() }), confirmBtn],
+      onClose: (r) => resolve(r === true && checks.length ? Object.fromEntries(checks.map((c, i) => [c.name, boxes[i].checked])) : r === true),
     });
   });
 }
 
-export function infoDialog({ title, body, size, icon: ic, closeText = 'Schließen' }) {
-  return new Promise((resolve) => {
-    const m = openModal({ title, body, size, icon: ic, buttons: [btn(closeText, { kind: 'primary', onClick: () => m.close() })], onClose: () => resolve() });
-  });
+/** Asks before `action(answer)` – by default a deletion – and reports `done`; false if cancelled. */
+export async function confirmAction({ done, ...opts }, action) {
+  const answer = await confirmDialog({ confirmText: 'Löschen', danger: true, ...opts });
+  if (!answer) return false;
+  if (await action(answer) !== false && done) toastOk(done);
+  return true;
+}
+
+export function infoDialog(opts) {
+  const m = openModal({ ...opts, buttons: [btn('Schließen', { kind: 'primary', onClick: () => m.close() })] });
 }
 
 /* ------------------------------------------------------------------------
    Forms
    ------------------------------------------------------------------------ */
-function normOptions(opts) {
-  return (opts || []).map((o) => {
-    if (Array.isArray(o)) return { value: String(o[0]), label: o[1] ?? String(o[0]), disabled: o[2] };
-    if (typeof o === 'object') return { value: String(o.value), label: o.label ?? String(o.value), disabled: o.disabled };
-    return { value: String(o), label: String(o) };
-  });
-}
+/** Options are values or [value, label] pairs. */
+const normOptions = (opts) => (opts || []).map((o) => (Array.isArray(o) ? { value: String(o[0]), label: o[1] ?? String(o[0]) } : { value: String(o), label: String(o) }));
+const isOn = (v) => v === true || v === 1 || v === '1';
 
+/** Form from field descriptions; empty entries (null, false) of `fields` are skipped. */
 export function createForm(fields, initial = {}, { onChange } = {}) {
   const entries = [];
   const el = h('div', { class: 'form' });
   const api = {};
+  const entryOf = (name) => entries.find((e) => e.f.name === name);
+  const add = (entry) => { entries.push(entry); el.append(entry.wrap); };
 
   const refresh = () => {
     const values = api.getValues({ all: true });
     for (const e of entries) {
       if (e.f.showIf) e.wrap.classList.toggle('hidden', !e.f.showIf(values));
-      if (e.f.type === 'info' && typeof e.f.content === 'function') e.body.replaceChildren(...[e.f.content(values)].flat().filter(Boolean).map((x) => (x instanceof Node ? x : document.createTextNode(String(x)))));
-      if (e.f.disabledIf && e.input) e.input.disabled = !!e.f.disabledIf(values);
+      if (e.f.type === 'info' && typeof e.f.content === 'function') mount(e.body, e.f.content(values));
     }
   };
   const changed = (name) => {
     refresh();
-    const e = entries.find((x) => x.f.name === name);
-    if (e && e.f.onChange) e.f.onChange(e.get(), api);
+    const e = entryOf(name);
+    if (e.f.onChange) e.f.onChange(e.get(), api);
     if (onChange) onChange(name, api);
   };
 
-  fields.forEach((f, idx) => {
-    if (!f) return;
-    const name = f.name || `__f${idx}`;
-    f.name = name;
-    const init = initial[name] !== undefined ? initial[name] : f.value;
-    const entry = { f, wrap: null, input: null, errEl: h('div', { class: 'field-error hidden' }), get: () => undefined, set: () => {} };
-
-    if (f.type === 'section') {
-      entry.wrap = h('div', { class: 'form-section' }, f.label);
-      entries.push(entry);
-      el.append(entry.wrap);
-      return;
-    }
+  fields.filter(Boolean).forEach((f) => {
+    const { name } = f;
+    if (f.type === 'section') { add({ f, wrap: h('div', { class: 'form-section' }, f.label) }); return; }
     if (f.type === 'info') {
-      entry.body = h('div', null, typeof f.content === 'function' ? null : f.content);
-      entry.wrap = h('div', { class: 'form-info' }, entry.body);
-      entries.push(entry);
-      el.append(entry.wrap);
+      const body = h('div', null, typeof f.content === 'function' ? null : f.content);
+      add({ f, body, wrap: h('div', { class: 'form-info' }, body) });
       return;
     }
-    if (f.type === 'hidden') {
-      let v = init;
-      entry.get = () => v;
-      entry.set = (x) => { v = x; };
-      entry.wrap = h('div', { class: 'hidden' });
-      entries.push(entry);
-      return;
-    }
-
+    const init = initial[name] !== undefined ? initial[name] : f.value;
+    const entry = { f, wrap: null, input: null, errEl: h('div', { class: 'field-error hidden' }) };
     let control;
     const id = `f-${name}-${Math.random().toString(36).slice(2, 7)}`;
     switch (f.type) {
-      case 'checkbox':
-      case 'switch': {
-        const input = h('input', { type: 'checkbox', id, checked: !!(init === true || init === 1 || init === '1'), disabled: f.disabled });
+      case 'checkbox': {
+        const input = h('input', { type: 'checkbox', id, checked: isOn(init), disabled: f.disabled });
         input.addEventListener('change', () => changed(name));
-        control = h('label', { class: f.type === 'switch' ? 'switch' : 'check' }, input, h('span', null, f.label));
+        control = h('label', { class: 'check' }, input, h('span', null, f.label));
         entry.input = input;
         entry.get = () => input.checked;
-        entry.set = (v) => { input.checked = !!(v === true || v === 1 || v === '1'); };
+        entry.set = (v) => { input.checked = isOn(v); };
         break;
       }
       case 'select': {
         const select = h('select', { class: 'input', id, disabled: f.disabled });
-        let current = init === undefined || init === null ? '' : String(init);
+        let current = String(init ?? '');
         const fill = (opts) => {
           const list = normOptions(opts);
           select.replaceChildren(
             ...(f.empty !== undefined ? [h('option', { value: '' }, f.empty)] : []),
-            ...list.map((o) => h('option', { value: o.value, disabled: o.disabled }, o.label)),
+            ...list.map((o) => h('option', { value: o.value }, o.label)),
           );
-          if (current !== '' && !list.some((o) => o.value === current) && f.keepUnknown !== false) {
-            select.append(h('option', { value: current }, current));
+          if (current !== '' && !list.some((o) => o.value === current)) {
+            if (f.keepUnknown === false) current = '';
+            else select.append(h('option', { value: current }, current));
           }
           if (current === '' && f.empty === undefined && list.length) current = list[0].value;
           select.value = current;
@@ -610,8 +582,8 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
         control = select;
         entry.input = select;
         entry.get = () => select.value;
-        entry.set = (v) => { current = v === undefined || v === null ? '' : String(v); select.value = current; };
-        entry.setOptions = (opts) => fill(opts);
+        entry.set = (v) => { current = String(v ?? ''); select.value = current; };
+        entry.setOptions = fill;
         break;
       }
       case 'multiselect': {
@@ -636,10 +608,9 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
       }
       case 'segmented': {
         let val = init ?? normOptions(f.options)[0]?.value;
-        const seg = segmented(normOptions(f.options).map((o) => [o.value, o.label]), String(val), (v) => { val = v; changed(name); });
-        control = seg;
+        control = segmented(normOptions(f.options).map((o) => [o.value, o.label]), String(val), (v) => { val = v; changed(name); });
         entry.get = () => val;
-        entry.set = (v) => { val = String(v); seg.setValue(val); };
+        entry.set = (v) => { val = String(v); control.setValue(val); };
         break;
       }
       case 'textarea': {
@@ -648,7 +619,7 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
         ta.addEventListener('input', () => changed(name));
         control = ta;
         entry.input = ta;
-        entry.get = () => (f.noTrim ? ta.value : ta.value.trim());
+        entry.get = () => ta.value.trim();
         entry.set = (v) => { ta.value = v ?? ''; };
         break;
       }
@@ -662,25 +633,23 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
         break;
       }
       default: {
-        const type = f.type === 'number' ? 'number' : f.type === 'password' ? 'password' : f.type === 'email' ? 'email' : 'text';
+        const type = f.type || 'text';
         const input = h('input', {
           class: 'input', id, type, placeholder: f.placeholder, disabled: f.disabled, readOnly: f.readonly,
           min: f.min, max: f.max, step: f.step, autocomplete: f.autocomplete || (type === 'password' ? 'new-password' : 'off'),
           spellcheck: 'false', inputmode: f.inputmode,
         });
-        input.value = init === undefined || init === null ? '' : String(init);
+        input.value = String(init ?? '');
         input.addEventListener('input', () => changed(name));
         entry.input = input;
         entry.get = () => {
-          const v = f.noTrim || type === 'password' ? input.value : input.value.trim();
+          const v = type === 'password' ? input.value : input.value.trim();
           if (type === 'number') return v === '' ? undefined : Number(v);
           return v;
         };
-        entry.set = (v) => { input.value = v === undefined || v === null ? '' : String(v); };
-        const parts = [];
-        if (f.prefix) parts.push(h('span', { class: 'addon' }, f.prefix));
-        parts.push(input);
-        if (type === 'password' && f.reveal !== false) {
+        entry.set = (v) => { input.value = String(v ?? ''); };
+        const parts = [input];
+        if (type === 'password') {
           const eye = h('button', { class: 'btn btn-icon', type: 'button', title: 'Anzeigen', tabindex: '-1' }, icon('eye', 16));
           eye.addEventListener('click', () => {
             input.type = input.type === 'password' ? 'text' : 'password';
@@ -694,99 +663,83 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
       }
     }
 
-    const isCheck = f.type === 'checkbox' || f.type === 'switch';
-    entry.wrap = h('div', { class: ['field', f.half && 'half', f.className] },
+    const isCheck = f.type === 'checkbox';
+    entry.wrap = h('div', { class: ['field', f.half && 'half'] },
       !isCheck && f.label ? h('label', { class: 'field-label', for: id },
         f.label, f.required ? h('span', { class: 'req', 'aria-hidden': 'true' }, '*') : null,
         f.optional ? h('span', { class: 'opt' }, '(optional)') : null) : null,
       control,
       f.help ? h('div', { class: ['field-help', isCheck && 'check-help'] }, f.help) : null,
       entry.errEl);
-    entries.push(entry);
-    el.append(entry.wrap);
+    add(entry);
   });
 
-  const visible = (e) => !e.wrap || !e.wrap.classList.contains('hidden') || e.f.type === 'hidden';
-  const isValueField = (e) => !['section', 'info'].includes(e.f.type);
+  const visible = (e) => !e.wrap.classList.contains('hidden');
+  const problem = ({ f }, v, values) => {
+    if (v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length)) return f.required ? 'Pflichtfeld' : null;
+    if (f.type === 'number') {
+      if (Number.isNaN(v)) return 'Ungültige Zahl';
+      if (v < f.min) return `Minimum: ${f.min}`;
+      if (v > f.max) return `Maximum: ${f.max}`;
+    }
+    if (f.pattern && !f.pattern.test(v)) return f.patternMsg || 'Ungültiges Format';
+    return f.validate ? f.validate(v, values) : null;
+  };
 
   api.el = el;
-  api.getValues = ({ all = false } = {}) => {
-    const out = {};
-    for (const e of entries) {
-      if (!isValueField(e)) continue;
-      if (!all && !visible(e)) continue;
-      out[e.f.name] = e.get();
-    }
-    return out;
-  };
-  api.get = (name) => entries.find((e) => e.f.name === name)?.get();
-  api.set = (name, v) => { const e = entries.find((x) => x.f.name === name); if (e) { e.set(v); refresh(); } };
-  api.setOptions = (name, opts) => { const e = entries.find((x) => x.f.name === name); if (e && e.setOptions) e.setOptions(opts); };
-  api.input = (name) => entries.find((e) => e.f.name === name)?.input;
+  /** Values of the visible (or all) fields by name. */
+  api.getValues = ({ all = false } = {}) => Object.fromEntries(entries.filter((e) => e.get && (all || visible(e))).map((e) => [e.f.name, e.get()]));
+  api.get = (name) => entryOf(name)?.get();
+  api.set = (name, v) => { const e = entryOf(name); if (e) { e.set(v); refresh(); } };
+  api.setOptions = (name, opts) => entryOf(name)?.setOptions(opts);
+  api.input = (name) => entryOf(name)?.input;
   api.refresh = refresh;
   api.setErrors = (errs) => {
-    let mapped = false;
     for (const [k, v] of Object.entries(errs || {})) {
-      const e = entries.find((x) => x.f.name === k);
-      if (e && visible(e)) {
-        e.errEl.textContent = String(v).trim();
-        e.errEl.classList.remove('hidden');
-        if (e.input) e.input.classList.add('invalid');
-        mapped = true;
-      }
-    }
-    return mapped;
-  };
-  api.clearErrors = () => {
-    for (const e of entries) {
-      e.errEl.classList.add('hidden');
-      if (e.input) e.input.classList.remove('invalid');
+      const e = entryOf(k);
+      if (!e || !visible(e)) continue;
+      e.errEl.textContent = String(v).trim();
+      e.errEl.classList.remove('hidden');
+      if (e.input) e.input.classList.add('invalid');
     }
   };
   api.validate = () => {
-    api.clearErrors();
     const values = api.getValues();
     const errors = {};
     for (const e of entries) {
-      if (!isValueField(e) || !visible(e) || e.f.type === 'hidden') continue;
-      const f = e.f;
-      const v = values[f.name];
-      const empty = v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length);
-      if (f.required && empty && f.type !== 'checkbox' && f.type !== 'switch') { errors[f.name] = 'Pflichtfeld'; continue; }
-      if (empty) continue;
-      if (f.type === 'number') {
-        if (Number.isNaN(v)) { errors[f.name] = 'Ungültige Zahl'; continue; }
-        if (f.min !== undefined && v < f.min) { errors[f.name] = `Minimum: ${f.min}`; continue; }
-        if (f.max !== undefined && v > f.max) { errors[f.name] = `Maximum: ${f.max}`; continue; }
-      }
-      if (f.pattern && typeof v === 'string' && !f.pattern.test(v)) { errors[f.name] = f.patternMsg || 'Ungültiges Format'; continue; }
-      if (f.validate) {
-        const msg = f.validate(v, values);
-        if (msg) errors[f.name] = msg;
-      }
+      if (!e.get) continue;
+      e.errEl.classList.add('hidden');
+      if (e.input) e.input.classList.remove('invalid');
+      const msg = visible(e) && problem(e, values[e.f.name], values);
+      if (msg) errors[e.f.name] = msg;
     }
-    if (Object.keys(errors).length) {
-      api.setErrors(errors);
-      const first = entries.find((e) => errors[e.f.name] && e.input);
-      if (first) first.input.focus();
-      return false;
-    }
-    return true;
+    api.setErrors(errors);
+    entries.find((e) => errors[e.f.name] && e.input)?.input.focus();
+    return !Object.keys(errors).length;
   };
   refresh();
   return api;
 }
 
-export function formDialog({ title, fields, values = {}, submitText = 'Speichern', size, intro, onSubmit, danger, icon: ic }) {
+/** Two password fields that must match (names "password" and "password2"). */
+export const passwordFields = (label = 'Passwort', again = 'Wiederholen', opts = {}) => [
+  { name: 'password', label, type: 'password', required: true, validate: (v) => (v.length < 8 ? 'Mindestens 8 Zeichen' : null), ...opts },
+  { name: 'password2', label: again, type: 'password', required: true, validate: (v, all) => (v !== all.password ? 'Passwörter stimmen nicht überein' : null), ...opts },
+];
+
+/**
+ * Dialog with a form. Resolves to null (cancelled) or the result of onSubmit – the values of the
+ * form if it returns nothing. Errors of onSubmit are shown in the dialog, `done` is the message on success
+ * (false = failed, already reported).
+ */
+export function formDialog({ title, fields, values = {}, submitText = 'Speichern', size, intro, onSubmit, done, danger, icon: ic }) {
   return new Promise((resolve) => {
     const form = createForm(fields, values);
     const errBox = h('div', { class: 'hidden mb-alert' });
     const body = h('div', null,
       intro ? (typeof intro === 'string' ? h('p', { class: 'muted', style: { marginBottom: '16px' } }, intro) : h('div', { class: 'mb-16' }, intro)) : null,
       errBox, form.el);
-    let result = null;
     const submitBtn = btn(submitText, { kind: danger ? 'danger' : 'primary' });
-    let m;
     const submit = async () => {
       if (submitBtn.classList.contains('busy')) return;
       errBox.classList.add('hidden');
@@ -794,28 +747,26 @@ export function formDialog({ title, fields, values = {}, submitText = 'Speichern
       const vals = form.getValues();
       submitBtn.classList.add('busy');
       m.setBusy(true);
-      let ok = false;
       try {
         const r = onSubmit ? await onSubmit(vals, form) : vals;
-        if (r !== false) { result = r === undefined || r === null ? vals : r; ok = true; }
+        m.close(r ?? vals);
+        if (done && r !== false) toastOk(...[].concat(done));
       } catch (e) {
-        if (e && e.errors) form.setErrors(e.errors);
-        errBox.replaceChildren(alertBox('danger', errorText(e)));
+        form.setErrors(e && e.errors);
+        mount(errBox, alertBox('danger', errorText(e)));
         errBox.classList.remove('hidden');
-      } finally {
         submitBtn.classList.remove('busy');
         m.setBusy(false);
       }
-      if (ok) m.close('ok');
     };
     submitBtn.addEventListener('click', submit);
     form.el.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox') { e.preventDefault(); submit(); }
     });
-    m = openModal({
+    const m = openModal({
       title, body, size, icon: ic,
       buttons: [btn('Abbrechen', { onClick: () => m.close() }), submitBtn],
-      onClose: (r) => resolve(r === 'ok' ? result : null),
+      onClose: (r) => resolve(r ?? null),
     });
   });
 }
@@ -833,19 +784,27 @@ function cmp(a, b) {
   return String(a).localeCompare(String(b), 'de', { numeric: true, sensitivity: 'base' });
 }
 
+/**
+ * Sortable, searchable table. Columns: key, title, render(row), sort (true or value of a row),
+ * search(row), align, width, className; empty entries are skipped.
+ * `rowActions(row)` returns the buttons at the end of a row, `rowMenu(row)` the items of its context menu,
+ * `bulkActions(rows)` the buttons for selected rows.
+ */
 export function createTable(opts) {
   const {
-    columns, rowKey = (r) => r.id, selectable = false, onSelectionChange, onRowClick, onRowContextMenu, empty = 'Keine Einträge vorhanden.',
-    search = false, searchPlaceholder = 'Filtern …', toolbar, actions, defaultSort, rowClass, footer = true, compact,
-    bulkActions, maxRows = 2000, searchExtra, filter,
+    rowKey = (r) => r.id, selectable = false, onRowClick, rowActions, rowMenu, empty = 'Keine Einträge vorhanden.',
+    search = false, searchPlaceholder = 'Filtern …', toolbar, defaultSort, rowClass, footer = true, compact,
+    bulkActions, maxRows = 2000, searchExtra, filter = null,
   } = opts;
-  let rows = [];
+  const columns = opts.columns.concat(rowActions && {
+    key: 'actions', className: 'col-actions', render: (r) => h('div', { class: 'row-actions' }, rowActions(r)),
+  }).filter(Boolean);
+  let rows = null; // null: still loading
   let filtered = [];
-  let sort = defaultSort ? { ...defaultSort } : null;
+  let sort = defaultSort || null;
   let filterText = '';
-  let extFilter = filter || null;
+  let extFilter = filter;
   const selected = new Set();
-  let isLoading = true;
   let error = null;
 
   const thead = h('thead');
@@ -855,14 +814,12 @@ export function createTable(opts) {
   if (searchInput) searchInput.addEventListener('input', () => { filterText = searchInput.value.trim().toLowerCase(); render(); });
   const bulkbar = h('div', { class: 'bulkbar hidden' });
   const footerEl = footer ? h('div', { class: 'table-footer' }) : null;
-  const toolbarEl = (search || toolbar || actions)
+  const toolbarEl = search || toolbar
     ? h('div', { class: 'table-toolbar' },
       search ? h('div', { class: 'table-search' }, icon('search', 15), searchInput) : null,
-      toolbar || null, h('div', { class: 'spacer' }), actions || null)
+      toolbar, h('div', { class: 'spacer' }))
     : null;
   const el = h('div', { class: 'table-container' }, toolbarEl, bulkbar, h('div', { class: 'table-wrap' }, table), footerEl);
-
-  const emitSel = () => { if (onSelectionChange) onSelectionChange(api.getSelected()); };
 
   function searchText(r) {
     let s = columns.map((c) => {
@@ -875,7 +832,7 @@ export function createTable(opts) {
   }
 
   function compute() {
-    let out = rows;
+    let out = rows || [];
     if (extFilter) out = out.filter(extFilter);
     if (filterText) {
       const terms = filterText.split(/\s+/);
@@ -901,15 +858,14 @@ export function createTable(opts) {
       cb.checked = count > 0 && count === keys.length;
       cb.indeterminate = count > 0 && count < keys.length;
       cb.addEventListener('change', () => {
-        if (cb.checked) keys.forEach((k) => selected.add(k)); else keys.forEach((k) => selected.delete(k));
+        keys.forEach((k) => (cb.checked ? selected.add(k) : selected.delete(k)));
         render();
-        emitSel();
       });
       tr.append(h('th', { class: 'col-check' }, cb));
     }
     for (const col of columns) {
       const sortable = !!col.sort;
-      const th = h('th', { class: [col.align === 'right' && 'num', sortable && 'sortable', col.thClass], style: col.width ? { width: col.width } : null, scope: 'col' }, col.title ?? '');
+      const th = h('th', { class: [col.align === 'right' && 'num', sortable && 'sortable', col.className], style: col.width ? { width: col.width } : null, scope: 'col' }, col.title ?? '');
       if (sortable) {
         if (sort && sort.key === col.key) th.append(h('span', { class: 'sort' }, icon(sort.dir === 'asc' ? 'arrowUp' : 'arrowDown', 11)));
         th.setAttribute('aria-sort', sort && sort.key === col.key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none');
@@ -925,28 +881,24 @@ export function createTable(opts) {
 
   function updateBulk() {
     if (!bulkActions) return;
-    const sel = api.getSelected();
-    if (!sel.length) { bulkbar.classList.add('hidden'); bulkbar.replaceChildren(); return; }
-    bulkbar.classList.remove('hidden');
-    bulkbar.replaceChildren(
+    const sel = (rows || []).filter((r) => selected.has(rowKey(r)));
+    bulkbar.classList.toggle('hidden', !sel.length);
+    mount(bulkbar, sel.length ? [
       h('strong', null, `${sel.length} ausgewählt`),
-      ...[bulkActions(sel)].flat().filter(Boolean),
+      bulkActions(sel),
       h('span', { class: 'spacer' }),
       btn('Auswahl aufheben', { size: 'sm', kind: 'ghost', onClick: () => api.clearSelection() }),
-    );
+    ] : null);
   }
 
   function render() {
     compute();
     renderHead();
-    const colspan = columns.length + (selectable ? 1 : 0);
-    if (error && !rows.length) {
-      tbody.replaceChildren(h('tr', null, h('td', { colspan, style: { padding: '16px' } }, errorBox(error))));
-    } else if (isLoading && !rows.length) {
-      tbody.replaceChildren(h('tr', null, h('td', { colspan }, loading())));
-    } else if (!filtered.length) {
-      const emptyContent = rows.length ? 'Keine Treffer für den aktuellen Filter.' : (typeof empty === 'function' ? empty() : empty);
-      tbody.replaceChildren(h('tr', null, h('td', { colspan, class: 'table-empty' }, emptyContent)));
+    if (!filtered.length) {
+      const [content, attrs] = error && !(rows || []).length ? [errorBox(error), { style: { padding: '16px' } }]
+        : !rows ? [loading()]
+          : [rows.length ? 'Keine Treffer für den aktuellen Filter.' : (typeof empty === 'function' ? empty() : empty), { class: 'table-empty' }];
+      mount(tbody, h('tr', null, h('td', { colspan: columns.length + (selectable ? 1 : 0), ...attrs }, content)));
     } else {
       const frag = document.createDocumentFragment();
       for (const r of filtered.slice(0, maxRows)) {
@@ -961,7 +913,6 @@ export function createTable(opts) {
             renderHead();
             updateBulk();
             updateFooter();
-            emitSel();
           });
           tr.append(h('td', { class: 'col-check' }, cb));
         }
@@ -972,15 +923,11 @@ export function createTable(opts) {
         if (onRowClick) {
           tr.addEventListener('click', (e) => {
             if (e.target.closest('a,button,input,select,textarea,label,.no-row-click')) return;
-            if (window.getSelection && String(window.getSelection()).length) return;
-            onRowClick(r, e);
+            if (String(window.getSelection())) return;
+            onRowClick(r);
           });
         }
-        if (onRowContextMenu) tr.addEventListener('contextmenu', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onRowContextMenu(r, e);
-        });
+        if (rowMenu) tr.addEventListener('contextmenu', (e) => showContextMenu(e, rowMenu(r)));
         frag.append(tr);
       }
       tbody.replaceChildren(frag);
@@ -991,7 +938,7 @@ export function createTable(opts) {
 
   function updateFooter() {
     if (!footerEl) return;
-    const total = rows.length;
+    const total = (rows || []).length;
     footerEl.replaceChildren(
       h('span', null, filtered.length === total ? `${total} ${total === 1 ? 'Eintrag' : 'Einträge'}` : `${filtered.length} von ${total} Einträgen`),
       selectable && selected.size ? h('span', null, `${selected.size} ausgewählt`) : h('span'),
@@ -1002,23 +949,18 @@ export function createTable(opts) {
     el,
     setRows(r) {
       rows = r || [];
-      isLoading = false;
       error = null;
       const keys = new Set(rows.map(rowKey));
-      let pruned = false;
-      for (const k of [...selected]) if (!keys.has(k)) { selected.delete(k); pruned = true; }
+      for (const k of selected) if (!keys.has(k)) selected.delete(k);
       render();
-      if (pruned) emitSel();
     },
-    setError(e) { error = e; isLoading = false; render(); },
-    setLoading() { isLoading = true; rows = []; render(); },
+    /** Runs load() (rows of the table) and shows an error in the table. */
+    async load(load) { try { api.setRows(await load()); } catch (e) { api.setError(e); } },
+    setError(e) { error = e; render(); },
     setFilter(fn) { extFilter = fn; render(); },
-    setSearch(text) { if (searchInput) { searchInput.value = text; filterText = text.toLowerCase(); render(); } },
-    getSelected() { return rows.filter((r) => selected.has(rowKey(r))); },
-    clearSelection() { selected.clear(); render(); emitSel(); },
+    clearSelection() { selected.clear(); render(); },
     rerender: render,
-    get rows() { return rows; },
-    get filteredRows() { return filtered; },
+    get rows() { return rows || []; },
   };
   render();
   return api;
@@ -1033,10 +975,3 @@ export function secretBox(value) {
   }));
 }
 
-export function field(label, control, help) {
-  return h('div', { class: 'field' }, label ? h('label', { class: 'field-label' }, label) : null, control, help ? h('div', { class: 'field-help' }, help) : null);
-}
-
-export function linkTo(href, text, cls) {
-  return h('a', { href, class: cls }, text);
-}

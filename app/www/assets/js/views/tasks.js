@@ -1,23 +1,20 @@
 // Tasks: page, per-node/guest task tables, live task log viewer
 
-import { h, mount, btn, card, pageHeader, createTable, openModal, statusEl, kv, segmented, emptyState, toastOk } from '../ui.js';
+import { h, mount, btn, card, cell2, pageHeader, createTable, openModal, refreshBtn, statusEl, kv, segmented, emptyState, toastOk } from '../ui.js';
 import { api, taskPath, displayUser } from '../api.js';
-import { hostView, resources, refreshClusterTasks } from '../store.js';
-import { parseUPID, taskTitle, taskLabel, taskStatus, fmtDate, fmtRelative, fmtDuration, downloadText, guestName } from '../util.js';
-
-const enc = encodeURIComponent;
+import { connectionOfNode, hostView, resources, refreshClusterTasks } from '../store.js';
+import { download, enc, fmtDate, fmtDuration, fmtRelative, guestName, guestUrl, parseUPID, taskLabel, taskStatus, taskTitle } from '../util.js';
 
 function guestRef(t) {
-  if (!t.id || !/^\d+$/.test(String(t.id))) return t.id || '';
-  const g = resources.data ? resources.guest(Number(t.id), undefined, { node: t.node }) : null;
+  if (!/^\d+$/.test(t.id || '')) return t.id || '';
+  const g = resources.guest(t.id, { connection: connectionOfNode(t.node) });
   if (!g) return `ID ${t.id}`;
-  return h('a', { href: `#/instance/${enc(g.node)}/${g.type}/${g.vmid}`, onclick: (e) => e.stopPropagation() }, `${guestName(g)} (${g.vmid})`);
+  return h('a', { href: guestUrl(g), onclick: (e) => e.stopPropagation() }, `${guestName(g)} (${g.vmid})`);
 }
 
 function durationOf(t) {
   if (!t.starttime) return '';
-  const end = t.endtime || Math.floor(Date.now() / 1000);
-  return fmtDuration(Math.max(0, end - t.starttime));
+  return fmtDuration(Math.max(0, (t.endtime || Math.floor(Date.now() / 1000)) - t.starttime));
 }
 
 function statusCell(t) {
@@ -28,14 +25,14 @@ function statusCell(t) {
 
 function taskColumns({ showNode = true, showGuest = true } = {}) {
   return [
-    { key: 'starttime', title: 'Start', sort: (t) => t.starttime, render: (t) => h('div', null, h('div', null, fmtDate(t.starttime)), h('div', { class: 'cell-sub' }, fmtRelative(t.starttime))) },
+    { key: 'starttime', title: 'Start', sort: (t) => t.starttime, render: (t) => cell2(fmtDate(t.starttime), fmtRelative(t.starttime)) },
     { key: 'type', title: 'Aufgabe', sort: (t) => taskLabel(t.type), search: (t) => `${taskLabel(t.type)} ${t.type} ${t.id || ''}`, render: (t) => h('span', { class: 'cell-main' }, taskLabel(t.type)) },
     showGuest ? { key: 'id', title: 'Objekt', render: guestRef, search: (t) => String(t.id || '') } : null,
     showNode ? { key: 'node', title: 'Host', sort: true } : null,
     { key: 'user', title: 'Benutzer', sort: true, search: (t) => displayUser(t.user), render: (t) => displayUser(t.user) },
     { key: 'duration', title: 'Dauer', align: 'right', render: durationOf },
     { key: 'status', title: 'Status', sort: (t) => taskStatus(t).label, search: (t) => `${taskStatus(t).label} ${t.status || ''}`, render: statusCell },
-  ].filter(Boolean);
+  ];
 }
 
 /* ------------------------------------------------------------------------
@@ -48,7 +45,6 @@ export function openTaskLog(upid) {
   const logEl = h('pre', { class: 'log' }, 'Wird geladen …');
   const statusHost = h('div');
   let lines = [];
-  let stopped = false;
   let timer = null;
   let follow = true;
   logEl.addEventListener('scroll', () => { follow = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 30; });
@@ -57,23 +53,25 @@ export function openTaskLog(upid) {
     kind: 'danger-outline', icon: 'stop',
     onClick: async () => { await api.del(base); toastOk('Abbruch angefordert'); poll(); },
   });
-  const dlBtn = btn('Herunterladen', { icon: 'download', onClick: () => downloadText(`task-${info.type}-${info.id || info.node}-${info.starttime}.log`, lines.join('\n')) });
+  const dlBtn = btn('Herunterladen', { icon: 'download', onClick: () => download(`task-${info.type}-${info.id || info.node}-${info.starttime}.log`, lines.join('\n')) });
 
   const renderStatus = (st) => {
-    const s = taskStatus({ ...st, status: st.status === 'running' ? undefined : st.exitstatus, endtime: st.status === 'stopped' ? 1 : 0 });
+    const running = st.status === 'running';
+    const s = taskStatus({ status: running ? undefined : st.exitstatus, endtime: running ? 0 : 1 });
     mount(statusHost, kv([
       ['Aufgabe', taskTitle(info)],
-      ['Status', statusEl(st.status === 'running' ? 'Läuft' : (st.exitstatus || s.label), st.status === 'running' ? 'info' : s.kind, st.status === 'running')],
+      ['Status', statusEl(running ? 'Läuft' : (st.exitstatus || s.label), s.kind, running)],
       ['Host', info.node],
       ['Benutzer', displayUser(info.user)],
       ['Gestartet', fmtDate(info.starttime)],
-      ['Dauer', st.status === 'running' ? fmtDuration(Math.floor(Date.now() / 1000) - info.starttime) : '–'],
+      ['Dauer', running ? fmtDuration(Math.floor(Date.now() / 1000) - info.starttime) : '–'],
     ]));
-    stopBtn.classList.toggle('hidden', st.status !== 'running');
+    stopBtn.classList.toggle('hidden', !running);
   };
 
   const poll = async () => {
     clearTimeout(timer);
+    let stopped = false;
     try {
       const [st, log] = await Promise.all([api.get(`${base}/status`), api.get(`${base}/log`, { start: 0, limit: 50000 })]);
       lines = (log || []).sort((a, b) => a.n - b.n).map((l) => l.t);
@@ -84,7 +82,7 @@ export function openTaskLog(upid) {
     } catch (e) {
       logEl.textContent = `Fehler beim Laden: ${e.message}`;
     }
-    if (!stopped && m.el.isConnected) timer = setTimeout(poll, 1500);
+    if (!stopped && !m.closed) timer = setTimeout(poll, 1500);
   };
 
   const m = openModal({
@@ -112,15 +110,12 @@ export function taskTable({ node, vmid, limit = 100, title = 'Aufgaben' }) {
     columns: taskColumns({ showNode: false, showGuest: !vmid }),
   });
   const load = async () => {
-    try {
-      const params = { limit, source: 'all' };
-      if (vmid) params.vmid = vmid;
-      table.setRows((await api.get(`/nodes/${enc(node)}/tasks`, params)) || []);
-    } catch (e) { table.setError(e); }
+    clearTimeout(timer);
+    await table.load(() => api.get(`/nodes/${enc(node)}/tasks`, { limit, source: 'all', vmid }));
     if (!destroyed) timer = setTimeout(load, 6000);
   };
   load();
-  const el = card({ title, actions: [btn('Aktualisieren', { iconOnly: true, icon: 'refresh', size: 'sm', onClick: () => { clearTimeout(timer); return load(); } })], body: table.el, flush: true });
+  const el = card({ title, actions: [refreshBtn(load)], body: table.el, flush: true });
   return { el, destroy: () => { destroyed = true; clearTimeout(timer); } };
 }
 
@@ -144,27 +139,23 @@ export default async function tasksPage(ctx) {
     toolbar: h('div', { class: 'flex' }, seg, nodeSel),
     filter: (t) => {
       const s = taskStatus(t);
-      if (filterMode === 'running' && !s.running) return false;
-      if (filterMode === 'errors' && s.kind !== 'err' && s.kind !== 'warn') return false;
-      return true;
+      return filterMode === 'all' || (filterMode === 'running' ? s.running : ['err', 'warn'].includes(s.kind));
     },
     empty: () => emptyState({ icon: 'list', title: 'Keine Aufgaben gefunden' }),
     columns: taskColumns(),
   });
 
-  const load = async () => {
-    try {
-      const nodes = (await api.get('/nodes')) || [];
-      if (nodeSel.options.length === 1) {
-        for (const n of nodes.map((x) => x.node).sort()) nodeSel.append(h('option', { value: n }, n));
-        nodeSel.value = nodeFilter;
-      }
-      const targets = nodes.filter((n) => n.status === 'online' && (!nodeFilter || n.node === nodeFilter));
-      const lists = await Promise.all(targets.map((n) => api.get(`/nodes/${enc(n.node)}/tasks`, { limit: 500, source: 'all' }).catch(() => [])));
-      table.setRows(lists.flat());
-      refreshClusterTasks();
-    } catch (e) { table.setError(e); }
-  };
+  const load = () => table.load(async () => {
+    const nodes = (await api.get('/nodes')) || [];
+    if (nodeSel.options.length === 1) {
+      for (const n of nodes.map((x) => x.node).sort()) nodeSel.append(h('option', { value: n }, n));
+      nodeSel.value = nodeFilter;
+    }
+    const targets = nodes.filter((n) => n.status === 'online' && (!nodeFilter || n.node === nodeFilter));
+    const lists = await Promise.all(targets.map((n) => api.get(`/nodes/${enc(n.node)}/tasks`, { limit: 500, source: 'all' }).catch(() => [])));
+    refreshClusterTasks();
+    return lists.flat();
+  });
 
   mount(ctx.el,
     pageHeader({

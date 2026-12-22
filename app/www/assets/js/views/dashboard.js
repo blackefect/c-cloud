@@ -1,22 +1,19 @@
-import { h, mount, btn, card, pageHeader, stat, meter, guestStatus, statusEl, emptyState, segmented, createTable, nodeStatus } from '../ui.js';
-import { api, session, can, context, displayUser } from '../api.js';
-import { hostView, resources, onTasks, showTaskLog, myTenant, loadTenancy, TENANT_ROLES } from '../store.js';
+import { h, mount, btn, card, cell2, pageHeader, stat, meter, guestStatus, emptyState, segmented, createTable, nodeStatus } from '../ui.js';
+import { api, session, can, context } from '../api.js';
+import { hostView, resources, onTasks, myTenant, loadTenancy, TENANT_ROLES } from '../store.js';
+import { distinctStorages, taskRows } from './common.js';
 import { usageTiles } from './tenants.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
-import { fmtBytes, fmtPct, guestName, guestUrl, taskTitle, taskStatus, fmtRelative, fmtUptime } from '../util.js';
+import { enc, fmtBytes, fmtPct, fmtUptime, guestName, guestUrl, sortBy, sumBy } from '../util.js';
 
-/* Users without access to the hosts (e.g. tenant members) get a view of their own resources. */
-async function customerDashboard(ctx) {
-  ctx.setTitle('Übersicht');
-  const mt = myTenant();
-  const stats = h('div', { class: 'grid grid-4 mb-16' });
-  const tasksBody = h('div');
-  const canCreate = !mt || mt.role !== 'viewer';
-  const instTable = createTable({
-    rowKey: (g) => g.id, footer: false, defaultSort: { key: 'name', dir: 'asc' },
+const newBtn = () => btn('Instanz erstellen', { kind: 'primary', icon: 'plus', href: '#/instances/new' });
+
+function instanceTable({ withNode, canCreate = true, defaultSort }) {
+  return createTable({
+    footer: false, defaultSort,
     onRowClick: (g) => { location.hash = guestUrl(g); },
     columns: [
-      { key: 'name', title: 'Name', sort: (g) => guestName(g).toLowerCase(), render: (g) => h('div', null, h('a', { class: 'cell-main', href: guestUrl(g) }, guestName(g)), h('div', { class: 'cell-sub' }, `${g.type === 'lxc' ? 'Container' : 'VM'} ${g.vmid}`)) },
+      { key: 'name', title: 'Name', sort: defaultSort && ((g) => guestName(g).toLowerCase()), render: (g) => cell2(guestName(g), `${g.type === 'lxc' ? 'Container' : 'VM'} ${g.vmid}${withNode ? ` · ${g.node}` : ''}`, guestUrl(g)) },
       { key: 'status', title: 'Status', render: guestStatus },
       { key: 'cpu', title: 'CPU', align: 'right', render: (g) => (g.status === 'running' ? fmtPct(g.cpu, 1) : '–') },
       { key: 'mem', title: 'RAM', render: (g) => (g.status === 'running' ? meter({ frac: g.maxmem ? g.mem / g.maxmem : 0, text: `${fmtBytes(g.mem)} / ${fmtBytes(g.maxmem)}` }) : h('span', { class: 'muted' }, fmtBytes(g.maxmem))) },
@@ -24,30 +21,42 @@ async function customerDashboard(ctx) {
     empty: () => emptyState({
       icon: 'server', title: 'Noch keine Instanzen',
       text: canCreate ? 'Erstellen Sie Ihre erste virtuelle Maschine oder Ihren ersten Container.' : 'Hier erscheinen die Instanzen Ihres Mandanten.',
-      action: canCreate ? btn('Instanz erstellen', { kind: 'primary', icon: 'plus', href: '#/instances/new' }) : null,
+      action: canCreate ? newBtn() : null,
     }),
   });
-  const side = [];
-  if (mt) {
-    side.push(card({
-      title: 'Mandant', actions: [btn('Details', { size: 'sm', href: `#/tenant/${encodeURIComponent(mt.tenant.id)}` })],
-      body: h('div', { class: 'flex-col gap-8' },
-        h('div', { class: 'strong' }, mt.tenant.name),
-        h('div', { class: 'small muted' }, `Ihre Rolle: ${TENANT_ROLES[mt.role].label} – ${TENANT_ROLES[mt.role].text}`),
-        mt.tenant.contact ? h('div', { class: 'small muted' }, `Ansprechpartner: ${mt.tenant.contact}`) : null),
-    }));
-  }
-  side.push(card({ title: 'Letzte Aufgaben', actions: [btn('Alle', { size: 'sm', href: '#/tasks' })], body: tasksBody, flush: true }));
+}
+
+function taskCard(ctx) {
+  const body = h('div');
+  ctx.onCleanup(onTasks((tasks) => mount(body, taskRows(tasks, 8))));
+  return card({ title: 'Letzte Aufgaben', actions: [btn('Alle', { size: 'sm', href: '#/tasks' })], body, flush: true });
+}
+
+/* Users without access to the hosts (e.g. tenant members) get a view of their own resources. */
+async function customerDashboard(ctx) {
+  ctx.setTitle('Übersicht');
+  const mt = myTenant();
+  const stats = h('div', { class: 'grid grid-4 mb-16' });
+  const canCreate = !mt || mt.role !== 'viewer';
+  const instTable = instanceTable({ canCreate, defaultSort: { key: 'name', dir: 'asc' } });
   mount(ctx.el,
     pageHeader({
       title: 'Übersicht',
-      subtitle: [mt ? h('span', null, mt.tenant.name) : null, mt ? h('span', { class: 'sep' }) : null, h('span', null, `Angemeldet als ${session.display || session.username}`)].filter(Boolean),
-      actions: canCreate ? [btn('Instanz erstellen', { kind: 'primary', icon: 'plus', href: '#/instances/new' })] : null,
+      subtitle: [mt ? h('span', null, mt.tenant.name) : null, mt ? h('span', { class: 'sep' }) : null, h('span', null, `Angemeldet als ${session.display || session.username}`)],
+      actions: canCreate ? newBtn() : null,
     }),
     stats,
     h('div', { class: 'grid grid-main-side' },
       h('div', { class: 'stack' }, card({ title: 'Instanzen', actions: [btn('Alle Instanzen', { size: 'sm', href: '#/instances' })], body: instTable.el, flush: true })),
-      h('div', { class: 'stack' }, side)));
+      h('div', { class: 'stack' },
+        mt ? card({
+          title: 'Mandant', actions: [btn('Details', { size: 'sm', href: `#/tenant/${enc(mt.tenant.id)}` })],
+          body: h('div', { class: 'flex-col gap-8' },
+            h('div', { class: 'strong' }, mt.tenant.name),
+            h('div', { class: 'small muted' }, `Ihre Rolle: ${TENANT_ROLES[mt.role].label} – ${TENANT_ROLES[mt.role].text}`),
+            mt.tenant.contact ? h('div', { class: 'small muted' }, `Ansprechpartner: ${mt.tenant.contact}`) : null),
+        }) : null,
+        taskCard(ctx))));
 
   const renderStats = (data) => {
     const guests = resources.guests(hostView.rows(data)).filter((g) => !g.template);
@@ -57,23 +66,13 @@ async function customerDashboard(ctx) {
     const running = guests.filter((g) => g.status === 'running');
     mount(stats,
       stat({ label: 'Instanzen', icon: 'server', value: `${running.length}`, unit: `/ ${guests.length} aktiv`, href: '#/instances' }),
-      stat({ label: 'vCPU', icon: 'cpu', value: String(guests.reduce((a, g) => a + (g.maxcpu || 0), 0)), unit: 'zugewiesen' }),
-      stat({ label: 'Arbeitsspeicher', icon: 'memory', value: fmtBytes(guests.reduce((a, g) => a + (g.maxmem || 0), 0)), unit: 'zugewiesen' }),
-      stat({ label: 'Disk', icon: 'disk', value: fmtBytes(guests.reduce((a, g) => a + (g.maxdisk || 0), 0)), unit: 'zugewiesen' }));
+      stat({ label: 'vCPU', icon: 'cpu', value: String(sumBy(guests, (g) => g.maxcpu)), unit: 'zugewiesen' }),
+      stat({ label: 'Arbeitsspeicher', icon: 'memory', value: fmtBytes(sumBy(guests, (g) => g.maxmem)), unit: 'zugewiesen' }),
+      stat({ label: 'Disk', icon: 'disk', value: fmtBytes(sumBy(guests, (g) => g.maxdisk)), unit: 'zugewiesen' }));
   };
   ctx.onCleanup(resources.subscribe(renderStats));
   // usage of the tenant is computed by the backend from the guest configurations
   ctx.poll(async () => { if (myTenant()) { await loadTenancy(); if (ctx.alive) renderStats(resources.data); } }, 20000);
-  ctx.onCleanup(onTasks((tasks) => {
-    const list = hostView.rows(tasks).slice(0, 8);
-    mount(tasksBody, list.length ? list.map((t) => {
-      const st = taskStatus(t);
-      return h('div', { class: 'task-row', role: 'button', tabindex: '0', onclick: () => showTaskLog(t.upid), onkeydown: (e) => { if (e.key === 'Enter') showTaskLog(t.upid); } },
-        st.running ? h('span', { class: 'spinner sm', style: { marginTop: '3px' } }) : statusEl('', st.kind),
-        h('div', { class: 't-main' }, h('div', { class: 't-title ellipsis' }, taskTitle(t)), h('div', { class: 't-sub' }, `${displayUser(t.user)} · ${fmtRelative(t.starttime)}`)),
-        h('span', { class: 'small muted' }, st.label));
-    }) : h('div', { class: 'search-empty' }, 'Keine Aufgaben vorhanden.'));
-  }));
 }
 
 export default async function dashboard(ctx) {
@@ -82,7 +81,6 @@ export default async function dashboard(ctx) {
   const stats = h('div', { class: 'grid grid-4 mb-16' });
   const nodesBody = h('div', { class: 'flex-col gap-16' });
   const storageBody = h('div', { class: 'flex-col gap-16' });
-  const tasksBody = h('div');
   const nodeSel = h('select', { class: 'input input-sm', style: { width: 'auto' }, 'aria-label': 'Host' });
   let timeframe = 'hour';
   let node = null;
@@ -98,18 +96,7 @@ export default async function dashboard(ctx) {
   });
   ctx.onCleanup(() => { cpuChart.destroy(); memChart.destroy(); netChart.destroy(); });
 
-  const instTable = createTable({
-    columns: [
-      { key: 'name', title: 'Name', render: (g) => h('div', null, h('a', { class: 'cell-main', href: guestUrl(g) }, guestName(g)), h('div', { class: 'cell-sub' }, `${g.type === 'lxc' ? 'Container' : 'VM'} ${g.vmid} · ${g.node}`)) },
-      { key: 'status', title: 'Status', render: guestStatus },
-      { key: 'cpu', title: 'CPU', align: 'right', render: (g) => (g.status === 'running' ? fmtPct(g.cpu, 1) : '–') },
-      { key: 'mem', title: 'RAM', render: (g) => (g.status === 'running' ? meter({ frac: g.maxmem ? g.mem / g.maxmem : 0, text: `${fmtBytes(g.mem)} / ${fmtBytes(g.maxmem)}` }) : h('span', { class: 'muted' }, fmtBytes(g.maxmem))) },
-    ],
-    rowKey: (g) => g.id,
-    onRowClick: (g) => { location.hash = guestUrl(g); },
-    footer: false,
-    empty: () => emptyState({ icon: 'server', title: 'Noch keine Instanzen', text: 'Erstellen Sie Ihre erste virtuelle Maschine oder Ihren ersten Container.', action: btn('Instanz erstellen', { kind: 'primary', icon: 'plus', href: '#/instances/new' }) }),
-  });
+  const instTable = instanceTable({ withNode: true });
 
   const chartCard = card({
     title: 'Auslastung',
@@ -127,7 +114,7 @@ export default async function dashboard(ctx) {
       subtitle: [h('span', null, context.list.length === 1 ? `${context.list[0].kind === 'cluster' ? 'Cluster' : 'Host'} ${context.list[0].name}` : `${context.list.length} Verbindungen`), h('span', { class: 'sep' }), h('span', null, `Angemeldet als ${session.display || session.username}`)],
       actions: [
         btn('Image hochladen', { icon: 'upload', href: '#/images' }),
-        btn('Instanz erstellen', { kind: 'primary', icon: 'plus', href: '#/instances/new' }),
+        newBtn(),
       ],
     }),
     stats,
@@ -138,17 +125,17 @@ export default async function dashboard(ctx) {
       h('div', { class: 'stack' },
         card({ title: 'Hosts', actions: [btn('Details', { size: 'sm', href: '#/nodes' })], body: nodesBody }),
         card({ title: 'Speicher', actions: [btn('Details', { size: 'sm', href: '#/storage' })], body: storageBody }),
-        card({ title: 'Letzte Aufgaben', actions: [btn('Alle', { size: 'sm', href: '#/tasks' })], body: tasksBody, flush: true }))));
+        taskCard(ctx))));
 
   nodeSel.addEventListener('change', () => { node = nodeSel.value; loadCharts(); });
 
   async function loadCharts() {
     if (!node) return;
     try {
-      const data = await api.get(`/nodes/${encodeURIComponent(node)}/rrddata`, { timeframe, cf: 'AVERAGE' });
+      const data = await api.get(`/nodes/${enc(node)}/rrddata`, { timeframe, cf: 'AVERAGE' });
       if (!ctx.alive) return;
       const pts = (data || []).sort((a, b) => a.time - b.time);
-      const last = [...pts].reverse().find((d) => d.memtotal);
+      const last = pts.findLast((d) => d.memtotal);
       cpuChart.update(pts);
       memChart.update(pts, last ? { value: last.memtotal, label: 'Gesamt' } : null);
       netChart.update(pts);
@@ -157,86 +144,55 @@ export default async function dashboard(ctx) {
 
   function renderAll(raw) {
     const data = hostView.rows(raw);
-    const nodes = resources.nodes(data).sort((a, b) => a.node.localeCompare(b.node));
+    const nodes = sortBy(resources.nodes(data), (n) => n.node);
     const guests = resources.guests(data).filter((g) => !g.template);
     const running = guests.filter((g) => g.status === 'running');
     const vms = guests.filter((g) => g.type === 'qemu').length;
-    const cts = guests.filter((g) => g.type === 'lxc').length;
     const online = nodes.filter((n) => n.status === 'online');
-    const cpuTotal = online.reduce((s, n) => s + (n.maxcpu || 0), 0);
-    const cpuUsed = online.reduce((s, n) => s + (n.cpu || 0) * (n.maxcpu || 0), 0);
-    const memTotal = online.reduce((s, n) => s + (n.maxmem || 0), 0);
-    const memUsed = online.reduce((s, n) => s + (n.mem || 0), 0);
-    const vcpuAssigned = guests.reduce((s, g) => s + (g.maxcpu || 0), 0);
-    const seen = new Set();
-    let stTotal = 0; let stUsed = 0;
-    for (const s of resources.storages(data)) {
-      if (s.status !== 'available') continue;
-      const key = s.shared ? s.storage : `${s.node}/${s.storage}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      stTotal += s.maxdisk || 0;
-      stUsed += s.disk || 0;
-    }
+    const cpuTotal = sumBy(online, (n) => n.maxcpu);
+    const cpuUsed = sumBy(online, (n) => n.cpu * n.maxcpu);
+    const memTotal = sumBy(online, (n) => n.maxmem);
+    const memUsed = sumBy(online, (n) => n.mem);
+    const storages = distinctStorages(data);
+    const usage = (s) => (s.maxdisk ? s.disk / s.maxdisk : 0);
+    const stTotal = sumBy(storages, (s) => s.maxdisk);
+    const stUsed = sumBy(storages, (s) => s.disk);
 
     mount(stats,
-      stat({ label: 'Instanzen', icon: 'server', value: `${running.length}`, unit: `/ ${guests.length} aktiv`, sub: [h('span', null, `${vms} VMs`), h('span', null, `${cts} Container`)], href: '#/instances' }),
-      stat({ label: 'CPU-Auslastung', icon: 'cpu', value: fmtPct(cpuTotal ? cpuUsed / cpuTotal : 0, 1), sub: [h('span', null, `${cpuTotal} Kerne`), h('span', null, `${vcpuAssigned} vCPU zugewiesen`)], accent: 'var(--series-1)' }),
+      stat({ label: 'Instanzen', icon: 'server', value: `${running.length}`, unit: `/ ${guests.length} aktiv`, sub: [h('span', null, `${vms} VMs`), h('span', null, `${guests.length - vms} Container`)], href: '#/instances' }),
+      stat({ label: 'CPU-Auslastung', icon: 'cpu', value: fmtPct(cpuTotal ? cpuUsed / cpuTotal : 0, 1), sub: [h('span', null, `${cpuTotal} Kerne`), h('span', null, `${sumBy(guests, (g) => g.maxcpu)} vCPU zugewiesen`)], accent: 'var(--series-1)' }),
       stat({ label: 'Arbeitsspeicher', icon: 'memory', value: fmtBytes(memUsed), unit: `/ ${fmtBytes(memTotal)}`, sub: meter({ frac: memTotal ? memUsed / memTotal : 0 }), accent: 'var(--series-1)' }),
       stat({ label: 'Speicherplatz', icon: 'database', value: fmtBytes(stUsed), unit: `/ ${fmtBytes(stTotal)}`, sub: meter({ frac: stTotal ? stUsed / stTotal : 0 }), accent: 'var(--series-1)', href: '#/storage' }));
 
     // node selector
     const names = online.map((n) => n.node);
-    if (!node || !names.includes(node)) {
-      node = names[0] || null;
-      nodeSel.replaceChildren(...names.map((n) => h('option', { value: n }, n)));
-      if (node) nodeSel.value = node;
-      loadCharts();
-    } else if (nodeSel.options.length !== names.length) {
-      nodeSel.replaceChildren(...names.map((n) => h('option', { value: n }, n)));
+    const changed = !names.includes(node);
+    if (changed) node = names[0] || null;
+    if (changed || nodeSel.options.length !== names.length) {
+      mount(nodeSel, names.map((n) => h('option', { value: n }, n)));
       nodeSel.value = node;
     }
+    if (changed) loadCharts();
     nodeSel.classList.toggle('hidden', names.length <= 1);
 
     mount(nodesBody, nodes.length ? nodes.map((n) => h('div', null,
-      h('div', { class: 'flex between mb-8' }, h('a', { class: 'strong', href: `#/node/${encodeURIComponent(n.node)}` }, n.node), nodeStatus(n)),
+      h('div', { class: 'flex between mb-8' }, h('a', { class: 'strong', href: `#/node/${enc(n.node)}` }, n.node), nodeStatus(n)),
       n.status === 'online' ? h('div', { class: 'grid grid-2', style: { gap: '10px 16px' } },
         meter({ label: 'CPU', frac: n.cpu, text: fmtPct(n.cpu, 0) }),
         meter({ label: 'RAM', frac: n.maxmem ? n.mem / n.maxmem : 0, text: `${fmtBytes(n.mem, 1)} / ${fmtBytes(n.maxmem, 0)}` }),
         meter({ label: 'Root-Disk', frac: n.maxdisk ? n.disk / n.maxdisk : 0, text: fmtPct(n.maxdisk ? n.disk / n.maxdisk : 0, 0) }),
         h('div', { class: 'small muted', style: { alignSelf: 'end' } }, `Laufzeit ${fmtUptime(n.uptime)}`)) : h('div', { class: 'muted small' }, 'Host nicht erreichbar'))) : h('div', { class: 'muted' }, 'Keine Hosts'));
 
-    const sts = resources.storages(data).filter((s) => s.status === 'available')
-      .sort((a, b) => (b.maxdisk ? b.disk / b.maxdisk : 0) - (a.maxdisk ? a.disk / a.maxdisk : 0));
-    const shown = new Set();
-    const rows = [];
-    for (const s of sts) {
-      const key = s.shared ? s.storage : `${s.node}/${s.storage}`;
-      if (shown.has(key)) continue;
-      shown.add(key);
-      rows.push(s);
-    }
-    mount(storageBody, rows.length ? rows.slice(0, 6).map((s) => h('div', null,
+    mount(storageBody, storages.length ? sortBy(storages, (s) => -usage(s)).slice(0, 6).map((s) => h('div', null,
       meter({
-        label: h('a', { href: `#/storage/${encodeURIComponent(s.node)}/${encodeURIComponent(s.storage)}` }, `${s.storage}${nodes.length > 1 && !s.shared ? ` (${s.node})` : ''}`),
-        frac: s.maxdisk ? s.disk / s.maxdisk : 0,
+        label: h('a', { href: `#/storage/${enc(s.node)}/${enc(s.storage)}` }, `${s.storage}${nodes.length > 1 && !s.shared ? ` (${s.node})` : ''}`),
+        frac: usage(s),
         text: `${fmtBytes(s.disk)} / ${fmtBytes(s.maxdisk)}`,
       }))) : h('div', { class: 'muted' }, 'Kein Speicher verfügbar'));
 
-    const top = [...running].sort((a, b) => (b.cpu || 0) - (a.cpu || 0)).slice(0, 6);
-    instTable.setRows(top.length ? top : guests.slice(0, 6));
+    instTable.setRows((running.length ? sortBy(running, (g) => -(g.cpu || 0)) : guests).slice(0, 6));
   }
 
   ctx.onCleanup(resources.subscribe(renderAll));
-  ctx.onCleanup(onTasks((tasks) => {
-    const list = hostView.rows(tasks).slice(0, 8);
-    mount(tasksBody, list.length ? list.map((t) => {
-      const st = taskStatus(t);
-      return h('div', { class: 'task-row', role: 'button', tabindex: '0', onclick: () => showTaskLog(t.upid), onkeydown: (e) => { if (e.key === 'Enter') showTaskLog(t.upid); } },
-        st.running ? h('span', { class: 'spinner sm', style: { marginTop: '3px' } }) : statusEl('', st.kind),
-        h('div', { class: 't-main' }, h('div', { class: 't-title ellipsis' }, taskTitle(t)), h('div', { class: 't-sub' }, `${displayUser(t.user)} · ${fmtRelative(t.starttime)}`)),
-        h('span', { class: 'small muted' }, st.label));
-    }) : h('div', { class: 'search-empty' }, 'Keine Aufgaben vorhanden.'));
-  }));
   ctx.poll(loadCharts, 60000);
 }

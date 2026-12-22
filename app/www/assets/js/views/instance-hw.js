@@ -1,274 +1,209 @@
 // Instance "Ressourcen" (hardware) and "Cloud-Init" tabs
 
-import { h, mount, btn, card, createTable, menuButton, formDialog, confirmDialog, toastOk, alertBox, badge, icon, emptyState, createForm, toastError, infoDialog } from '../ui.js';
+import { h, mount, btn, card, cell2, createTable, menuButton, moreMenu, refreshBtn, formDialog, confirmAction, toastOk, alertBox, badge, icon, emptyState, createForm, infoDialog } from '../ui.js';
 import { api, errorText } from '../api.js';
 import { trackTask, myTenant } from '../store.js';
+import { buildPropString, buildQemuNet, CPU_TYPES, decodeSshKeys, encodeSshKeys, fmtBytes, guestUrl, parsePropString, parseQemuNet, parseSize, parseSshKeys, updateParams, validSshKey, volName } from '../util.js';
 import {
-  fmtBytes, parsePropString, buildPropString, parseQemuNet, buildQemuNet, parseSize, volName, CPU_TYPES,
-  decodeSshKeys, encodeSshKeys, isCidr4, isIp4, isCidr6, isIp6, parseSshKeys, validSshKey,
-} from '../util.js';
-import {
-  bridgeOptions, storageOptions, isoOptions, sshKeysControl, splitNetChoice, netChoice, isFixedVlan,
+  bridgeOptions, storageOptions, isoOptions, sshKeysControl, splitNetChoice, netChoice, isFixedVlan, ipFields, ipConfig,
 } from './common.js';
 import { powerAction } from './guest-actions.js';
 
 const DISK_RE = /^(ide|sata|scsi|virtio)(\d+)$/;
 const BUS_MAX = { scsi: 31, virtio: 16, sata: 6, ide: 4 };
-const MAC_RE = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
+const BUSES = [['scsi', 'SCSI'], ['virtio', 'VirtIO Block'], ['sata', 'SATA'], ['ide', 'IDE']];
+const MAC = { label: 'MAC-Adresse', placeholder: 'automatisch', optional: true, half: true, pattern: /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/, patternMsg: 'Format: AA:BB:CC:DD:EE:FF' };
+const RATE = { name: 'rate', label: 'Bandbreitenlimit', type: 'number', min: 0, step: 0.1, suffix: 'MB/s', optional: true, half: true };
+const PATH = { name: 'path', label: 'Pfad im Container', required: true, placeholder: '/mnt/data', pattern: /^\/.+/, patternMsg: 'Absoluter Pfad erforderlich' };
+const BACKUP = { name: 'backup', type: 'checkbox', label: 'In Backups einbeziehen' };
+const DISCARD = { name: 'discard', type: 'checkbox', label: 'Discard / TRIM' };
+const VGA = [['std', 'Standard VGA'], ['virtio', 'VirtIO-GPU'], ['qxl', 'SPICE (qxl)'], ['vmware', 'VMware-kompatibel'], ['serial0', 'Serielles Terminal 0'], ['none', 'Keines']];
+const SCSI_HW = [['virtio-scsi-single', 'VirtIO SCSI single (empfohlen)'], ['virtio-scsi-pci', 'VirtIO SCSI'], ['lsi', 'LSI 53C895A'], ['lsi53c810', 'LSI 53C810'], ['megasas', 'MegaRAID SAS 8708EM2'], ['pvscsi', 'VMware PVSCSI']];
+
+// Proxmox VE keeps the notation of flags inside property strings
+const on = (v) => /^(1|on|yes|true)$/i.test(v);
+const off = (v) => /^(0|off|no|false)$/i.test(v);
+const isCloudInit = (file) => String(file).includes('cloudinit');
+const byNumber = (a, b) => a.localeCompare(b, 'en', { numeric: true });
 
 function mib(v) {
   const n = Number(v);
-  if (!Number.isFinite(n) || v === undefined || v === null || v === '') return '–';
-  if (n === 0) return '0 MiB';
   return n >= 1024 ? `${(n / 1024).toLocaleString('de-DE', { maximumFractionDigits: 2 })} GiB` : `${n} MiB`;
 }
 
-async function applyResult(r, title) {
-  if (typeof r === 'string' && r.startsWith('UPID:')) await trackTask(r, { title, quietSuccess: true });
-}
+/** Runs a request that changes the instance and waits for its task; false = failed (already reported). */
+const run = async (request, title) => trackTask(await request, { title, quietSuccess: true });
 
 /* ------------------------------------------------------------------------
    Hardware tab
    ------------------------------------------------------------------------ */
 export async function hardwareTab(el, inst) {
   const { type, base, node } = inst;
+  const vm = type === 'qemu';
+  const volumeKey = vm ? 'file' : 'volume';
   let entries = new Map();
   const alertHost = h('div');
 
+  const isPending = (...keys) => (keys.some((k) => entries.get(k)?.pending !== undefined) ? 'Änderung' : null);
+  /** Effective value of an option as string (Proxmox VE sends numbers for numeric options). */
   const eff = (key) => {
-    const e = entries.get(key);
-    if (!e) return undefined;
-    return e.pending !== undefined ? e.pending : e.value;
+    const e = entries.get(key) || {};
+    const v = e.pending ?? e.value;
+    return v === undefined ? undefined : String(v);
   };
-  const usedKeys = () => new Set([...entries.keys()]);
+  const props = (key, defaultKey) => parsePropString(eff(key), defaultKey);
   const nextFree = (prefix, max) => {
-    const used = usedKeys();
-    for (let i = 0; i < max; i++) if (!used.has(`${prefix}${i}`)) return `${prefix}${i}`;
-    return null;
+    for (let i = 0; i < max; i++) if (!entries.has(`${prefix}${i}`)) return `${prefix}${i}`;
+    throw new Error('Kein freier Steckplatz auf diesem Bus');
   };
 
-  const put = async (params, title) => {
-    const r = await api.put(`${base}/config`, params);
-    await applyResult(r, title);
+  const change = async (request, title) => {
+    const ok = await run(request, title);
+    await load();
+    return ok;
   };
-  const post = async (params, title) => {
-    const r = await api.post(`${base}/config`, params);
-    await applyResult(r, title);
+  const put = (params, title) => change(api.put(`${base}/config`, params), title);
+  /** Sets options, empty ones are removed. */
+  const set = (values) => {
+    const p = updateParams(values, Object.fromEntries(Object.keys(values).map((k) => [k, eff(k)])));
+    return Object.keys(p).length ? put(p) : true; // Proxmox VE rejects updates without parameters
   };
-  const done = async (msg) => { if (msg) toastOk(msg); await load(); };
 
   const table = createTable({
     rowKey: (r) => r.key,
     footer: false,
     columns: [
-      {
-        key: 'label', title: 'Gerät', width: '260px',
-        render: (r) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, icon(r.icon, 15)), h('div', null, h('div', { class: 'cell-main' }, r.label), r.sub ? h('div', { class: 'cell-sub mono' }, r.sub) : null)),
-      },
+      { key: 'label', title: 'Gerät', width: '260px', render: (r) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, icon(r.icon, 15)), cell2(r.label, r.sub && h('span', { class: 'mono' }, r.sub))) },
       {
         key: 'value', title: 'Konfiguration',
         render: (r) => h('div', null,
           h('div', null, r.value),
-          r.pending !== undefined && r.pending !== null ? h('span', { class: 'pending' }, icon('clock', 12), ' Ausstehend: ', r.pending) : null,
+          r.pending ? h('span', { class: 'pending' }, icon('clock', 12), ' Ausstehend: ', r.pending) : null,
           r.deleting ? h('span', { class: 'pending' }, icon('clock', 12), ' Wird beim nächsten Neustart entfernt') : null),
       },
-      {
-        key: 'actions', title: '', className: 'col-actions',
-        render: (r) => {
-          const acts = (r.actions || []).filter(Boolean);
-          if (!acts.length) return '';
-          if (acts.length === 1) return btn(acts[0].label, { size: 'sm', icon: acts[0].icon, kind: acts[0].danger ? 'danger-outline' : null, onClick: acts[0].onClick });
-          return h('div', { class: 'row-actions' },
-            btn(acts[0].label, { size: 'sm', icon: acts[0].icon, onClick: acts[0].onClick }),
-            menuButton('Weitere Aktionen', acts.slice(1), { iconOnly: true, icon: 'more', size: 'sm', kind: 'ghost' }));
-        },
-      },
+    ],
+    rowActions: ({ actions: [first, ...more] }) => [
+      btn(first.label, { size: 'sm', icon: first.icon, kind: first.danger ? 'danger-outline' : null, onClick: first.onClick }),
+      more.length ? moreMenu(more, 'Weitere Aktionen') : null,
     ],
   });
 
   /* ---------- dialogs: qemu ---------- */
-  const editQemuMemory = async () => {
-    const mem = parsePropString(eff('memory') || '512', 'current').current;
-    const balloon = eff('balloon');
-    const r = await formDialog({
-      title: 'Arbeitsspeicher', icon: 'memory',
-      fields: [
-        { name: 'memory', label: 'Arbeitsspeicher', type: 'number', suffix: 'MiB', min: 16, required: true, value: Number(mem), help: '1 GiB = 1024 MiB · z. B. 2048, 4096, 8192' },
-        { name: 'ballooning', type: 'checkbox', label: 'Ballooning-Gerät aktivieren', value: balloon !== '0', help: 'Ermöglicht dynamische Speicheranpassung und eine genaue Anzeige des belegten Speichers.' },
-        { name: 'balloon', label: 'Minimaler Arbeitsspeicher', type: 'number', suffix: 'MiB', optional: true, min: 0, value: balloon && balloon !== '0' ? Number(balloon) : '', showIf: (v) => v.ballooning, validate: (v, all) => (v > all.memory ? 'Darf nicht größer als der Arbeitsspeicher sein' : null) },
+  const editQemuMemory = () => formDialog({
+    title: 'Arbeitsspeicher', icon: 'memory', done: 'Arbeitsspeicher geändert',
+    fields: [
+      { name: 'memory', label: 'Arbeitsspeicher', type: 'number', suffix: 'MiB', min: 16, required: true, value: props('memory', 'current').current || 512, help: '1 GiB = 1024 MiB · z. B. 2048, 4096, 8192' },
+      { name: 'ballooning', type: 'checkbox', label: 'Ballooning-Gerät aktivieren', value: eff('balloon') !== '0', help: 'Ermöglicht dynamische Speicheranpassung und eine genaue Anzeige des belegten Speichers.' },
+      { name: 'balloon', label: 'Minimaler Arbeitsspeicher', type: 'number', suffix: 'MiB', optional: true, min: 0, value: Number(eff('balloon')) || '', showIf: (v) => v.ballooning, validate: (v, all) => (v > all.memory ? 'Darf nicht größer als der Arbeitsspeicher sein' : null) },
+    ],
+    onSubmit: (v) => set({ memory: v.memory, balloon: v.ballooning ? v.balloon || '' : 0 }),
+  });
+
+  const LIMIT = { name: 'cpulimit', label: 'CPU-Limit', type: 'number', min: 0, step: 0.1, optional: true, half: true, help: '0 bzw. leer = unbegrenzt' };
+  const UNITS = { name: 'cpuunits', label: 'CPU-Gewichtung', type: 'number', optional: true, half: true, help: 'Standard: 100' };
+  const editCpu = () => {
+    const cpu = props('cpu', 'cputype');
+    return formDialog({
+      title: 'Prozessoren', icon: 'cpu', done: 'Prozessor-Konfiguration geändert',
+      values: { sockets: eff('sockets') || 1, cores: eff('cores') || (vm ? 1 : ''), cpu: cpu.cputype, cpulimit: eff('cpulimit'), cpuunits: eff('cpuunits'), numa: eff('numa') },
+      fields: vm ? [
+        { name: 'sockets', label: 'Sockel', type: 'number', min: 1, max: 16, required: true, half: true },
+        { name: 'cores', label: 'Kerne pro Sockel', type: 'number', min: 1, max: 256, required: true, half: true },
+        { name: 'cpu', label: 'CPU-Typ', type: 'select', options: CPU_TYPES, empty: 'Standard (kvm64)', help: '„host“ bietet maximale Leistung, verhindert aber Live-Migration zwischen unterschiedlichen CPUs.' },
+        { ...LIMIT, max: 128 }, { ...UNITS, min: 1, max: 10000 },
+        { name: 'numa', type: 'checkbox', label: 'NUMA aktivieren' },
+      ] : [
+        { name: 'cores', label: 'CPU-Kerne', type: 'number', min: 1, max: 8192, optional: true, help: 'Leer = alle Kerne des Hosts' },
+        { ...LIMIT, max: 8192 }, { ...UNITS, min: 0, max: 500000 },
       ],
-      onSubmit: (v) => {
-        const p = { memory: v.memory };
-        if (!v.ballooning) p.balloon = 0;
-        else if (v.balloon) p.balloon = v.balloon;
-        else if (balloon !== undefined) p.delete = 'balloon';
-        return put(p);
-      },
+      onSubmit: (v) => set({ ...v, cpulimit: v.cpulimit || '', cpuunits: v.cpuunits || '', ...(vm && { cpu: v.cpu && buildPropString({ ...cpu, cputype: v.cpu }, 'cputype') }) }),
     });
-    if (r) done('Arbeitsspeicher geändert');
   };
 
-  const editQemuCpu = async () => {
-    const cpuProps = parsePropString(eff('cpu') || '', 'cputype');
-    const r = await formDialog({
-      title: 'Prozessoren', icon: 'cpu',
+  const editSelect = (key, title, options, empty, help) => formDialog({
+    title, done: `${title} geändert`,
+    fields: [{ name: 'type', label: title, type: 'select', options, empty, value: props(key, 'type').type, help }],
+    onSubmit: (v) => set({ [key]: v.type && buildPropString({ ...props(key, 'type'), ...v }, 'type') }),
+  });
+
+  const resizeDisk = (key, size) => formDialog({
+    title: `${key} vergrößern`, icon: 'disk', submitText: 'Vergrößern', done: `${key} wurde vergrößert`,
+    intro: `Aktuelle Größe: ${size || 'unbekannt'}. Disks können nur vergrößert werden. Bei Cloud-Images wird das Dateisystem beim nächsten Start automatisch erweitert, sonst muss die Partition im Gast angepasst werden.`,
+    fields: [{ name: 'inc', label: 'Vergrößern um', type: 'number', suffix: 'GiB', min: 1, required: true, value: 10 }],
+    onSubmit: (v) => change(api.put(`${base}/resize`, { disk: key, size: `+${v.inc}G` }), `${key} vergrößern`),
+  });
+
+  const moveDisk = (key) => {
+    const [current] = String(props(key, volumeKey)[volumeKey]).split(':');
+    return formDialog({
+      title: `${key} verschieben`, icon: 'migrate', submitText: 'Verschieben', done: 'Verschieben gestartet',
+      intro: `Die Disk liegt aktuell auf „${current}“.`,
       fields: [
-        { name: 'sockets', label: 'Sockel', type: 'number', min: 1, max: 16, required: true, value: Number(eff('sockets') || 1), half: true },
-        { name: 'cores', label: 'Kerne pro Sockel', type: 'number', min: 1, max: 256, required: true, value: Number(eff('cores') || 1), half: true },
-        { name: 'cputype', label: 'CPU-Typ', type: 'select', options: CPU_TYPES, empty: 'Standard (kvm64)', value: cpuProps.cputype || '', help: '„host“ bietet maximale Leistung, verhindert aber Live-Migration zwischen unterschiedlichen CPUs.' },
-        { name: 'cpulimit', label: 'CPU-Limit', type: 'number', min: 0, max: 128, step: 0.1, optional: true, value: eff('cpulimit') || '', half: true, help: '0 bzw. leer = unbegrenzt' },
-        { name: 'cpuunits', label: 'CPU-Gewichtung', type: 'number', min: 1, max: 10000, optional: true, value: eff('cpuunits') || '', half: true, help: 'Standard: 100' },
-        { name: 'numa', type: 'checkbox', label: 'NUMA aktivieren', value: eff('numa') === '1' },
-      ],
-      onSubmit: (v) => {
-        const p = { sockets: v.sockets, cores: v.cores, numa: v.numa ? 1 : 0 };
-        const del = [];
-        if (v.cputype) { cpuProps.cputype = v.cputype; p.cpu = buildPropString(cpuProps, 'cputype'); } else if (eff('cpu') !== undefined) del.push('cpu');
-        if (v.cpulimit) p.cpulimit = v.cpulimit; else if (eff('cpulimit') !== undefined) del.push('cpulimit');
-        if (v.cpuunits) p.cpuunits = v.cpuunits; else if (eff('cpuunits') !== undefined) del.push('cpuunits');
-        if (del.length) p.delete = del.join(',');
-        return put(p);
-      },
-    });
-    if (r) done('Prozessor-Konfiguration geändert');
-  };
-
-  const editSelect = async (key, title, options, emptyLabel, help) => {
-    const r = await formDialog({
-      title,
-      fields: [{ name: 'v', label: title, type: 'select', options, empty: emptyLabel, value: parsePropString(eff(key) || '', 'type').type || '', help }],
-      onSubmit: (v) => {
-        if (key === 'vga') {
-          const props = parsePropString(eff(key) || '', 'type');
-          if (!v.v) return put({ delete: key });
-          props.type = v.v;
-          return put({ [key]: buildPropString(props, 'type') });
-        }
-        return put(v.v ? { [key]: v.v } : { delete: key });
-      },
-    });
-    if (r) done(`${title} geändert`);
-  };
-
-  const resizeDisk = async (key, sizeStr) => {
-    const r = await formDialog({
-      title: `${key} vergrößern`, icon: 'disk',
-      intro: `Aktuelle Größe: ${sizeStr || 'unbekannt'}. Disks können nur vergrößert werden. Bei Cloud-Images wird das Dateisystem beim nächsten Start automatisch erweitert, sonst muss die Partition im Gast angepasst werden.`,
-      fields: [{ name: 'inc', label: 'Vergrößern um', type: 'number', suffix: 'GiB', min: 1, required: true, value: 10 }],
-      submitText: 'Vergrößern',
-      onSubmit: async (v) => {
-        const res = await api.put(`${base}/resize`, { disk: key, size: `+${v.inc}G` });
-        await applyResult(res, `${key} vergrößern`);
-      },
-    });
-    if (r) done(`${key} wurde vergrößert`);
-  };
-
-  const moveDisk = async (key) => {
-    const current = parsePropString(eff(key) || '', type === 'lxc' ? 'volume' : 'file');
-    const curStorage = String(current.file || current.volume || '').split(':')[0];
-    const r = await formDialog({
-      title: `${key} verschieben`, icon: 'migrate',
-      intro: `Die Disk liegt aktuell auf „${curStorage}“.`,
-      fields: [
-        { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: true, options: async () => (await storageOptions(node, type === 'lxc' ? 'rootdir' : 'images')).filter(([s]) => s !== curStorage) },
+        { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: true, options: async () => (await storageOptions(node, vm ? 'images' : 'rootdir')).filter(([s]) => s !== current) },
         { name: 'delete', type: 'checkbox', label: 'Quelle nach dem Verschieben löschen', value: true },
       ],
-      submitText: 'Verschieben',
       onSubmit: async (v) => {
-        const res = type === 'qemu'
-          ? await api.post(`${base}/move_disk`, { disk: key, storage: v.storage, delete: v.delete ? 1 : 0 })
-          : await api.post(`${base}/move_volume`, { volume: key, storage: v.storage, delete: v.delete ? 1 : 0 });
-        trackTask(res, { title: `${key} verschieben` }).then(() => load()).catch(() => {});
+        const upid = await api.post(`${base}/${vm ? 'move_disk' : 'move_volume'}`, { ...v, [vm ? 'disk' : 'volume']: key });
+        trackTask(upid, { title: `${key} verschieben` }).then(load);
       },
     });
-    if (r) toastOk('Verschieben gestartet');
   };
 
-  const editDiskOptions = async (key) => {
-    const bus = DISK_RE.exec(key)[1];
-    const props = parsePropString(eff(key), 'file');
-    const scsihw = eff('scsihw') || 'lsi';
-    const r = await formDialog({
-      title: `${key} – Optionen`, icon: 'disk',
+  const hasIothread = (bus) => bus === 'virtio' || (bus === 'scsi' && eff('scsihw') === 'virtio-scsi-single');
+  /** Property string of a disk with the options of the dialog. */
+  const diskString = (bus, disk, v) => buildPropString({
+    ...disk, discard: v.discard ? 'on' : undefined, backup: v.backup ? undefined : 0,
+    ssd: v.ssd && bus !== 'virtio' ? 1 : undefined, iothread: v.iothread && hasIothread(bus) ? 1 : undefined,
+  }, 'file');
+  const editDiskOptions = (key) => {
+    const [, bus] = DISK_RE.exec(key);
+    const disk = props(key, 'file');
+    return formDialog({
+      title: `${key} – Optionen`, icon: 'disk', done: 'Disk-Optionen gespeichert',
+      values: { cache: disk.cache, discard: disk.discard === 'on', ssd: on(disk.ssd), iothread: on(disk.iothread), backup: !off(disk.backup) },
       fields: [
-        { name: 'cache', label: 'Cache', type: 'select', options: [['', 'Standard (kein Cache)'], ['writeback', 'Write back'], ['writethrough', 'Write through'], ['directsync', 'Direct sync'], ['unsafe', 'Write back (unsicher)'], ['none', 'Kein Cache']], value: props.cache || '' },
-        { name: 'discard', type: 'checkbox', label: 'Discard / TRIM', value: props.discard === 'on', help: 'Gibt freigegebenen Speicher an Thin-Provisioning-Speicher zurück.' },
-        bus !== 'virtio' ? { name: 'ssd', type: 'checkbox', label: 'SSD-Emulation', value: props.ssd === '1' } : null,
-        bus === 'virtio' || (bus === 'scsi' && scsihw === 'virtio-scsi-single') ? { name: 'iothread', type: 'checkbox', label: 'IO-Thread', value: props.iothread === '1' } : null,
-        { name: 'backup', type: 'checkbox', label: 'In Backups einbeziehen', value: props.backup !== '0' },
-      ].filter(Boolean),
-      onSubmit: (v) => {
-        props.cache = v.cache || undefined;
-        props.discard = v.discard ? 'on' : undefined;
-        if ('ssd' in v) props.ssd = v.ssd ? 1 : undefined;
-        if ('iothread' in v) props.iothread = v.iothread ? 1 : undefined;
-        props.backup = v.backup ? undefined : 0;
-        return put({ [key]: buildPropString(props, 'file') });
-      },
+        { name: 'cache', label: 'Cache', type: 'select', options: [['', 'Standard (kein Cache)'], ['writeback', 'Write back'], ['writethrough', 'Write through'], ['directsync', 'Direct sync'], ['unsafe', 'Write back (unsicher)'], ['none', 'Kein Cache']] },
+        { ...DISCARD, help: 'Gibt freigegebenen Speicher an Thin-Provisioning-Speicher zurück.' },
+        bus !== 'virtio' ? { name: 'ssd', type: 'checkbox', label: 'SSD-Emulation' } : null,
+        hasIothread(bus) ? { name: 'iothread', type: 'checkbox', label: 'IO-Thread' } : null,
+        BACKUP,
+      ],
+      onSubmit: (v) => put({ [key]: diskString(bus, { ...disk, cache: v.cache }, v) }),
     });
-    if (r) done('Disk-Optionen gespeichert');
   };
 
-  const detach = async (key, label) => {
-    const ok = await confirmDialog({
-      title: `${label} trennen?`,
-      message: type === 'lxc' && key.startsWith('mp')
-        ? 'Der Mountpoint wird getrennt. Das Volume bleibt als „nicht verwendete Disk“ erhalten und kann später gelöscht oder wieder eingebunden werden.'
-        : 'Das Gerät wird von der Instanz getrennt. Disks bleiben als „nicht verwendete Disk“ erhalten.',
-      confirmText: 'Trennen', danger: true,
+  const detach = (key, label) => confirmAction({
+    title: `${label} trennen?`, confirmText: 'Trennen', done: `${label} getrennt`,
+    message: vm ? 'Das Gerät wird von der Instanz getrennt. Disks bleiben als „nicht verwendete Disk“ erhalten.'
+      : 'Der Mountpoint wird getrennt. Das Volume bleibt als „nicht verwendete Disk“ erhalten und kann später gelöscht oder wieder eingebunden werden.',
+  }, () => put({ delete: key }));
+
+  const removeAction = (key, label) => ({
+    label: 'Entfernen', icon: 'trash', danger: true,
+    onClick: () => confirmAction({ title: `${label} entfernen?`, message: `Das Gerät „${key}“ wird aus der Konfiguration entfernt.`, confirmText: 'Entfernen', done: `${label} entfernt` },
+      () => put({ delete: key })),
+  });
+
+  const deleteUnused = (key, volid) => confirmAction({
+    title: 'Disk endgültig löschen?', message: `Das Volume „${volid}“ wird unwiderruflich gelöscht.`, confirmText: 'Endgültig löschen', typeToConfirm: key, done: 'Disk gelöscht',
+  }, () => put({ delete: key }));
+
+  const attachUnused = (key, volid) => (vm ? formDialog({
+    title: 'Disk anhängen', done: 'Disk angehängt',
+    fields: [{ name: 'bus', label: 'Bus', type: 'select', options: BUSES }],
+    onSubmit: (v) => put({ [nextFree(v.bus, BUS_MAX[v.bus])]: volid }),
+  }) : formDialog({
+    title: 'Volume einbinden', done: 'Volume eingebunden', fields: [PATH],
+    onSubmit: (v) => put({ [nextFree('mp', 256)]: `${volid},mp=${v.path}`, delete: key }),
+  }));
+
+  const isoField = (value) => ({ name: 'iso', label: 'ISO-Image', type: 'select', empty: 'Kein Medium', options: () => isoOptions(node), value });
+  const changeIso = (key) => {
+    const drive = props(key, 'file');
+    return formDialog({
+      title: 'Medium wechseln', icon: 'disc', done: 'Medium gewechselt', fields: [isoField(drive.file === 'none' ? '' : drive.file)],
+      onSubmit: (v) => put({ [key]: buildPropString({ ...drive, file: v.iso || 'none', media: 'cdrom' }, 'file') }),
     });
-    if (!ok) return;
-    await put({ delete: key });
-    done(`${label} getrennt`);
-  };
-
-  const removeDevice = async (key, label) => {
-    const ok = await confirmDialog({ title: `${label} entfernen?`, message: `Das Gerät „${key}“ wird aus der Konfiguration entfernt.`, confirmText: 'Entfernen', danger: true });
-    if (!ok) return;
-    await put({ delete: key });
-    done(`${label} entfernt`);
-  };
-
-  const deleteUnused = async (key, volid) => {
-    const ok = await confirmDialog({ title: 'Disk endgültig löschen?', message: `Das Volume „${volid}“ wird unwiderruflich gelöscht.`, confirmText: 'Endgültig löschen', danger: true, typeToConfirm: key });
-    if (!ok) return;
-    const r = await api.put(`${base}/config`, { delete: key });
-    await applyResult(r);
-    done('Disk gelöscht');
-  };
-
-  const attachUnused = async (key, volid) => {
-    if (type === 'lxc') {
-      const mp = nextFree('mp', 256);
-      const r = await formDialog({
-        title: 'Volume einbinden',
-        fields: [{ name: 'path', label: 'Pfad im Container', required: true, placeholder: '/mnt/data', pattern: /^\/.+/, patternMsg: 'Absoluter Pfad erforderlich' }],
-        onSubmit: (v) => put({ [mp]: `${volid},mp=${v.path}`, delete: key }),
-      });
-      if (r) done('Volume eingebunden');
-      return;
-    }
-    const r = await formDialog({
-      title: 'Disk anhängen',
-      fields: [{ name: 'bus', label: 'Bus', type: 'select', options: [['scsi', 'SCSI'], ['virtio', 'VirtIO Block'], ['sata', 'SATA'], ['ide', 'IDE']], value: 'scsi' }],
-      onSubmit: (v) => {
-        const k = nextFree(v.bus, BUS_MAX[v.bus]);
-        if (!k) throw new Error('Kein freier Steckplatz auf diesem Bus');
-        return put({ [k]: volid });
-      },
-    });
-    if (r) done('Disk angehängt');
-  };
-
-  const changeIso = async (key) => {
-    const props = parsePropString(eff(key), 'file');
-    const r = await formDialog({
-      title: 'Medium wechseln', icon: 'disc',
-      fields: [{ name: 'iso', label: 'ISO-Image', type: 'select', empty: 'Kein Medium', options: () => isoOptions(node), value: props.file && props.file !== 'none' ? props.file : '' }],
-      onSubmit: (v) => { props.file = v.iso || 'none'; props.media = 'cdrom'; return put({ [key]: buildPropString(props, 'file') }); },
-    });
-    if (r) done('Medium gewechselt');
   };
 
   // Network of a NIC: "bridge" with an optional VLAN tag, or "bridge/tag" (Linux VLAN / VLAN of the tenant).
@@ -280,525 +215,370 @@ export async function hardwareTab(el, inst) {
       { name: 'tag', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, half: true, showIf: (v) => !myTenant() && !isFixedVlan(v.bridge) },
     ];
   };
-  const nicNet = (v) => splitNetChoice(v.bridge, v.tag);
+  const firewallField = (net) => ({ name: 'firewall', type: 'checkbox', label: 'Firewall aktivieren', value: net.firewall === undefined && !net.bridge ? true : on(net.firewall) });
+  /** Values of the dialog common to both types; empty ones drop out of the property string. */
+  const nicValues = (v) => ({ ...splitNetChoice(v.bridge, v.tag), rate: v.rate || '', mtu: v.mtu || '', firewall: v.firewall ? 1 : '' });
 
-  const qemuNetFields = (net = {}) => [
-    { name: 'model', label: 'Modell', type: 'select', options: [['virtio', 'VirtIO (paravirtualisiert, empfohlen)'], ['e1000', 'Intel E1000'], ['e1000e', 'Intel E1000E'], ['rtl8139', 'Realtek RTL8139'], ['vmxnet3', 'VMware vmxnet3']], value: net.model || 'virtio' },
-    ...netFields(net, false),
-    { name: 'rate', label: 'Bandbreitenlimit', type: 'number', min: 0, step: 0.1, suffix: 'MB/s', optional: true, value: net.rate || '', half: true },
-    { name: 'macaddr', label: 'MAC-Adresse', placeholder: 'automatisch', optional: true, value: net.macaddr || '', pattern: MAC_RE, patternMsg: 'Format: AA:BB:CC:DD:EE:FF', half: true },
-    { name: 'mtu', label: 'MTU', type: 'number', min: 1, max: 65520, optional: true, value: net.mtu || '', half: true, help: '1 = MTU der Bridge übernehmen' },
-    { name: 'firewall', type: 'checkbox', label: 'Firewall aktivieren', value: net.firewall === undefined ? true : net.firewall === '1' },
-    { name: 'link_down', type: 'checkbox', label: 'Verbindung getrennt (Kabel gezogen)', value: net.link_down === '1' },
-  ];
-
-  const editQemuNet = async (key) => {
-    const net = parseQemuNet(eff(key));
-    const r = await formDialog({
-      title: `Netzwerkkarte ${key}`, icon: 'network',
-      fields: qemuNetFields(net),
-      onSubmit: (v) => {
-        const o = { ...net, model: v.model, macaddr: v.macaddr || undefined, ...nicNet(v), rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined, link_down: v.link_down ? 1 : undefined };
-        return put({ [key]: buildQemuNet(o) });
-      },
+  /** Dialog of a network card; without `key` a new one is added. */
+  const nicDialog = (key) => {
+    const slot = key || nextFree('net', 32);
+    const idx = Number(slot.slice(3));
+    const net = vm ? parseQemuNet(eff(slot)) : props(slot);
+    const ip = ipFields(key ? net : { ip: idx === 0 ? 'dhcp' : '' });
+    return formDialog({
+      title: !key ? 'Netzwerkkarte hinzufügen' : vm ? `Netzwerkkarte ${key}` : `Netzwerk ${key}`, icon: 'network', size: vm ? undefined : 'lg',
+      submitText: key ? 'Speichern' : 'Hinzufügen', done: !key ? 'Netzwerkkarte hinzugefügt' : vm ? 'Netzwerkkarte gespeichert' : 'Netzwerk gespeichert',
+      fields: vm ? [
+        { name: 'model', label: 'Modell', type: 'select', options: [['virtio', 'VirtIO (paravirtualisiert, empfohlen)'], ['e1000', 'Intel E1000'], ['e1000e', 'Intel E1000E'], ['rtl8139', 'Realtek RTL8139'], ['vmxnet3', 'VMware vmxnet3']], value: net.model },
+        ...netFields(net),
+        { ...RATE, value: net.rate },
+        { ...MAC, name: 'macaddr', value: net.macaddr },
+        { name: 'mtu', label: 'MTU', type: 'number', min: 1, max: 65520, optional: true, value: net.mtu, half: true, help: '1 = MTU der Bridge übernehmen' },
+        firewallField(net),
+        { name: 'link_down', type: 'checkbox', label: 'Verbindung getrennt (Kabel gezogen)', value: on(net.link_down) },
+      ] : [
+        { name: 'name', label: 'Name im Container', required: true, value: net.name || `eth${idx}`, half: true, pattern: /^[a-zA-Z0-9_.-]{1,15}$/ },
+        ...netFields(net, true),
+        { ...MAC, name: 'hwaddr', value: net.hwaddr },
+        { type: 'section', label: 'IPv4' }, ip.v4, ip.ip, ip.gw,
+        { type: 'section', label: 'IPv6' }, ip.v6, ip.ip6, ip.gw6,
+        { type: 'section', label: 'Erweitert' },
+        { ...RATE, value: net.rate },
+        { name: 'mtu', label: 'MTU', type: 'number', min: 64, max: 65535, optional: true, value: net.mtu, half: true },
+        firewallField(net),
+      ],
+      onSubmit: (v) => put({
+        [slot]: vm ? buildQemuNet({ ...net, model: v.model, macaddr: v.macaddr, ...nicValues(v), link_down: v.link_down ? 1 : '' })
+          : buildPropString({ ...net, name: v.name, hwaddr: v.hwaddr, ...nicValues(v), ip: '', gw: '', ip6: '', gw6: '', ...ipConfig(v) }),
+      }),
     });
-    if (r) done('Netzwerkkarte gespeichert');
   };
 
   /* ---------- dialogs: lxc ---------- */
-  const lxcNetFields = (net = {}, idx = 0) => {
-    const ip = net.ip || '';
-    const ip6 = net.ip6 || '';
-    return [
-      { name: 'name', label: 'Name im Container', required: true, value: net.name || `eth${idx}`, half: true, pattern: /^[a-zA-Z0-9_.-]{1,15}$/ },
-      ...netFields(net, true),
-      { name: 'hwaddr', label: 'MAC-Adresse', placeholder: 'automatisch', optional: true, value: net.hwaddr || '', pattern: MAC_RE, patternMsg: 'Format: AA:BB:CC:DD:EE:FF', half: true },
-      { type: 'section', label: 'IPv4' },
-      { name: 'v4', label: 'IPv4-Konfiguration', type: 'segmented', options: [['dhcp', 'DHCP'], ['static', 'Statisch'], ['none', 'Keine']], value: ip === 'dhcp' ? 'dhcp' : ip && ip !== 'manual' ? 'static' : (ip === '' && idx === 0 && !net.bridge ? 'dhcp' : 'none') },
-      { name: 'ip', label: 'IPv4-Adresse (CIDR)', placeholder: '192.168.1.10/24', value: ip && ip !== 'dhcp' && ip !== 'manual' ? ip : '', half: true, required: true, showIf: (v) => v.v4 === 'static', validate: (v) => (isCidr4(v) ? null : 'Format: 192.168.1.10/24') },
-      { name: 'gw', label: 'Gateway', placeholder: '192.168.1.1', value: net.gw || '', half: true, optional: true, showIf: (v) => v.v4 === 'static', validate: (v) => (isIp4(v) ? null : 'Ungültige IPv4-Adresse') },
-      { type: 'section', label: 'IPv6' },
-      { name: 'v6', label: 'IPv6-Konfiguration', type: 'segmented', options: [['none', 'Keine'], ['auto', 'SLAAC'], ['dhcp', 'DHCPv6'], ['static', 'Statisch']], value: ip6 === 'auto' ? 'auto' : ip6 === 'dhcp' ? 'dhcp' : ip6 && ip6 !== 'manual' ? 'static' : 'none' },
-      { name: 'ip6', label: 'IPv6-Adresse (CIDR)', placeholder: '2001:db8::10/64', value: ip6 && !['auto', 'dhcp', 'manual'].includes(ip6) ? ip6 : '', half: true, required: true, showIf: (v) => v.v6 === 'static', validate: (v) => (isCidr6(v) ? null : 'Format: 2001:db8::10/64') },
-      { name: 'gw6', label: 'IPv6-Gateway', value: net.gw6 || '', half: true, optional: true, showIf: (v) => v.v6 === 'static', validate: (v) => (isIp6(v) ? null : 'Ungültige IPv6-Adresse') },
-      { type: 'section', label: 'Erweitert' },
-      { name: 'rate', label: 'Bandbreitenlimit', type: 'number', min: 0, step: 0.1, suffix: 'MB/s', optional: true, value: net.rate || '', half: true },
-      { name: 'mtu', label: 'MTU', type: 'number', min: 64, max: 65535, optional: true, value: net.mtu || '', half: true },
-      { name: 'firewall', type: 'checkbox', label: 'Firewall aktivieren', value: net.firewall === undefined ? true : net.firewall === '1' },
-    ];
-  };
-  const buildLxcNet = (base0, v) => {
-    const o = { ...base0, name: v.name, ...nicNet(v), hwaddr: v.hwaddr || undefined, rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined };
-    delete o.ip; delete o.gw; delete o.ip6; delete o.gw6;
-    if (v.v4 === 'dhcp') o.ip = 'dhcp';
-    if (v.v4 === 'static') { o.ip = v.ip; if (v.gw) o.gw = v.gw; }
-    if (v.v6 === 'auto' || v.v6 === 'dhcp') o.ip6 = v.v6;
-    if (v.v6 === 'static') { o.ip6 = v.ip6; if (v.gw6) o.gw6 = v.gw6; }
-    return buildPropString(o);
-  };
-  const editLxcNet = async (key) => {
-    const net = parsePropString(eff(key));
-    const r = await formDialog({
-      title: `Netzwerk ${key}`, icon: 'network', size: 'lg',
-      fields: lxcNetFields(net, Number(key.slice(3))),
-      onSubmit: (v) => put({ [key]: buildLxcNet(net, v) }),
-    });
-    if (r) done('Netzwerk gespeichert');
-  };
+  const editLxcMemory = () => formDialog({
+    title: 'Arbeitsspeicher', icon: 'memory', done: 'Arbeitsspeicher geändert',
+    values: { memory: eff('memory') ?? 512, swap: eff('swap') ?? 512 },
+    fields: [
+      { name: 'memory', label: 'Arbeitsspeicher', type: 'number', suffix: 'MiB', min: 16, required: true, half: true },
+      { name: 'swap', label: 'Swap', type: 'number', suffix: 'MiB', min: 0, required: true, half: true },
+    ],
+    onSubmit: (v) => put(v),
+  });
 
-  const editLxcMemory = async () => {
-    const r = await formDialog({
-      title: 'Arbeitsspeicher', icon: 'memory',
-      fields: [
-        { name: 'memory', label: 'Arbeitsspeicher', type: 'number', suffix: 'MiB', min: 16, required: true, value: Number(eff('memory') || 512), half: true },
-        { name: 'swap', label: 'Swap', type: 'number', suffix: 'MiB', min: 0, required: true, value: Number(eff('swap') ?? 512), half: true },
-      ],
-      onSubmit: (v) => put({ memory: v.memory, swap: v.swap }),
-    });
-    if (r) done('Arbeitsspeicher geändert');
-  };
-
-  const editLxcCpu = async () => {
-    const r = await formDialog({
-      title: 'Prozessoren', icon: 'cpu',
-      fields: [
-        { name: 'cores', label: 'CPU-Kerne', type: 'number', min: 1, max: 8192, optional: true, value: eff('cores') || '', help: 'Leer = alle Kerne des Hosts' },
-        { name: 'cpulimit', label: 'CPU-Limit', type: 'number', min: 0, max: 8192, step: 0.1, optional: true, value: eff('cpulimit') || '', half: true, help: '0 bzw. leer = unbegrenzt' },
-        { name: 'cpuunits', label: 'CPU-Gewichtung', type: 'number', min: 0, max: 500000, optional: true, value: eff('cpuunits') || '', half: true, help: 'Standard: 100' },
-      ],
-      onSubmit: (v) => {
-        const p = {};
-        const del = [];
-        for (const k of ['cores', 'cpulimit', 'cpuunits']) {
-          if (v[k]) p[k] = v[k]; else if (eff(k) !== undefined) del.push(k);
-        }
-        if (del.length) p.delete = del.join(',');
-        return Object.keys(p).length ? put(p) : null;
-      },
-    });
-    if (r) done('Prozessor-Konfiguration geändert');
-  };
-
-  const editLxcDns = async () => {
-    const r = await formDialog({
-      title: 'DNS', icon: 'globe',
-      fields: [
-        { name: 'nameserver', label: 'DNS-Server', optional: true, value: eff('nameserver') || '', placeholder: 'vom Host übernehmen', help: 'Mehrere Server durch Leerzeichen trennen' },
-        { name: 'searchdomain', label: 'Suchdomäne', optional: true, value: eff('searchdomain') || '', placeholder: 'vom Host übernehmen' },
-      ],
-      onSubmit: (v) => {
-        const p = {};
-        const del = [];
-        for (const k of ['nameserver', 'searchdomain']) { if (v[k]) p[k] = v[k]; else if (eff(k) !== undefined) del.push(k); }
-        if (del.length) p.delete = del.join(',');
-        return Object.keys(p).length ? put(p) : null;
-      },
-    });
-    if (r) done('DNS gespeichert');
-  };
+  const editLxcDns = () => formDialog({
+    title: 'DNS', icon: 'globe', done: 'DNS gespeichert',
+    values: { nameserver: eff('nameserver'), searchdomain: eff('searchdomain') },
+    fields: [
+      { name: 'nameserver', label: 'DNS-Server', optional: true, placeholder: 'vom Host übernehmen', help: 'Mehrere Server durch Leerzeichen trennen' },
+      { name: 'searchdomain', label: 'Suchdomäne', optional: true, placeholder: 'vom Host übernehmen' },
+    ],
+    onSubmit: set,
+  });
 
   /* ---------- add ---------- */
-  const addQemuDisk = async () => {
-    const scsihw = eff('scsihw') || 'lsi';
-    const r = await formDialog({
-      title: 'Festplatte hinzufügen', icon: 'disk',
-      fields: [
-        { name: 'bus', label: 'Bus', type: 'select', options: [['scsi', 'SCSI (empfohlen)'], ['virtio', 'VirtIO Block'], ['sata', 'SATA'], ['ide', 'IDE']], value: 'scsi', half: true },
-        { name: 'size', label: 'Größe', type: 'number', suffix: 'GiB', min: 1, required: true, value: 32, half: true },
-        { name: 'storage', label: 'Speicher', type: 'select', options: () => storageOptions(node, 'images'), required: true },
-        { name: 'discard', type: 'checkbox', label: 'Discard / TRIM', value: true },
-        { name: 'ssd', type: 'checkbox', label: 'SSD-Emulation', value: true, showIf: (v) => v.bus !== 'virtio' },
-        { name: 'iothread', type: 'checkbox', label: 'IO-Thread', value: true, showIf: (v) => v.bus === 'virtio' || (v.bus === 'scsi' && scsihw === 'virtio-scsi-single') },
-        { name: 'backup', type: 'checkbox', label: 'In Backups einbeziehen', value: true },
-      ],
-      submitText: 'Hinzufügen',
-      onSubmit: async (v) => {
-        const key = nextFree(v.bus, BUS_MAX[v.bus]);
-        if (!key) throw new Error('Kein freier Steckplatz auf diesem Bus');
-        const o = { file: `${v.storage}:${v.size}` };
-        if (v.discard) o.discard = 'on';
-        if (v.ssd && v.bus !== 'virtio') o.ssd = 1;
-        if (v.iothread && (v.bus === 'virtio' || (v.bus === 'scsi' && scsihw === 'virtio-scsi-single'))) o.iothread = 1;
-        if (!v.backup) o.backup = 0;
-        await post({ [key]: buildPropString(o, 'file') }, `Disk ${key} erstellen`);
-      },
-    });
-    if (r) done('Festplatte hinzugefügt');
-  };
+  const addQemuDisk = () => formDialog({
+    title: 'Festplatte hinzufügen', icon: 'disk', submitText: 'Hinzufügen', done: 'Festplatte hinzugefügt',
+    fields: [
+      { name: 'bus', label: 'Bus', type: 'select', options: [['scsi', 'SCSI (empfohlen)'], ...BUSES.slice(1)], half: true },
+      { name: 'size', label: 'Größe', type: 'number', suffix: 'GiB', min: 1, required: true, value: 32, half: true },
+      { name: 'storage', label: 'Speicher', type: 'select', options: () => storageOptions(node, 'images'), required: true },
+      { ...DISCARD, value: true },
+      { name: 'ssd', type: 'checkbox', label: 'SSD-Emulation', value: true, showIf: (v) => v.bus !== 'virtio' },
+      { name: 'iothread', type: 'checkbox', label: 'IO-Thread', value: true, showIf: (v) => hasIothread(v.bus) },
+      { ...BACKUP, value: true },
+    ],
+    onSubmit: (v) => {
+      const key = nextFree(v.bus, BUS_MAX[v.bus]);
+      return change(api.post(`${base}/config`, { [key]: diskString(v.bus, { file: `${v.storage}:${v.size}` }, v) }), `Disk ${key} erstellen`);
+    },
+  });
 
-  const addQemuNet = async () => {
-    const key = nextFree('net', 32);
-    const r = await formDialog({
-      title: 'Netzwerkkarte hinzufügen', icon: 'network',
-      fields: qemuNetFields({}),
-      submitText: 'Hinzufügen',
-      onSubmit: (v) => put({ [key]: buildQemuNet({ model: v.model, macaddr: v.macaddr || undefined, ...nicNet(v), rate: v.rate || undefined, mtu: v.mtu || undefined, firewall: v.firewall ? 1 : undefined, link_down: v.link_down ? 1 : undefined }) }),
-    });
-    if (r) done('Netzwerkkarte hinzugefügt');
-  };
+  const addCdrom = () => formDialog({
+    title: 'CD/DVD-Laufwerk hinzufügen', icon: 'disc', submitText: 'Hinzufügen', done: 'CD/DVD-Laufwerk hinzugefügt', fields: [isoField()],
+    onSubmit: (v) => put({ [freeDrive((k) => entries.has(k), ['ide0', 'ide1', 'ide2', 'ide3'])]: `${v.iso || 'none'},media=cdrom` }),
+  });
 
-  const addCdrom = async () => {
-    const key = nextFree('ide', 4) || nextFree('sata', 6);
-    const r = await formDialog({
-      title: 'CD/DVD-Laufwerk hinzufügen', icon: 'disc',
-      fields: [{ name: 'iso', label: 'ISO-Image', type: 'select', empty: 'Kein Medium', options: () => isoOptions(node) }],
-      submitText: 'Hinzufügen',
-      onSubmit: (v) => put({ [key]: `${v.iso || 'none'},media=cdrom` }),
-    });
-    if (r) done('CD/DVD-Laufwerk hinzugefügt');
-  };
-
-  const addSerial = async () => {
+  const addSerial = () => {
     const key = nextFree('serial', 4);
-    const r = await formDialog({
-      title: 'Serielle Schnittstelle hinzufügen', icon: 'terminal',
+    return formDialog({
+      title: 'Serielle Schnittstelle hinzufügen', icon: 'terminal', submitText: 'Hinzufügen', done: 'Serielle Schnittstelle hinzugefügt',
       intro: 'Eine serielle Schnittstelle ermöglicht die Text-Konsole (xterm.js) – ideal für Cloud-Images.',
-      fields: [{ name: 'vga', type: 'checkbox', label: 'Als Standard-Display verwenden (vga=serial0)', value: false, help: 'Dann steht keine grafische Konsole mehr zur Verfügung.' }],
-      submitText: 'Hinzufügen',
-      onSubmit: (v) => put(v.vga && key === 'serial0' ? { [key]: 'socket', vga: 'serial0' } : { [key]: 'socket' }),
+      fields: [key === 'serial0' ? { name: 'vga', type: 'checkbox', label: 'Als Standard-Display verwenden (vga=serial0)', help: 'Dann steht keine grafische Konsole mehr zur Verfügung.' } : null],
+      onSubmit: (v) => put({ [key]: 'socket', ...(v.vga && { vga: 'serial0' }) }),
     });
-    if (r) done('Serielle Schnittstelle hinzugefügt');
   };
 
-  const addLxcMount = async () => {
+  const addLxcMount = () => {
     const key = nextFree('mp', 256);
-    const r = await formDialog({
-      title: 'Mountpoint hinzufügen', icon: 'disk',
+    return formDialog({
+      title: 'Mountpoint hinzufügen', icon: 'disk', submitText: 'Hinzufügen', done: 'Mountpoint hinzugefügt',
       fields: [
         { name: 'storage', label: 'Speicher', type: 'select', options: () => storageOptions(node, 'rootdir'), required: true, half: true },
         { name: 'size', label: 'Größe', type: 'number', suffix: 'GiB', min: 1, required: true, value: 10, half: true },
-        { name: 'path', label: 'Pfad im Container', required: true, placeholder: '/mnt/data', pattern: /^\/.+/, patternMsg: 'Absoluter Pfad erforderlich' },
-        { name: 'backup', type: 'checkbox', label: 'In Backups einbeziehen', value: true },
+        PATH,
+        { ...BACKUP, value: true },
       ],
-      submitText: 'Hinzufügen',
       onSubmit: (v) => put({ [key]: `${v.storage}:${v.size},mp=${v.path}${v.backup ? ',backup=1' : ''}` }, `Mountpoint ${key} erstellen`),
     });
-    if (r) done('Mountpoint hinzugefügt');
-  };
-
-  const addLxcNet = async () => {
-    const key = nextFree('net', 32);
-    const idx = Number(key.slice(3));
-    const r = await formDialog({
-      title: 'Netzwerkkarte hinzufügen', icon: 'network', size: 'lg',
-      fields: lxcNetFields({ name: `eth${idx}` }, idx),
-      submitText: 'Hinzufügen',
-      onSubmit: (v) => put({ [key]: buildLxcNet({}, v) }),
-    });
-    if (r) done('Netzwerkkarte hinzugefügt');
   };
 
   /* ---------- rows ---------- */
-  const diskSize = (props) => { const b = parseSize(props.size); return b ? fmtBytes(b) : (props.size || ''); };
+  const diskSize = ({ size }) => (parseSize(size) ? fmtBytes(parseSize(size)) : size || '');
+  const strong = (text) => h('span', { class: 'strong' }, text);
+  const mono = (text) => h('span', { class: 'mono small' }, text);
+  const spaced = (...parts) => h('span', null, parts.filter(Boolean).map((p) => [p, ' ']));
 
   function buildRows() {
-    const rows = [];
-    const view = (key, fmt) => {
-      const e = entries.get(key);
-      if (!e) return {};
+    /** Current and pending value of an option; `fallback` is shown for the default. */
+    const view = (key, fmt, fallback) => {
+      const { value, pending, delete: del } = entries.get(key) || {};
       return {
-        value: e.value !== undefined ? fmt(e.value) : h('span', { class: 'muted' }, 'neu'),
-        pending: e.pending !== undefined ? fmt(e.pending) : null,
-        deleting: !!e.delete,
+        key,
+        value: value !== undefined ? fmt(value) : fallback || h('span', { class: 'muted' }, 'neu'),
+        pending: pending !== undefined ? fmt(pending) : del && fallback,
+        deleting: del && !fallback,
       };
     };
-    const keys = [...entries.keys()];
-    const sortKeys = (re) => keys.filter((k) => re.test(k)).sort((a, b) => {
-      const ma = /^(\D+)(\d+)$/.exec(a); const mb = /^(\D+)(\d+)$/.exec(b);
-      return ma && mb ? (ma[1] === mb[1] ? Number(ma[2]) - Number(mb[2]) : ma[1].localeCompare(mb[1])) : a.localeCompare(b);
+    const sortKeys = (re) => [...entries.keys()].filter((k) => re.test(k)).sort(byNumber);
+    const edit = (onClick) => [{ label: 'Bearbeiten', icon: 'edit', onClick }];
+    const diskActions = (key, disk, options) => [
+      { label: 'Vergrößern', icon: 'arrowUp', onClick: () => resizeDisk(key, diskSize(disk)) },
+      ...(options ? [{ label: 'Optionen', icon: 'sliders', onClick: () => editDiskOptions(key) }] : []),
+      { label: 'Auf anderen Speicher verschieben', icon: 'migrate', onClick: () => moveDisk(key) },
+    ];
+    const nicRow = (key, fmt) => ({
+      ...view(key, fmt), label: 'Netzwerkkarte', sub: key, icon: 'network', actions: [...edit(() => nicDialog(key)), removeAction(key, `Netzwerkkarte ${key}`)],
     });
 
-    if (type === 'qemu') {
-      const memFmt = () => {
-        const mem = parsePropString(eff('memory') || '512', 'current').current;
-        const balloon = eff('balloon');
-        return `${mib(mem)}${balloon === '0' ? ' · Ballooning aus' : balloon ? ` · min. ${mib(balloon)}` : ''}`;
-      };
-      const memE = entries.get('memory');
-      const balE = entries.get('balloon');
-      rows.push({
-        key: 'memory', label: 'Arbeitsspeicher', icon: 'memory', value: memFmt(),
-        pending: (memE && memE.pending !== undefined) || (balE && balE.pending !== undefined) ? 'Änderung' : null,
-        actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: editQemuMemory }],
-      });
-      const s = Number(eff('sockets') || 1); const c = Number(eff('cores') || 1);
-      const cpuType = parsePropString(eff('cpu') || '', 'cputype').cputype || 'kvm64';
-      const cpuPending = ['sockets', 'cores', 'cpu', 'cpulimit'].some((k) => entries.get(k) && entries.get(k).pending !== undefined);
-      rows.push({
-        key: 'cpu', label: 'Prozessoren', icon: 'cpu',
-        value: `${s * c} vCPU (${s} Sockel × ${c} Kerne) · ${cpuType}${eff('cpulimit') ? ` · Limit ${eff('cpulimit')}` : ''}`,
-        pending: cpuPending ? 'Änderung' : null,
-        actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: editQemuCpu }],
-      });
-      rows.push({ key: 'bios', label: 'BIOS', icon: 'settings', ...view('bios', (v) => (v === 'ovmf' ? 'OVMF (UEFI)' : 'SeaBIOS')), value: eff('bios') === 'ovmf' ? 'OVMF (UEFI)' : 'SeaBIOS (Standard)', actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: () => editSelect('bios', 'BIOS', [['seabios', 'SeaBIOS'], ['ovmf', 'OVMF (UEFI)']], null, 'Für UEFI wird zusätzlich eine EFI-Disk benötigt.') }] });
-      rows.push({ key: 'machine', label: 'Maschinentyp', icon: 'settings', value: eff('machine') || 'i440fx (Standard)', actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: () => editSelect('machine', 'Maschinentyp', [['q35', 'q35 (modern, PCIe)'], ['pc', 'i440fx']], 'Standard (i440fx)') }] });
-      rows.push({ key: 'scsihw', label: 'SCSI-Controller', icon: 'settings', value: eff('scsihw') || 'lsi (Standard)', actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: () => editSelect('scsihw', 'SCSI-Controller', [['virtio-scsi-single', 'VirtIO SCSI single (empfohlen)'], ['virtio-scsi-pci', 'VirtIO SCSI'], ['lsi', 'LSI 53C895A'], ['lsi53c810', 'LSI 53C810'], ['megasas', 'MegaRAID SAS 8708EM2'], ['pvscsi', 'VMware PVSCSI']], 'Standard (LSI)') }] });
-      rows.push({ key: 'vga', label: 'Display', icon: 'vm', value: eff('vga') || 'Standard', actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: () => editSelect('vga', 'Display', [['std', 'Standard VGA'], ['virtio', 'VirtIO-GPU'], ['qxl', 'SPICE (qxl)'], ['vmware', 'VMware-kompatibel'], ['serial0', 'Serielles Terminal 0'], ['none', 'Keines']], 'Standard') }] });
-
-      for (const key of sortKeys(DISK_RE)) {
-        const props = parsePropString(eff(key) || '', 'file');
-        if (props.media === 'cdrom' && !String(props.file || '').includes('cloudinit')) {
-          rows.push({
-            key, label: 'CD/DVD-Laufwerk', sub: key, icon: 'disc',
-            ...view(key, (v) => { const p = parsePropString(v, 'file'); return p.file && p.file !== 'none' ? `ISO: ${volName(p.file)}` : 'Kein Medium'; }),
-            actions: [{ label: 'Medium wechseln', icon: 'disc', onClick: () => changeIso(key) }, { label: 'Entfernen', icon: 'trash', danger: true, onClick: () => removeDevice(key, 'CD/DVD-Laufwerk') }],
-          });
-        } else if (String(props.file || '').includes('cloudinit')) {
-          rows.push({
-            key, label: 'Cloud-Init-Laufwerk', sub: key, icon: 'cloud', ...view(key, (v) => parsePropString(v, 'file').file),
-            actions: [{ label: 'Konfigurieren', icon: 'edit', onClick: () => { location.hash = `#/instance/${encodeURIComponent(node)}/qemu/${inst.vmid}/cloudinit`; } }, { label: 'Entfernen', icon: 'trash', danger: true, onClick: () => removeDevice(key, 'Cloud-Init-Laufwerk') }],
-          });
-        } else {
-          rows.push({
-            key, label: 'Festplatte', sub: key, icon: 'disk',
-            ...view(key, (v) => {
-              const p = parsePropString(v, 'file');
-              return h('span', null, h('span', { class: 'strong' }, diskSize(p)), ' · ', h('span', { class: 'mono small' }, p.file), ' ',
-                p.discard === 'on' ? badge('discard') : null, ' ', p.ssd === '1' ? badge('ssd') : null, ' ', p.iothread === '1' ? badge('iothread') : null, ' ',
-                p.cache ? badge(`cache=${p.cache}`) : null, ' ', p.backup === '0' ? badge('kein Backup', 'warning') : null);
-            }),
-            actions: [
-              { label: 'Vergrößern', icon: 'arrowUp', onClick: () => resizeDisk(key, diskSize(props)) },
-              { label: 'Optionen', icon: 'sliders', onClick: () => editDiskOptions(key) },
-              { label: 'Auf anderen Speicher verschieben', icon: 'migrate', onClick: () => moveDisk(key) },
-              'sep',
-              { label: 'Trennen', icon: 'x', danger: true, onClick: () => detach(key, `Festplatte ${key}`) },
-            ],
-          });
-        }
-      }
-      for (const key of ['efidisk0', 'tpmstate0']) {
-        if (!entries.has(key)) continue;
-        rows.push({ key, label: key === 'efidisk0' ? 'EFI-Disk' : 'TPM-Status', sub: key, icon: 'lock', ...view(key, (v) => parsePropString(v, 'file').file), actions: [{ label: 'Entfernen', icon: 'trash', danger: true, onClick: () => removeDevice(key, key === 'efidisk0' ? 'EFI-Disk' : 'TPM-Status') }] });
-      }
-      for (const key of sortKeys(/^net\d+$/)) {
-        rows.push({
-          key, label: 'Netzwerkkarte', sub: key, icon: 'network',
-          ...view(key, (v) => {
-            const n = parseQemuNet(v);
-            return h('span', null, h('span', { class: 'strong' }, n.bridge || '–'), ` · ${n.model}`, n.tag ? ` · VLAN ${n.tag}` : '', ' · ', h('span', { class: 'mono small' }, n.macaddr || ''), ' ',
-              n.firewall === '1' ? badge('Firewall', 'success') : null, ' ', n.link_down === '1' ? badge('getrennt', 'warning') : null);
-          }),
-          actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: () => editQemuNet(key) }, { label: 'Entfernen', icon: 'trash', danger: true, onClick: () => removeDevice(key, `Netzwerkkarte ${key}`) }],
-        });
-      }
-      for (const key of sortKeys(/^(serial|usb|hostpci|parallel)\d+$|^(rng0|audio0|watchdog|ivshmem)$/)) {
-        const label = key.startsWith('serial') ? 'Serielle Schnittstelle' : key.startsWith('usb') ? 'USB-Gerät' : key.startsWith('hostpci') ? 'PCI-Gerät' : key;
-        rows.push({ key, label, sub: key, icon: key.startsWith('serial') ? 'terminal' : 'link', ...view(key, (v) => v), actions: [{ label: 'Entfernen', icon: 'trash', danger: true, onClick: () => removeDevice(key, label) }] });
-      }
-    } else {
-      rows.push({
-        key: 'memory', label: 'Arbeitsspeicher', icon: 'memory',
-        value: `${mib(eff('memory') || 512)} · Swap ${mib(eff('swap') ?? 512)}`,
-        pending: ['memory', 'swap'].some((k) => entries.get(k) && entries.get(k).pending !== undefined) ? 'Änderung' : null,
-        actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: editLxcMemory }],
-      });
-      rows.push({
-        key: 'cores', label: 'Prozessoren', icon: 'cpu',
-        value: `${eff('cores') ? `${eff('cores')} Kerne` : 'Alle Kerne'}${eff('cpulimit') ? ` · Limit ${eff('cpulimit')}` : ''}${eff('cpuunits') ? ` · Gewichtung ${eff('cpuunits')}` : ''}`,
-        actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: editLxcCpu }],
-      });
-      for (const key of sortKeys(/^(rootfs|mp\d+)$/)) {
-        const props = parsePropString(eff(key) || '', 'volume');
-        rows.push({
-          key, label: key === 'rootfs' ? 'Root-Dateisystem' : `Mountpoint ${props.mp || ''}`, sub: key, icon: 'disk',
-          ...view(key, (v) => {
-            const p = parsePropString(v, 'volume');
-            return h('span', null, h('span', { class: 'strong' }, diskSize(p)), ' · ', h('span', { class: 'mono small' }, p.volume), p.mp ? ` → ${p.mp}` : '', ' ',
-              key !== 'rootfs' && p.backup !== '1' ? badge('kein Backup', 'warning') : null);
-          }),
-          actions: [
-            { label: 'Vergrößern', icon: 'arrowUp', onClick: () => resizeDisk(key, diskSize(props)) },
-            { label: 'Auf anderen Speicher verschieben', icon: 'migrate', onClick: () => moveDisk(key) },
-            key !== 'rootfs' ? 'sep' : null,
-            key !== 'rootfs' ? { label: 'Trennen', icon: 'x', danger: true, onClick: () => detach(key, `Mountpoint ${key}`) } : null,
-          ].filter(Boolean),
-        });
-      }
-      for (const key of sortKeys(/^net\d+$/)) {
-        rows.push({
-          key, label: 'Netzwerkkarte', sub: key, icon: 'network',
-          ...view(key, (v) => {
-            const n = parsePropString(v);
-            return h('span', null, h('span', { class: 'strong' }, `${n.name || key} → ${n.bridge || '–'}`), n.tag ? ` · VLAN ${n.tag}` : '',
-              ` · IPv4: ${n.ip || 'keine'}${n.gw ? ` (GW ${n.gw})` : ''}`, n.ip6 ? ` · IPv6: ${n.ip6}` : '', ' ', n.firewall === '1' ? badge('Firewall', 'success') : null);
-          }),
-          actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: () => editLxcNet(key) }, { label: 'Entfernen', icon: 'trash', danger: true, onClick: () => removeDevice(key, `Netzwerkkarte ${key}`) }],
-        });
-      }
-      rows.push({
-        key: 'dns', label: 'DNS', icon: 'globe',
-        value: `Server: ${eff('nameserver') || 'vom Host'} · Suchdomäne: ${eff('searchdomain') || 'vom Host'}`,
-        actions: [{ label: 'Bearbeiten', icon: 'edit', onClick: editLxcDns }],
-      });
-    }
+    const rows = vm ? qemuRows() : lxcRows();
     for (const key of sortKeys(/^unused\d+$/)) {
       const volid = eff(key);
       rows.push({
-        key, label: 'Nicht verwendete Disk', sub: key, icon: 'disk', value: h('span', { class: 'mono small' }, volid),
-        actions: [{ label: type === 'lxc' ? 'Einbinden' : 'Anhängen', icon: 'link', onClick: () => attachUnused(key, volid) }, { label: 'Endgültig löschen', icon: 'trash', danger: true, onClick: () => deleteUnused(key, volid) }],
+        key, label: 'Nicht verwendete Disk', sub: key, icon: 'disk', value: mono(volid),
+        actions: [{ label: vm ? 'Anhängen' : 'Einbinden', icon: 'link', onClick: () => attachUnused(key, volid) }, { label: 'Endgültig löschen', icon: 'trash', danger: true, onClick: () => deleteUnused(key, volid) }],
       });
     }
     return rows;
+
+    function qemuRows() {
+      const balloon = eff('balloon');
+      const s = Number(eff('sockets') || 1);
+      const c = Number(eff('cores') || 1);
+      const option = (key, label, fallback, fmt, ...args) => ({ ...view(key, fmt, fallback), label, icon: key === 'vga' ? 'vm' : 'settings', actions: edit(() => editSelect(key, label, ...args)) });
+      return [
+        {
+          key: 'memory', label: 'Arbeitsspeicher', icon: 'memory', pending: isPending('memory', 'balloon'), actions: edit(editQemuMemory),
+          value: `${mib(props('memory', 'current').current || 512)}${balloon === '0' ? ' · Ballooning aus' : balloon ? ` · min. ${mib(balloon)}` : ''}`,
+        },
+        {
+          key: 'cpu', label: 'Prozessoren', icon: 'cpu', pending: isPending('sockets', 'cores', 'cpu', 'cpulimit', 'cpuunits', 'numa'), actions: edit(editCpu),
+          value: `${s * c} vCPU (${s} Sockel × ${c} Kerne) · ${props('cpu', 'cputype').cputype || 'kvm64'}${Number(eff('cpulimit')) ? ` · Limit ${eff('cpulimit')}` : ''}`,
+        },
+        option('bios', 'BIOS', 'SeaBIOS (Standard)', (v) => (v === 'ovmf' ? 'OVMF (UEFI)' : 'SeaBIOS (Standard)'), [['seabios', 'SeaBIOS'], ['ovmf', 'OVMF (UEFI)']], undefined, 'Für UEFI wird zusätzlich eine EFI-Disk benötigt.'),
+        option('machine', 'Maschinentyp', 'i440fx (Standard)', String, [['q35', 'q35 (modern, PCIe)'], ['pc', 'i440fx']], 'Standard (i440fx)'),
+        option('scsihw', 'SCSI-Controller', 'lsi (Standard)', String, SCSI_HW, 'Standard (LSI)'),
+        option('vga', 'Display', 'Standard', String, VGA, 'Standard'),
+        ...sortKeys(DISK_RE).map(driveRow),
+        ...['efidisk0', 'tpmstate0'].filter((key) => entries.has(key)).map((key) => {
+          const label = key === 'efidisk0' ? 'EFI-Disk' : 'TPM-Status';
+          return { ...view(key, (v) => parsePropString(v, 'file').file), label, sub: key, icon: 'lock', actions: [removeAction(key, label)] };
+        }),
+        ...sortKeys(/^net\d+$/).map((key) => nicRow(key, (v) => {
+          const n = parseQemuNet(v);
+          return spaced(strong(n.bridge || '–'), `· ${n.model}`, n.tag && `· VLAN ${n.tag}`, '·', mono(n.macaddr || ''), on(n.firewall) && badge('Firewall', 'success'), on(n.link_down) && badge('getrennt', 'warning'));
+        })),
+        ...sortKeys(/^(serial|usb|hostpci|parallel)\d+$|^(rng0|audio0|watchdog|ivshmem)$/).map((key) => {
+          const label = { serial: 'Serielle Schnittstelle', usb: 'USB-Gerät', hostpci: 'PCI-Gerät' }[key.replace(/\d+$/, '')] || key;
+          return { ...view(key, String), label, sub: key, icon: key.startsWith('serial') ? 'terminal' : 'link', actions: [removeAction(key, label)] };
+        }),
+      ];
+    }
+
+    function driveRow(key) {
+      const drive = props(key, 'file');
+      if (isCloudInit(drive.file)) {
+        return {
+          ...view(key, (v) => parsePropString(v, 'file').file), label: 'Cloud-Init-Laufwerk', sub: key, icon: 'cloud',
+          actions: [{ label: 'Konfigurieren', icon: 'edit', onClick: () => { location.hash = guestUrl(inst.g(), 'cloudinit'); } }, removeAction(key, 'Cloud-Init-Laufwerk')],
+        };
+      }
+      if (drive.media === 'cdrom') {
+        return {
+          ...view(key, (v) => { const { file } = parsePropString(v, 'file'); return file && file !== 'none' ? `ISO: ${volName(file)}` : 'Kein Medium'; }),
+          label: 'CD/DVD-Laufwerk', sub: key, icon: 'disc',
+          actions: [{ label: 'Medium wechseln', icon: 'disc', onClick: () => changeIso(key) }, removeAction(key, 'CD/DVD-Laufwerk')],
+        };
+      }
+      return {
+        ...view(key, (v) => {
+          const p = parsePropString(v, 'file');
+          return spaced(strong(diskSize(p)), '·', mono(p.file), p.discard === 'on' && badge('discard'), on(p.ssd) && badge('ssd'), on(p.iothread) && badge('iothread'),
+            p.cache && badge(`cache=${p.cache}`), off(p.backup) && badge('kein Backup', 'warning'));
+        }),
+        label: 'Festplatte', sub: key, icon: 'disk',
+        actions: [...diskActions(key, drive, true), 'sep', { label: 'Trennen', icon: 'x', danger: true, onClick: () => detach(key, `Festplatte ${key}`) }],
+      };
+    }
+
+    function lxcRows() {
+      return [
+        { key: 'memory', label: 'Arbeitsspeicher', icon: 'memory', value: `${mib(eff('memory') || 512)} · Swap ${mib(eff('swap') ?? 512)}`, pending: isPending('memory', 'swap'), actions: edit(editLxcMemory) },
+        {
+          key: 'cores', label: 'Prozessoren', icon: 'cpu', pending: isPending('cores', 'cpulimit', 'cpuunits'), actions: edit(editCpu),
+          value: `${eff('cores') ? `${eff('cores')} Kerne` : 'Alle Kerne'}${Number(eff('cpulimit')) ? ` · Limit ${eff('cpulimit')}` : ''}${eff('cpuunits') ? ` · Gewichtung ${eff('cpuunits')}` : ''}`,
+        },
+        ...sortKeys(/^(rootfs|mp\d+)$/).sort((a, b) => (b === 'rootfs') - (a === 'rootfs')).map((key) => {
+          const root = key === 'rootfs';
+          const volume = props(key, 'volume');
+          return {
+            ...view(key, (v) => {
+              const p = parsePropString(v, 'volume');
+              return spaced(strong(diskSize(p)), '·', mono(p.volume), p.mp && `→ ${p.mp}`, !root && !on(p.backup) && badge('kein Backup', 'warning'));
+            }),
+            label: root ? 'Root-Dateisystem' : `Mountpoint ${volume.mp || ''}`, sub: key, icon: 'disk',
+            actions: [...diskActions(key, volume), ...(root ? [] : ['sep', { label: 'Trennen', icon: 'x', danger: true, onClick: () => detach(key, `Mountpoint ${key}`) }])],
+          };
+        }),
+        ...sortKeys(/^net\d+$/).map((key) => nicRow(key, (v) => {
+          const n = parsePropString(v);
+          return spaced(strong(`${n.name || key} → ${n.bridge || '–'}`), n.tag && `· VLAN ${n.tag}`, `· IPv4: ${n.ip || 'keine'}${n.gw ? ` (GW ${n.gw})` : ''}`, n.ip6 && `· IPv6: ${n.ip6}`, on(n.firewall) && badge('Firewall', 'success'));
+        })),
+        { key: 'dns', label: 'DNS', icon: 'globe', value: `Server: ${eff('nameserver') || 'vom Host'} · Suchdomäne: ${eff('searchdomain') || 'vom Host'}`, pending: isPending('nameserver', 'searchdomain'), actions: edit(editLxcDns) },
+      ];
+    }
   }
 
-  async function load() {
-    const list = await api.get(`${base}/pending`);
-    entries = new Map((list || []).map((e) => [e.key, e]));
-    table.setRows(buildRows());
-    const pendingKeys = (list || []).filter((e) => e.pending !== undefined || e.delete).map((e) => e.key);
-    const running = inst.status.status === 'running';
-    mount(alertHost, pendingKeys.length ? h('div', { class: 'mb-16' }, alertBox('warning',
-      `Folgende Änderungen sind ausstehend und werden erst nach einem Neustart der Instanz wirksam: ${pendingKeys.join(', ')}.`,
+  const load = () => table.load(async () => {
+    const list = (await api.get(`${base}/pending`)) || [];
+    entries = new Map(list.map((e) => [e.key, e]));
+    const changed = list.filter((e) => e.pending !== undefined || e.delete).map((e) => e.key);
+    mount(alertHost, changed.length ? h('div', { class: 'mb-16' }, alertBox('warning',
+      `Folgende Änderungen sind ausstehend und werden erst nach einem Neustart der Instanz wirksam: ${changed.join(', ')}.`,
       'Ausstehende Änderungen',
       [
-        running ? btn('Jetzt neu starten', { size: 'sm', icon: 'restart', onClick: async () => { await powerAction(inst.g(), 'reboot'); await load(); } }) : null,
-        btn('Änderungen verwerfen', { size: 'sm', onClick: async () => { await api.put(`${base}/config`, { revert: pendingKeys.join(',') }); await done('Änderungen verworfen'); } }),
-      ].filter(Boolean))) : null);
-  }
+        inst.status.status === 'running' ? btn('Jetzt neu starten', { size: 'sm', icon: 'restart', onClick: async () => { await powerAction(inst.g(), 'reboot'); await load(); } }) : null,
+        btn('Änderungen verwerfen', { size: 'sm', onClick: async () => { await put({ revert: changed.join(',') }); toastOk('Änderungen verworfen'); } }),
+      ])) : null);
+    return buildRows();
+  });
 
-  const addItems = () => (type === 'qemu' ? [
+  const addItems = vm ? [
     { label: 'Festplatte', icon: 'disk', onClick: addQemuDisk },
-    { label: 'Netzwerkkarte', icon: 'network', onClick: addQemuNet },
+    { label: 'Netzwerkkarte', icon: 'network', onClick: () => nicDialog() },
     { label: 'CD/DVD-Laufwerk', icon: 'disc', onClick: addCdrom },
-    { label: 'Cloud-Init-Laufwerk', icon: 'cloud', onClick: () => addCloudInitDrive(inst, usedKeys()).then((ok) => ok && load()) },
+    { label: 'Cloud-Init-Laufwerk', icon: 'cloud', onClick: async () => { if (await addCloudInitDrive(inst, (k) => entries.has(k))) await load(); } },
     { label: 'Serielle Schnittstelle', icon: 'terminal', onClick: addSerial },
   ] : [
     { label: 'Mountpoint', icon: 'disk', onClick: addLxcMount },
-    { label: 'Netzwerkkarte', icon: 'network', onClick: addLxcNet },
-  ]);
+    { label: 'Netzwerkkarte', icon: 'network', onClick: () => nicDialog() },
+  ];
 
   mount(el, alertHost, card({
     title: 'Ressourcen',
-    subtitle: type === 'qemu' ? 'Virtuelle Hardware der VM' : 'Ressourcen und Volumes des Containers',
-    actions: [
-      btn('Aktualisieren', { iconOnly: true, icon: 'refresh', size: 'sm', onClick: () => load() }),
-      menuButton('Hinzufügen', addItems, { icon: 'plus', kind: 'primary', size: 'sm' }),
-    ],
+    subtitle: vm ? 'Virtuelle Hardware der VM' : 'Ressourcen und Volumes des Containers',
+    actions: [refreshBtn(load), menuButton('Hinzufügen', addItems, { icon: 'plus', kind: 'primary', size: 'sm' })],
     body: table.el, flush: true,
   }));
-  await load().catch((e) => table.setError(e));
-  return { onConfig: () => load().catch(() => {}) };
+  await load();
+  return { onConfig: load };
 }
 
-export async function addCloudInitDrive(inst, used) {
-  const usedKeys = used || new Set(Object.keys(inst.config));
-  const key = ['ide2', 'ide0', 'ide1', 'ide3', 'sata0', 'sata1', 'sata2', 'sata3', 'sata4', 'sata5'].find((k) => !usedKeys.has(k));
-  if (!key) { toastError(new Error('Kein freier IDE/SATA-Steckplatz')); return false; }
-  const r = await formDialog({
-    title: 'Cloud-Init-Laufwerk hinzufügen', icon: 'cloud',
+/** First free slot for a CD drive, `preferred` ones first. */
+function freeDrive(used, preferred) {
+  const key = [...preferred, ...Array.from({ length: BUS_MAX.sata }, (_x, i) => `sata${i}`)].find((k) => !used(k));
+  if (!key) throw new Error('Kein freier IDE/SATA-Steckplatz');
+  return key;
+}
+
+async function addCloudInitDrive(inst, used) {
+  const key = freeDrive(used, ['ide2', 'ide0', 'ide1', 'ide3']);
+  const ok = await formDialog({
+    title: 'Cloud-Init-Laufwerk hinzufügen', icon: 'cloud', submitText: 'Hinzufügen', done: 'Cloud-Init-Laufwerk hinzugefügt',
     intro: 'Cloud-Init konfiguriert Benutzer, SSH-Schlüssel und Netzwerk beim Start. Das Gastsystem muss cloud-init installiert haben (z. B. offizielle Cloud-Images).',
     fields: [{ name: 'storage', label: 'Speicher', type: 'select', options: () => storageOptions(inst.node, 'images'), required: true }],
-    submitText: 'Hinzufügen',
-    onSubmit: async (v) => {
-      const res = await api.post(`${inst.base}/config`, { [key]: `${v.storage}:cloudinit` });
-      await applyResult(res, 'Cloud-Init-Laufwerk erstellen');
-    },
+    onSubmit: (v) => run(api.post(`${inst.base}/config`, { [key]: `${v.storage}:cloudinit` }), 'Cloud-Init-Laufwerk erstellen'),
   });
-  if (r) { toastOk('Cloud-Init-Laufwerk hinzugefügt'); await inst.refresh(); return true; }
-  return false;
+  if (ok) await inst.refresh();
+  return ok;
 }
 
 /* ------------------------------------------------------------------------
    Cloud-Init tab
    ------------------------------------------------------------------------ */
-export async function cloudInitTab(el, inst) {
+export function cloudInitTab(el, inst) {
   const { base } = inst;
 
   const render = () => {
     const c = inst.config;
-    const ciKey = Object.keys(c).find((k) => DISK_RE.test(k) && String(c[k]).includes('cloudinit'));
-    if (!ciKey) {
+    const drive = Object.keys(c).find((k) => DISK_RE.test(k) && isCloudInit(c[k]));
+    if (!drive) {
       mount(el, card({
         body: emptyState({
           icon: 'cloud', title: 'Kein Cloud-Init-Laufwerk',
           text: 'Mit Cloud-Init werden Benutzer, Passwort, SSH-Schlüssel und Netzwerk automatisch beim Start der VM konfiguriert. Voraussetzung ist ein Gastsystem mit installiertem cloud-init.',
-          action: btn('Cloud-Init-Laufwerk hinzufügen', { kind: 'primary', icon: 'plus', onClick: async () => { if (await addCloudInitDrive(inst)) render(); } }),
+          action: btn('Cloud-Init-Laufwerk hinzufügen', { kind: 'primary', icon: 'plus', onClick: async () => { if (await addCloudInitDrive(inst, (k) => k in c)) render(); } }),
         }),
       }));
       return;
     }
-    const nets = Object.keys(c).filter((k) => /^net\d+$/.test(k)).sort((a, b) => Number(a.slice(3)) - Number(b.slice(3)));
-    const fields = [
+    const nets = Object.keys(c).filter((k) => /^net\d+$/.test(k)).sort(byNumber);
+    const suffix = (net) => `_${net.slice(3)}`;
+    const form = createForm([
       { type: 'section', label: 'Zugang' },
-      { name: 'ciuser', label: 'Benutzername', optional: true, value: c.ciuser || '', placeholder: 'Standard des Images (z. B. debian, ubuntu)', half: true },
+      { name: 'ciuser', label: 'Benutzername', optional: true, placeholder: 'Standard des Images (z. B. debian, ubuntu)', half: true },
       { name: 'cipassword', label: 'Passwort', type: 'password', optional: true, placeholder: c.cipassword ? 'gesetzt – leer lassen zum Beibehalten' : 'kein Passwort', half: true },
       {
-        name: 'sshkeys', label: 'Öffentliche SSH-Schlüssel', type: 'custom', value: decodeSshKeys(c.sshkeys),
+        name: 'sshkeys', label: 'Öffentliche SSH-Schlüssel', type: 'custom',
         render: (_f, init) => sshKeysControl(init),
         validate: (v) => { const bad = parseSshKeys(v).find((l) => !validSshKey(l)); return bad ? `Ungültiger Schlüssel: ${bad.slice(0, 40)} …` : null; },
       },
-      { name: 'ciupgrade', type: 'checkbox', label: 'Paket-Updates beim ersten Start installieren', value: c.ciupgrade !== '0' },
+      { name: 'ciupgrade', type: 'checkbox', label: 'Paket-Updates beim ersten Start installieren' },
       { type: 'section', label: 'Netzwerk' },
-    ];
-    for (const net of nets) {
-      const n = net.slice(3);
-      const ipc = parsePropString(c[`ipconfig${n}`] || '');
-      const nic = parseQemuNet(c[net]);
-      fields.push({ type: 'info', content: h('div', { class: 'strong' }, `${net} · ${nic.bridge || ''}${nic.tag ? ` · VLAN ${nic.tag}` : ''}`) });
-      fields.push({ name: `v4_${n}`, label: 'IPv4', type: 'segmented', options: [['dhcp', 'DHCP'], ['static', 'Statisch'], ['none', 'Keine']], value: ipc.ip === 'dhcp' ? 'dhcp' : ipc.ip ? 'static' : 'none', half: true });
-      fields.push({ name: `v6_${n}`, label: 'IPv6', type: 'segmented', options: [['none', 'Keine'], ['auto', 'SLAAC'], ['dhcp', 'DHCPv6'], ['static', 'Statisch']], value: ipc.ip6 === 'auto' ? 'auto' : ipc.ip6 === 'dhcp' ? 'dhcp' : ipc.ip6 ? 'static' : 'none', half: true });
-      fields.push({ name: `ip_${n}`, label: 'IPv4-Adresse (CIDR)', placeholder: '192.168.1.10/24', value: ipc.ip && ipc.ip !== 'dhcp' ? ipc.ip : '', half: true, required: true, showIf: (v) => v[`v4_${n}`] === 'static', validate: (v) => (isCidr4(v) ? null : 'Format: 192.168.1.10/24') });
-      fields.push({ name: `gw_${n}`, label: 'IPv4-Gateway', placeholder: '192.168.1.1', value: ipc.gw || '', half: true, optional: true, showIf: (v) => v[`v4_${n}`] === 'static', validate: (v) => (isIp4(v) ? null : 'Ungültige IPv4-Adresse') });
-      fields.push({ name: `ip6_${n}`, label: 'IPv6-Adresse (CIDR)', placeholder: '2001:db8::10/64', value: ipc.ip6 && !['auto', 'dhcp'].includes(ipc.ip6) ? ipc.ip6 : '', half: true, required: true, showIf: (v) => v[`v6_${n}`] === 'static', validate: (v) => (isCidr6(v) ? null : 'Format: 2001:db8::10/64') });
-      fields.push({ name: `gw6_${n}`, label: 'IPv6-Gateway', value: ipc.gw6 || '', half: true, optional: true, showIf: (v) => v[`v6_${n}`] === 'static', validate: (v) => (isIp6(v) ? null : 'Ungültige IPv6-Adresse') });
-    }
-    if (!nets.length) fields.push({ type: 'info', content: h('div', { class: 'muted' }, 'Die VM hat keine Netzwerkkarte.') });
-    fields.push(
-      { name: 'nameserver', label: 'DNS-Server', optional: true, value: c.nameserver || '', placeholder: 'vom Host übernehmen', half: true },
-      { name: 'searchdomain', label: 'Suchdomäne', optional: true, value: c.searchdomain || '', placeholder: 'vom Host übernehmen', half: true },
-    );
-    if (c.cicustom) fields.push({ type: 'info', content: alertBox('info', `Benutzerdefinierte Cloud-Init-Dateien aktiv: ${c.cicustom}`) });
-
-    const form = createForm(fields);
+      ...nets.flatMap((net) => {
+        const nic = parseQemuNet(c[net]);
+        const f = ipFields(parsePropString(c[`ipconfig${net.slice(3)}`]), suffix(net));
+        return [
+          { type: 'info', content: h('div', { class: 'strong' }, `${net} · ${nic.bridge || ''}${nic.tag ? ` · VLAN ${nic.tag}` : ''}`) },
+          { ...f.v4, half: true }, { ...f.v6, half: true }, f.ip, f.gw, f.ip6, f.gw6,
+        ];
+      }),
+      nets.length ? null : { type: 'info', content: h('div', { class: 'muted' }, 'Die VM hat keine Netzwerkkarte.') },
+      { name: 'nameserver', label: 'DNS-Server', optional: true, placeholder: 'vom Host übernehmen', half: true },
+      { name: 'searchdomain', label: 'Suchdomäne', optional: true, placeholder: 'vom Host übernehmen', half: true },
+      c.cicustom ? { type: 'info', content: alertBox('info', `Benutzerdefinierte Cloud-Init-Dateien aktiv: ${c.cicustom}`) } : null,
+    ], { ciuser: c.ciuser, sshkeys: decodeSshKeys(c.sshkeys), ciupgrade: !off(c.ciupgrade), nameserver: c.nameserver, searchdomain: c.searchdomain });
     const errBox = h('div', { class: 'hidden mb-alert' });
 
     const save = async () => {
       errBox.classList.add('hidden');
       if (!form.validate()) return;
       const v = form.getValues();
-      const p = {};
-      const del = [];
-      const setOrDel = (k, val) => { if (val !== undefined && val !== '') p[k] = val; else if (c[k] !== undefined) del.push(k); };
-      setOrDel('ciuser', v.ciuser);
-      if (v.cipassword) p.cipassword = v.cipassword;
-      if (v.sshkeys && parseSshKeys(v.sshkeys).length) p.sshkeys = encodeSshKeys(v.sshkeys); else if (c.sshkeys !== undefined) del.push('sshkeys');
-      p.ciupgrade = v.ciupgrade ? 1 : 0;
-      for (const net of nets) {
-        const n = net.slice(3);
-        const o = {};
-        if (v[`v4_${n}`] === 'dhcp') o.ip = 'dhcp';
-        if (v[`v4_${n}`] === 'static') { o.ip = v[`ip_${n}`]; if (v[`gw_${n}`]) o.gw = v[`gw_${n}`]; }
-        if (v[`v6_${n}`] === 'auto' || v[`v6_${n}`] === 'dhcp') o.ip6 = v[`v6_${n}`];
-        if (v[`v6_${n}`] === 'static') { o.ip6 = v[`ip6_${n}`]; if (v[`gw6_${n}`]) o.gw6 = v[`gw6_${n}`]; }
-        setOrDel(`ipconfig${n}`, Object.keys(o).length ? buildPropString(o) : '');
-      }
-      setOrDel('nameserver', v.nameserver);
-      setOrDel('searchdomain', v.searchdomain);
-      if (del.length) p.delete = del.join(',');
       try {
-        await api.put(`${base}/config`, p);
+        await api.put(`${base}/config`, {
+          ...updateParams({
+            ciuser: v.ciuser, nameserver: v.nameserver, searchdomain: v.searchdomain, ciupgrade: v.ciupgrade,
+            sshkeys: parseSshKeys(v.sshkeys).length ? encodeSshKeys(v.sshkeys) : '',
+            ...Object.fromEntries(nets.map((net) => [`ipconfig${net.slice(3)}`, buildPropString(ipConfig(v, suffix(net)))])),
+          }, c),
+          cipassword: v.cipassword || undefined, // stays unchanged when left empty
+        });
         await inst.refresh();
-        toastOk('Cloud-Init gespeichert', inst.status.status === 'running' ? 'Die Änderungen werden beim nächsten Neustart übernommen.' : 'Die Änderungen werden beim nächsten Start übernommen.');
+        toastOk('Cloud-Init gespeichert', `Die Änderungen werden beim nächsten ${inst.status.status === 'running' ? 'Neustart' : 'Start'} übernommen.`);
         render();
       } catch (e) {
-        if (e.errors) form.setErrors(e.errors);
-        errBox.replaceChildren(alertBox('danger', errorText(e)));
+        form.setErrors(e.errors);
+        mount(errBox, alertBox('danger', errorText(e)));
         errBox.classList.remove('hidden');
-        throw Object.assign(e, { cancelled: true });
       }
     };
 
     mount(el, card({
       title: 'Cloud-Init',
-      subtitle: `Laufwerk ${ciKey} · ${parsePropString(c[ciKey], 'file').file}`,
+      subtitle: `Laufwerk ${drive} · ${parsePropString(c[drive], 'file').file}`,
       actions: [
         btn('Benutzerdaten anzeigen', {
           size: 'sm', icon: 'file',
-          onClick: async () => {
-            const data = await api.get(`${base}/cloudinit/dump`, { type: 'user' });
-            infoDialog({ title: 'Cloud-Init Benutzerdaten', size: 'lg', body: h('pre', { class: 'code-block' }, data) });
-          },
+          onClick: async () => infoDialog({ title: 'Cloud-Init Benutzerdaten', size: 'lg', body: h('pre', { class: 'code-block' }, await api.get(`${base}/cloudinit/dump`, { type: 'user' })) }),
         }),
         btn('Image neu generieren', { size: 'sm', icon: 'refresh', onClick: async () => { await api.put(`${base}/cloudinit`); toastOk('Cloud-Init-Image neu generiert'); } }),
       ],
@@ -807,5 +587,4 @@ export async function cloudInitTab(el, inst) {
     }));
   };
   render();
-  return { onConfig: () => {} };
 }

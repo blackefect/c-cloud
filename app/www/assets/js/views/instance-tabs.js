@@ -1,13 +1,12 @@
 // Instance tabs: snapshots, backups, options
 
-import { h, mount, btn, card, createTable, menuButton, formDialog, confirmDialog, toastOk, toast, alertBox, badge, icon, emptyState, switchToggle } from '../ui.js';
+import {
+  h, mount, btn, card, cell2, createTable, faint, moreMenu, refreshBtn, formDialog, confirmAction, confirmDialog, toastOk, toast, alertBox, badge, icon, emptyState, switchToggle, tagBadges,
+} from '../ui.js';
 import { api } from '../api.js';
-import { trackTask, resources } from '../store.js';
-import { fmtBytes, fmtDate, fmtRelative, parsePropString, buildPropString, splitTags, OS_TYPES, osLabel, volName, guestName } from '../util.js';
-import { storageList, storageOptions } from './common.js';
-import { guestBase } from './guest-actions.js';
-
-const enc = encodeURIComponent;
+import { connectionOfNode, resources, trackTask } from '../store.js';
+import { buildPropString, enc, fmtBytes, fmtDate, fmtRelative, groupBy, guestName, guestUrl, OS_TYPES, osLabel, parsePropString, sortBy, splitTags, volName } from '../util.js';
+import { nextId, removeVolume, storageList, storageOptions } from './common.js';
 
 /* ------------------------------------------------------------------------
    Snapshots
@@ -16,51 +15,35 @@ export async function snapshotsTab(el, inst) {
   const { type, base } = inst;
   const table = createTable({
     rowKey: (r) => r.name,
-    footer: true,
     empty: () => emptyState({ icon: 'camera', title: 'Keine Snapshots', text: 'Snapshots halten den Zustand der Instanz fest. Sie können jederzeit dorthin zurückkehren.', action: btn('Snapshot erstellen', { kind: 'primary', icon: 'camera', onClick: create }) }),
     columns: [
       {
         key: 'name', title: 'Name',
         render: (r) => h('div', { class: 'cell-flex', style: { paddingLeft: `${r.depth * 20}px` } },
-          r.depth ? h('span', { class: 'faint' }, '└') : null,
+          r.depth ? faint('└') : null,
           h('span', { class: 'cell-icon' }, icon('camera', 14)),
-          h('div', null, h('div', { class: 'cell-main' }, r.name), r.parent ? h('div', { class: 'cell-sub' }, `Basis: ${r.parent}`) : null)),
+          cell2(r.name, r.parent && `Basis: ${r.parent}`)),
       },
       { key: 'snaptime', title: 'Erstellt', render: (r) => (r.snaptime ? h('span', { title: fmtDate(r.snaptime) }, fmtRelative(r.snaptime)) : '–') },
-      type === 'qemu' ? { key: 'vmstate', title: 'RAM', render: (r) => (r.vmstate ? badge('mit RAM', 'primary') : h('span', { class: 'faint' }, 'nein')) } : null,
-      { key: 'description', title: 'Beschreibung', render: (r) => (r.description ? h('span', { class: 'notes' }, String(r.description).trim()) : h('span', { class: 'faint' }, '–')) },
-      {
-        key: 'actions', title: '', className: 'col-actions',
-        render: (r) => h('div', { class: 'row-actions' },
-          btn('Zurücksetzen', { size: 'sm', icon: 'restart', onClick: () => rollback(r) }),
-          menuButton('Weitere', [
-            { label: 'Beschreibung bearbeiten', icon: 'edit', onClick: () => editDesc(r) },
-            'sep',
-            { label: 'Löschen', icon: 'trash', danger: true, onClick: () => remove(r) },
-          ], { iconOnly: true, icon: 'more', size: 'sm', kind: 'ghost' })),
-      },
-    ].filter(Boolean),
+      type === 'qemu' ? { key: 'vmstate', title: 'RAM', render: (r) => (r.vmstate ? badge('mit RAM', 'primary') : faint('nein')) } : null,
+      { key: 'description', title: 'Beschreibung', render: (r) => (r.description ? h('span', { class: 'notes' }, r.description.trim()) : faint()) },
+    ],
+    rowActions: (r) => [
+      btn('Zurücksetzen', { size: 'sm', icon: 'restart', onClick: () => rollback(r) }),
+      moreMenu([
+        { label: 'Beschreibung bearbeiten', icon: 'edit', onClick: () => editDesc(r) },
+        'sep',
+        { label: 'Löschen', icon: 'trash', danger: true, onClick: () => remove(r) },
+      ], 'Weitere'),
+    ],
   });
 
-  async function load() {
-    const list = (await api.get(`${base}/snapshot`)) || [];
-    const snaps = list.filter((s) => s.name !== 'current');
-    const byParent = new Map();
-    for (const s of snaps) {
-      const p = s.parent && snaps.some((x) => x.name === s.parent) ? s.parent : '';
-      if (!byParent.has(p)) byParent.set(p, []);
-      byParent.get(p).push(s);
-    }
-    const out = [];
-    const walk = (p, depth) => {
-      for (const s of (byParent.get(p) || []).sort((a, b) => (a.snaptime || 0) - (b.snaptime || 0))) {
-        out.push({ ...s, depth });
-        walk(s.name, depth + 1);
-      }
-    };
-    walk('', 0);
-    table.setRows(out);
-  }
+  const load = () => table.load(async () => {
+    const snaps = ((await api.get(`${base}/snapshot`)) || []).filter((s) => s.name !== 'current');
+    const byParent = groupBy(sortBy(snaps, (s) => s.snaptime || 0), (s) => (snaps.some((x) => x.name === s.parent) ? s.parent : ''));
+    const tree = (parent, depth) => (byParent.get(parent) || []).flatMap((s) => [{ ...s, depth }, ...tree(s.name, depth + 1)]);
+    return tree('', 0);
+  });
 
   async function create() {
     const running = inst.status.status === 'running';
@@ -70,392 +53,323 @@ export async function snapshotsTab(el, inst) {
         { name: 'snapname', label: 'Name', required: true, value: `snap-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`, pattern: /^[a-zA-Z][a-zA-Z0-9_-]{1,39}$/, patternMsg: 'Beginnt mit einem Buchstaben, 2–40 Zeichen: Buchstaben, Ziffern, _ und -' },
         { name: 'description', label: 'Beschreibung', type: 'textarea', optional: true, rows: 3 },
         type === 'qemu' && running ? { name: 'vmstate', type: 'checkbox', label: 'Arbeitsspeicher (RAM) einbeziehen', value: false, help: 'Ermöglicht die Rückkehr in den laufenden Zustand, benötigt aber mehr Zeit und Speicherplatz.' } : null,
-      ].filter(Boolean),
-      onSubmit: (v) => api.post(`${base}/snapshot`, { snapname: v.snapname, description: v.description || undefined, vmstate: v.vmstate ? 1 : undefined }),
+      ],
+      onSubmit: (v) => api.post(`${base}/snapshot`, { snapname: v.snapname, description: v.description || undefined, vmstate: v.vmstate || undefined }),
     });
-    if (r) { await trackTask(r, { title: 'Snapshot erstellen' }).catch(() => {}); load(); }
+    if (r) { await trackTask(r, { title: 'Snapshot erstellen' }); load(); }
   }
 
   async function rollback(s) {
-    const ok = await confirmDialog({
-      title: `Auf „${s.name}“ zurücksetzen?`, danger: true, confirmText: 'Zurücksetzen',
+    if (!await confirmAction({
+      title: `Auf „${s.name}“ zurücksetzen?`, confirmText: 'Zurücksetzen',
       message: 'Die Instanz wird auf den Zustand dieses Snapshots zurückgesetzt. Alle Änderungen seit dem Snapshot gehen verloren. Eine laufende Instanz wird dabei gestoppt.',
-    });
-    if (!ok) return;
-    const upid = await api.post(`${base}/snapshot/${enc(s.name)}/rollback`);
-    await trackTask(upid, { title: `Rollback auf ${s.name}` }).catch(() => {});
+    }, async () => trackTask(await api.post(`${base}/snapshot/${enc(s.name)}/rollback`), { title: `Rollback auf ${s.name}` }))) return;
     await inst.refresh().catch(() => {});
     load();
   }
 
   async function editDesc(s) {
-    const r = await formDialog({
-      title: `Snapshot „${s.name}“`,
-      fields: [{ name: 'description', label: 'Beschreibung', type: 'textarea', rows: 4, value: s.description || '' }],
-      onSubmit: (v) => api.put(`${base}/snapshot/${enc(s.name)}/config`, { description: v.description }),
-    });
-    if (r) { toastOk('Beschreibung gespeichert'); load(); }
+    if (await formDialog({
+      title: `Snapshot „${s.name}“`, done: 'Beschreibung gespeichert',
+      fields: [{ name: 'description', label: 'Beschreibung', type: 'textarea', rows: 4, value: s.description }],
+      onSubmit: (v) => api.put(`${base}/snapshot/${enc(s.name)}/config`, v),
+    })) load();
   }
 
   async function remove(s) {
-    const ok = await confirmDialog({ title: `Snapshot „${s.name}“ löschen?`, message: 'Der Snapshot wird dauerhaft entfernt. Der aktuelle Zustand der Instanz bleibt unverändert.', confirmText: 'Löschen', danger: true });
-    if (!ok) return;
-    const upid = await api.del(`${base}/snapshot/${enc(s.name)}`);
-    await trackTask(upid, { title: `Snapshot ${s.name} löschen` }).catch(() => {});
-    load();
+    if (await confirmAction({ title: `Snapshot „${s.name}“ löschen?`, message: 'Der Snapshot wird dauerhaft entfernt. Der aktuelle Zustand der Instanz bleibt unverändert.' },
+      async () => trackTask(await api.del(`${base}/snapshot/${enc(s.name)}`), { title: `Snapshot ${s.name} löschen` }))) load();
   }
 
   mount(el, card({
     title: 'Snapshots',
     subtitle: 'Zeitpunkte, zu denen die Instanz zurückgesetzt werden kann',
-    actions: [btn('Aktualisieren', { iconOnly: true, icon: 'refresh', size: 'sm', onClick: load }), btn('Snapshot erstellen', { kind: 'primary', icon: 'camera', size: 'sm', onClick: create })],
+    actions: [refreshBtn(load), btn('Snapshot erstellen', { kind: 'primary', icon: 'camera', size: 'sm', onClick: create })],
     body: table.el, flush: true,
   }));
-  await load().catch((e) => table.setError(e));
-  return {};
+  await load();
 }
 
 /* ------------------------------------------------------------------------
    Backups
    ------------------------------------------------------------------------ */
-export async function backupNow(g, { node } = {}) {
-  const n = node || g.node;
-  const r = await formDialog({
-    title: `${guestName(g)} jetzt sichern`, icon: 'archive', submitText: 'Backup starten',
-    fields: [
-      { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: true, options: () => storageOptions(n, 'backup') },
-      { name: 'mode', label: 'Modus', type: 'select', value: 'snapshot', options: [['snapshot', 'Snapshot (ohne Unterbrechung)'], ['suspend', 'Suspend (kurze Pause)'], ['stop', 'Stop (Instanz wird gestoppt)']], half: true },
-      { name: 'compress', label: 'Komprimierung', type: 'select', value: 'zstd', options: [['zstd', 'ZSTD (schnell & gut)'], ['gzip', 'GZIP'], ['lzo', 'LZO'], ['0', 'Keine']], half: true, help: 'Wird bei Proxmox Backup Server ignoriert.' },
-      { name: 'notes', label: 'Notiz', value: '{{guestname}}', optional: true, help: 'Platzhalter: {{guestname}}, {{node}}, {{vmid}}, {{cluster}}' },
-      { name: 'protected', type: 'checkbox', label: 'Backup schützen (wird nicht automatisch bereinigt)', value: false },
-    ],
-    onSubmit: (v) => api.post(`/nodes/${enc(n)}/vzdump`, {
-      vmid: g.vmid, storage: v.storage, mode: v.mode, compress: v.compress, 'notes-template': v.notes || undefined,
-      protected: v.protected ? 1 : undefined, remove: 0,
-    }),
-  });
-  if (r) {
-    toast({ kind: 'info', title: 'Backup gestartet', text: 'Der Fortschritt wird unter „Aufgaben“ angezeigt.' });
-    return trackTask(r, { title: `Backup ${guestName(g)}` }).catch(() => null);
-  }
-  return null;
-}
+export const BACKUP_MODES = [['snapshot', 'Snapshot (ohne Unterbrechung)'], ['suspend', 'Suspend (kurze Pause)'], ['stop', 'Stop (Instanz wird gestoppt)']];
+export const COMPRESSION = [['zstd', 'ZSTD (schnell & gut)'], ['gzip', 'GZIP'], ['lzo', 'LZO'], ['0', 'Keine']];
 
-export async function restoreBackup(b, { targetVmid, node, existing, source, checkSource } = {}) {
-  const isLxc = b.subtype === 'lxc' || /vzdump-lxc|pbs-ct|\/ct\//.test(`${b.volid} ${b.format}`);
-  const n = node;
-  const overwrite = !!existing;
-  const nextid = overwrite ? targetVmid : await api.get('/cluster/nextid', { node: n });
+/** Fields of the dialogs for a manual backup; `extra` is for the storage field. */
+export const backupFields = (extra) => [
+  { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: true, ...extra },
+  { name: 'mode', label: 'Modus', type: 'select', options: BACKUP_MODES, half: true },
+  { name: 'compress', label: 'Komprimierung', type: 'select', options: COMPRESSION, half: true, help: 'Wird bei Proxmox Backup Server ignoriert.' },
+  { name: 'notes', label: 'Notiz', value: '{{guestname}}', optional: true, help: 'Platzhalter: {{guestname}}, {{node}}, {{vmid}}, {{cluster}}' },
+  { name: 'protected', type: 'checkbox', label: 'Backup schützen (wird nicht automatisch bereinigt)' },
+];
+export const startBackup = (node, guests, v) => api.post(`/nodes/${enc(node)}/vzdump`, {
+  vmid: guests.map((g) => g.vmid).join(','), storage: v.storage, mode: v.mode, compress: v.compress, 'notes-template': v.notes || undefined, protected: v.protected || undefined, remove: 0,
+});
+export const backupStarted = () => toast({ kind: 'info', title: 'Backup gestartet', text: 'Der Fortschritt wird unter „Aufgaben“ angezeigt.' });
+
+const isCt = (b) => b.subtype === 'lxc' || /vzdump-lxc|pbs-ct|\/ct\//.test(`${b.volid} ${b.format}`);
+const volUrl = (b) => `/nodes/${enc(b.node)}/storage/${enc(b.storage)}/content/${enc(b.volid)}`;
+
+/** Restores a backup on `node`: as new instance or – with `existing` – over the guest it was made of. */
+export async function restoreBackup(b, { node = b.node, existing, source, checkSource } = {}) {
+  const lxc = isCt(b);
   const r = await formDialog({
-    title: overwrite ? 'Backup wiederherstellen' : 'Als neue Instanz wiederherstellen',
-    icon: 'archive', danger: overwrite, submitText: overwrite ? 'Überschreiben & wiederherstellen' : 'Wiederherstellen',
-    intro: overwrite
-      ? alertBox('warning', `Die bestehende Instanz ${targetVmid} wird vollständig durch den Stand vom ${fmtDate(b.ctime)} ersetzt. Alle aktuellen Daten gehen verloren.`)
+    title: existing ? 'Backup wiederherstellen' : 'Als neue Instanz wiederherstellen',
+    icon: 'archive', danger: existing, submitText: existing ? 'Überschreiben & wiederherstellen' : 'Wiederherstellen',
+    intro: existing
+      ? alertBox('warning', `Die bestehende Instanz ${b.vmid} wird vollständig durch den Stand vom ${fmtDate(b.ctime)} ersetzt. Alle aktuellen Daten gehen verloren.`)
       : source || `Backup vom ${fmtDate(b.ctime)} (${volName(b.volid)})`,
     fields: [
-      { name: 'vmid', label: 'ID der Instanz', type: 'number', required: true, min: 100, value: nextid, readonly: overwrite, half: true },
-      { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: !!source, empty: source ? 'Ziel-Speicher wählen' : 'Wie im Backup', options: () => storageOptions(n, isLxc ? 'rootdir' : 'images'), half: true },
-      { name: 'unique', type: 'checkbox', label: 'Eindeutige Merkmale neu erzeugen (MAC-Adressen)', value: !overwrite },
-      { name: 'start', type: 'checkbox', label: 'Nach der Wiederherstellung starten', value: false },
-      overwrite ? { name: 'confirm', type: 'checkbox', label: 'Ich habe verstanden, dass die bestehende Instanz überschrieben wird', value: false, validate: (v) => (v ? null : 'Bitte bestätigen'), required: true } : null,
-    ].filter(Boolean),
+      { name: 'vmid', label: 'ID der Instanz', type: 'number', required: true, min: 100, value: existing ? b.vmid : await nextId(node), readonly: existing, half: true },
+      { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: !!source, empty: source ? 'Ziel-Speicher wählen' : 'Wie im Backup', options: () => storageOptions(node, lxc ? 'rootdir' : 'images'), half: true },
+      { name: 'unique', type: 'checkbox', label: 'Eindeutige Merkmale neu erzeugen (MAC-Adressen)', value: !existing },
+      { name: 'start', type: 'checkbox', label: 'Nach der Wiederherstellung starten' },
+      existing ? { name: 'confirm', type: 'checkbox', label: 'Ich habe verstanden, dass die bestehende Instanz überschrieben wird', validate: (v) => (v ? null : 'Bitte bestätigen') } : null,
+    ],
     onSubmit: async (v) => {
       if (checkSource) {
-        await api.get('/cluster/nextid', { node: n, vmid: v.vmid });
+        await api.get('/cluster/nextid', { node, vmid: v.vmid });
         await checkSource();
       }
-      if (overwrite && !v.confirm) throw new Error('Bitte bestätigen Sie das Überschreiben.');
-      const p = { vmid: v.vmid, storage: v.storage || undefined, unique: v.unique ? 1 : undefined, start: v.start ? 1 : undefined, force: overwrite ? 1 : undefined };
-      if (isLxc) return api.post(`/nodes/${enc(n)}/lxc`, { ...p, ostemplate: b.volid, restore: 1 });
-      return api.post(`/nodes/${enc(n)}/qemu`, { ...p, archive: b.volid });
+      const p = { vmid: v.vmid, storage: v.storage || undefined, unique: v.unique || undefined, start: v.start || undefined, force: existing || undefined };
+      return api.post(`/nodes/${enc(node)}/${lxc ? 'lxc' : 'qemu'}`, lxc ? { ...p, ostemplate: b.volid, restore: 1 } : { ...p, archive: b.volid });
     },
   });
-  if (r) {
-    toast({ kind: 'info', title: 'Wiederherstellung gestartet' });
-    return trackTask(r, { title: 'Backup wiederherstellen' }).catch(() => null);
-  }
-  return null;
-}
-
-export async function deleteBackup(b, node) {
-  if (b.protected) { toast({ kind: 'warning', title: 'Backup ist geschützt', text: 'Bitte zuerst den Schutz aufheben.' }); return false; }
-  const ok = await confirmDialog({ title: 'Backup löschen?', message: `Das Backup „${volName(b.volid)}“ vom ${fmtDate(b.ctime)} wird dauerhaft gelöscht.`, confirmText: 'Löschen', danger: true });
-  if (!ok) return false;
-  const r = await api.del(`/nodes/${enc(node)}/storage/${enc(b.storage)}/content/${enc(b.volid)}`);
-  if (typeof r === 'string' && r.startsWith('UPID:')) await trackTask(r, { quietSuccess: true });
-  toastOk('Backup gelöscht');
-  return true;
-}
-
-export async function toggleProtect(b, node) {
-  await api.put(`/nodes/${enc(node)}/storage/${enc(b.storage)}/content/${enc(b.volid)}`, { protected: b.protected ? 0 : 1 });
-  toastOk(b.protected ? 'Schutz aufgehoben' : 'Backup geschützt');
-}
-
-export async function editBackupNotes(b, node) {
-  return formDialog({
-    title: 'Backup-Notiz',
-    fields: [{ name: 'notes', label: 'Notiz', type: 'textarea', rows: 3, value: b.notes || '' }],
-    onSubmit: (v) => api.put(`/nodes/${enc(node)}/storage/${enc(b.storage)}/content/${enc(b.volid)}`, { notes: v.notes }),
-  });
+  if (!r) return;
+  toast({ kind: 'info', title: 'Wiederherstellung gestartet' });
+  await trackTask(r, { title: 'Backup wiederherstellen' });
 }
 
 export async function listBackups(node, vmid) {
   const storages = await storageList(node, 'backup');
   const all = await Promise.all(storages.map((s) => api.get(`/nodes/${enc(node)}/storage/${enc(s.storage)}/content`, vmid ? { content: 'backup', vmid } : { content: 'backup' })
-    .then((list) => (list || []).map((b) => ({ ...b, storage: s.storage, storageType: s.type, node })))
+    .then((list) => (list || []).map((b) => ({ ...b, storage: s.storage, shared: Number(s.shared), node })))
     .catch(() => [])));
-  return all.flat().sort((a, b) => (b.ctime || 0) - (a.ctime || 0));
+  return sortBy(all.flat(), (b) => -(b.ctime || 0));
 }
 
-export function backupColumns({ node, showGuest = false, onChange, existingVmid } = {}) {
-  const nodeOf = (b) => node || b.node;
-  return [
-    { key: 'ctime', title: 'Datum', sort: (b) => b.ctime, render: (b) => h('div', null, h('div', { class: 'cell-main' }, fmtDate(b.ctime)), h('div', { class: 'cell-sub' }, fmtRelative(b.ctime))) },
-    showGuest ? {
-      key: 'vmid', title: 'Instanz', sort: (b) => Number(b.vmid), search: (b) => `${b.vmid} ${guestLabel(b)}`,
-      render: (b) => {
-        const g = resources.data ? resources.guest(b.vmid, undefined, { node: nodeOf(b) }) : null;
-        return h('div', null, g ? h('a', { class: 'cell-main', href: `#/instance/${enc(g.node)}/${g.type}/${g.vmid}/backups` }, guestName(g)) : h('span', { class: 'cell-main' }, guestLabel(b)),
-          h('div', { class: 'cell-sub' }, `${isCt(b) ? 'Container' : 'VM'} ${b.vmid}${g ? '' : ' · gelöscht'}`));
-      },
-    } : null,
-    { key: 'storage', title: 'Speicher', sort: true },
-    { key: 'size', title: 'Größe', align: 'right', sort: (b) => b.size, render: (b) => fmtBytes(b.size) },
-    { key: 'notes', title: 'Notiz', render: (b) => (b.notes ? h('span', { class: 'ellipsis', style: { maxWidth: '260px', display: 'inline-block' }, title: b.notes }, b.notes) : h('span', { class: 'faint' }, '–')) },
-    {
-      key: 'flags', title: 'Status',
-      render: (b) => h('span', { class: 'tags' },
-        b.protected ? badge('geschützt', 'primary') : null,
-        b.verification ? badge(b.verification.state === 'ok' ? 'verifiziert' : 'Verifikation fehlgeschlagen', b.verification.state === 'ok' ? 'success' : 'danger') : null,
-        b.encrypted ? badge('verschlüsselt') : null),
-    },
-    {
-      key: 'actions', title: '', className: 'col-actions',
-      render: (b) => h('div', { class: 'row-actions' },
-        btn('Wiederherstellen', {
-          size: 'sm', icon: 'restart',
-          onClick: async () => {
-            const g = resources.data ? resources.guest(b.vmid, undefined, { node: nodeOf(b) }) : null;
-            const ex = existingVmid ? existingVmid === Number(b.vmid) : !!g;
-            const choice = ex && !existingVmid ? await restoreChoice() : (existingVmid ? 'overwrite' : 'new');
-            if (!choice) return;
-            await restoreBackup(b, { node: g && choice === 'overwrite' ? g.node : nodeOf(b), targetVmid: Number(b.vmid), existing: choice === 'overwrite' });
-            if (onChange) onChange();
-          },
-        }),
-        menuButton('Weitere', [
-          existingVmid ? { label: 'Als neue Instanz wiederherstellen', icon: 'copy', onClick: async () => { await restoreBackup(b, { node: nodeOf(b) }); if (onChange) onChange(); } } : null,
-          { label: 'Notiz bearbeiten', icon: 'edit', onClick: async () => { if (await editBackupNotes(b, nodeOf(b))) { toastOk('Notiz gespeichert'); if (onChange) onChange(); } } },
-          { label: b.protected ? 'Schutz aufheben' : 'Schützen', icon: b.protected ? 'unlock' : 'lock', onClick: async () => { await toggleProtect(b, nodeOf(b)); if (onChange) onChange(); } },
-          'sep',
-          { label: 'Löschen', icon: 'trash', danger: true, disabled: !!b.protected, onClick: async () => { if (await deleteBackup(b, nodeOf(b)) && onChange) onChange(); } },
-        ].filter(Boolean), { iconOnly: true, icon: 'more', size: 'sm', kind: 'ghost' })),
-    },
-  ].filter(Boolean);
-}
-
-function isCt(b) { return b.subtype === 'lxc' || /vzdump-lxc|pbs-ct|\/ct\//.test(`${b.volid} ${b.format}`); }
-function guestLabel(b) { return (b.notes && b.notes.split('\n')[0]) || `ID ${b.vmid}`; }
-
-function restoreChoice() {
-  return new Promise((resolve) => {
-    confirmDialog({
-      title: 'Wiederherstellung',
-      message: 'Die Instanz dieses Backups existiert noch. Soll sie überschrieben oder das Backup als neue Instanz wiederhergestellt werden?',
-      confirmText: 'Als neue Instanz', cancelText: 'Abbrechen',
-      checks: [{ name: 'overwrite', label: 'Stattdessen bestehende Instanz überschreiben', checked: false }],
-    }).then((r) => resolve(r ? (r.overwrite ? 'overwrite' : 'new') : null));
+/**
+ * Columns and row buttons for a list of backups. `guest` is the instance whose backups are shown;
+ * without it there is a column with the instance of each backup.
+ */
+export function backupTable({ guest, onChange }) {
+  // the instance of a backup may have moved to another host of the cluster
+  const guestOf = (b) => guest || resources.guest(b.vmid, { connection: connectionOfNode(b.node) });
+  const label = (b) => b.notes?.split('\n')[0] || `ID ${b.vmid}`;
+  const then = (fn) => async () => { if (await fn() !== false) onChange(); };
+  const restore = async (b) => {
+    const g = guestOf(b);
+    // over the instance: only where the backup is readable on its host
+    let existing = !!g && (g.node === b.node || !!b.shared);
+    if (existing && !guest) {
+      const choice = await confirmDialog({
+        title: 'Wiederherstellung',
+        message: 'Die Instanz dieses Backups existiert noch. Soll sie überschrieben oder das Backup als neue Instanz wiederhergestellt werden?',
+        confirmText: 'Weiter', checks: [{ name: 'overwrite', label: 'Bestehende Instanz überschreiben (sonst: als neue Instanz)', checked: false }],
+      });
+      if (!choice) return false;
+      existing = choice.overwrite;
+    }
+    return restoreBackup(b, existing ? { node: g.node, existing } : {});
+  };
+  const editNotes = (b) => formDialog({
+    title: 'Backup-Notiz', done: 'Notiz gespeichert',
+    fields: [{ name: 'notes', label: 'Notiz', type: 'textarea', rows: 3, value: b.notes }],
+    onSubmit: (v) => api.put(volUrl(b), v),
   });
+  const protect = async (b) => {
+    await api.put(volUrl(b), { protected: !b.protected });
+    toastOk(b.protected ? 'Schutz aufgehoben' : 'Backup geschützt');
+  };
+  const remove = async (b) => {
+    if (!await confirmDialog({ title: 'Backup löschen?', message: `Das Backup „${volName(b.volid)}“ vom ${fmtDate(b.ctime)} wird dauerhaft gelöscht.`, confirmText: 'Löschen', danger: true })) return false;
+    if (await removeVolume(b.node, b)) toastOk('Backup gelöscht');
+    return true;
+  };
+  return {
+    rowKey: (b) => b.volid, defaultSort: { key: 'ctime', dir: 'desc' },
+    columns: [
+      { key: 'ctime', title: 'Datum', sort: true, render: (b) => cell2(fmtDate(b.ctime), fmtRelative(b.ctime)) },
+      guest ? null : {
+        key: 'vmid', title: 'Instanz', sort: (b) => Number(b.vmid), search: (b) => `${b.vmid} ${label(b)}`,
+        render: (b) => {
+          const g = guestOf(b);
+          return cell2(g ? guestName(g) : label(b), `${isCt(b) ? 'Container' : 'VM'} ${b.vmid}${g ? '' : ' · gelöscht'}`, g && guestUrl(g, 'backups'));
+        },
+      },
+      { key: 'storage', title: 'Speicher', sort: true },
+      { key: 'size', title: 'Größe', align: 'right', sort: true, render: (b) => fmtBytes(b.size) },
+      { key: 'notes', title: 'Notiz', render: (b) => (b.notes ? h('span', { class: 'ellipsis', style: { maxWidth: '260px', display: 'inline-block' }, title: b.notes }, b.notes) : faint()) },
+      {
+        key: 'flags', title: 'Status',
+        render: (b) => h('span', { class: 'tags' },
+          b.protected ? badge('geschützt', 'primary') : null,
+          b.verification ? (b.verification.state === 'ok' ? badge('verifiziert', 'success') : badge('Verifikation fehlgeschlagen', 'danger')) : null,
+          b.encrypted ? badge('verschlüsselt') : null),
+      },
+    ],
+    rowActions: (b) => [
+      btn('Wiederherstellen', { size: 'sm', icon: 'restart', onClick: then(() => restore(b)) }),
+      moreMenu([
+        guest ? { label: 'Als neue Instanz wiederherstellen', icon: 'copy', onClick: then(() => restoreBackup(b)) } : null,
+        { label: 'Notiz bearbeiten', icon: 'edit', onClick: then(() => editNotes(b)) },
+        { label: b.protected ? 'Schutz aufheben' : 'Schützen', icon: b.protected ? 'unlock' : 'lock', onClick: then(() => protect(b)) },
+        'sep',
+        { label: 'Löschen', icon: 'trash', danger: true, disabled: b.protected, onClick: then(() => remove(b)) },
+      ], 'Weitere'),
+    ],
+  };
 }
 
 export async function backupsTab(el, inst) {
   const { node, vmid } = inst;
   const table = createTable({
-    rowKey: (b) => b.volid,
-    defaultSort: { key: 'ctime', dir: 'desc' },
-    columns: backupColumns({ node, onChange: () => load(), existingVmid: vmid }),
+    ...backupTable({ guest: inst.g(), onChange: () => load() }),
     empty: () => emptyState({ icon: 'archive', title: 'Noch keine Backups', text: 'Sichern Sie die Instanz jetzt oder richten Sie einen regelmäßigen Backup-Job ein.', action: btn('Jetzt sichern', { kind: 'primary', icon: 'archive', onClick: doBackup }) }),
   });
-  async function load() { table.setRows(await listBackups(node, vmid)); }
-  async function doBackup() { await backupNow(inst.g()); load(); }
+  const load = () => table.load(() => listBackups(node, vmid));
+  async function doBackup() {
+    const r = await formDialog({
+      title: `${guestName(inst.g())} jetzt sichern`, icon: 'archive', submitText: 'Backup starten',
+      fields: backupFields({ options: () => storageOptions(node, 'backup') }),
+      onSubmit: (v) => startBackup(node, [inst], v),
+    });
+    if (!r) return;
+    backupStarted();
+    await trackTask(r, { title: `Backup ${guestName(inst.g())}` });
+    load();
+  }
   mount(el, card({
     title: 'Backups',
     subtitle: 'Sicherungen dieser Instanz auf allen Backup-Speichern',
     actions: [
-      btn('Aktualisieren', { iconOnly: true, icon: 'refresh', size: 'sm', onClick: load }),
+      refreshBtn(load),
       btn('Backup-Jobs', { size: 'sm', icon: 'clock', href: '#/backups?tab=jobs' }),
       btn('Jetzt sichern', { kind: 'primary', icon: 'archive', size: 'sm', onClick: doBackup }),
     ],
     body: table.el, flush: true,
   }));
-  await load().catch((e) => table.setError(e));
-  return {};
+  await load();
 }
 
 /* ------------------------------------------------------------------------
    Options
    ------------------------------------------------------------------------ */
-export async function optionsTab(el, inst) {
+const NAME_RE = /^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
+
+export function optionsTab(el, inst) {
   const { type, base } = inst;
   const body = h('div');
 
-  const put = async (params, msg) => {
-    await api.put(`${base}/config`, params);
+  /** Changes one option (empty: deletes it). The page is drawn again by `inst.refresh()`. */
+  const put = async (key, value) => {
+    await api.put(`${base}/config`, value === '' || value === undefined ? { delete: key } : { [key]: value });
     await inst.refresh();
-    if (msg) toastOk(msg);
-    render();
   };
-  const setOrDelete = (key, val) => (val === '' || val === undefined || val === null ? { delete: key } : { [key]: val });
+  /** Dialog for the option `key`; `toValue` turns the form values into the value of the option. */
+  const edit = (key, title, fields, toValue = (v) => v[key], opts = {}) => btn('Bearbeiten', {
+    size: 'sm', icon: 'edit', onClick: () => formDialog({ title, fields: typeof fields === 'function' ? fields() : fields, onSubmit: (v) => put(key, toValue(v)), done: `${title} gespeichert`, ...opts }),
+  });
 
-  const textOption = (key, label, opts = {}) => async () => {
-    const r = await formDialog({
-      title: label,
-      fields: [{ name: 'v', label, type: opts.textarea ? 'textarea' : 'text', rows: 6, value: inst.config[key] || '', optional: !opts.required, required: opts.required, pattern: opts.pattern, patternMsg: opts.patternMsg, help: opts.help }],
-      onSubmit: (v) => put(setOrDelete(key, v.v), `${label} gespeichert`),
-    });
-    return r;
-  };
+  const editName = (key, label) => edit(key, label, [{ name: key, label, required: true, value: inst.config[key], pattern: NAME_RE, patternMsg: 'Nur Buchstaben, Ziffern, Punkt und Bindestrich (DNS-Name)' }]);
 
-  const editStartup = async () => {
-    const s = parsePropString(inst.config.startup || '');
-    await formDialog({
-      title: 'Start- und Stopp-Reihenfolge',
-      intro: 'Legt fest, in welcher Reihenfolge Instanzen mit „Autostart“ beim Hochfahren des Hosts gestartet werden.',
-      fields: [
-        { name: 'order', label: 'Reihenfolge', type: 'number', min: 0, optional: true, value: s.order || '', half: true, help: 'Kleinere Werte starten zuerst' },
-        { name: 'up', label: 'Verzögerung nach Start', type: 'number', min: 0, suffix: 's', optional: true, value: s.up || '', half: true },
-        { name: 'down', label: 'Timeout beim Herunterfahren', type: 'number', min: 0, suffix: 's', optional: true, value: s.down || '', half: true },
-      ],
-      onSubmit: (v) => {
-        const str = buildPropString({ order: v.order, up: v.up, down: v.down });
-        return put(setOrDelete('startup', str), 'Startreihenfolge gespeichert');
-      },
-    });
-  };
+  const editTags = () => edit('tags', 'Tags', [{
+    name: 'tags', label: 'Tags', optional: true, value: splitTags(inst.config.tags).join(', '), help: 'Mehrere Tags durch Komma trennen. Erlaubt: Buchstaben, Ziffern, - _ . +',
+    validate: (v) => (splitTags(v).every((t) => /^[a-z0-9_][a-z0-9_\-+.]*$/i.test(t)) ? null : 'Ungültiges Zeichen in einem Tag'),
+  }], (v) => splitTags(v.tags).join(';'));
 
-  const editTags = async () => {
-    await formDialog({
-      title: 'Tags',
-      fields: [{ name: 'tags', label: 'Tags', optional: true, value: splitTags(inst.config.tags).join(', '), help: 'Mehrere Tags durch Komma trennen. Erlaubt: Buchstaben, Ziffern, - _ . +', validate: (v) => (splitTags(v).every((t) => /^[a-z0-9_][a-z0-9_\-+.]*$/i.test(t)) ? null : 'Ungültiges Zeichen in einem Tag') }],
-      onSubmit: (v) => put(setOrDelete('tags', splitTags(v.tags).join(';')), 'Tags gespeichert'),
-    });
-  };
+  const editStartup = (s) => edit('startup', 'Start- und Stopp-Reihenfolge', [
+    { name: 'order', label: 'Reihenfolge', type: 'number', min: 0, optional: true, value: s.order, half: true, help: 'Kleinere Werte starten zuerst' },
+    { name: 'up', label: 'Verzögerung nach Start', type: 'number', min: 0, suffix: 's', optional: true, value: s.up, half: true },
+    { name: 'down', label: 'Timeout beim Herunterfahren', type: 'number', min: 0, suffix: 's', optional: true, value: s.down, half: true },
+  ], (v) => buildPropString(v), { intro: 'Legt fest, in welcher Reihenfolge Instanzen mit „Autostart“ beim Hochfahren des Hosts gestartet werden.' });
 
-  const editOsType = async () => {
-    await formDialog({
-      title: 'Betriebssystem-Typ',
-      fields: [{ name: 'ostype', label: 'Gastbetriebssystem', type: 'select', options: OS_TYPES, value: inst.config.ostype || 'other', help: 'Beeinflusst Optimierungen von QEMU für das Gastsystem.' }],
-      onSubmit: (v) => put({ ostype: v.ostype }, 'Betriebssystem-Typ gespeichert'),
-    });
-  };
+  const editOsType = () => edit('ostype', 'Betriebssystem-Typ', [{ name: 'ostype', label: 'Gastbetriebssystem', type: 'select', options: OS_TYPES, value: inst.config.ostype || 'other', help: 'Beeinflusst Optimierungen von QEMU für das Gastsystem.' }]);
 
-  const editBoot = async () => {
+  const bootOrder = () => (parsePropString(inst.config.boot, 'legacy').order || '').split(';').filter(Boolean);
+  const editBoot = () => {
     const c = inst.config;
-    const current = (parsePropString(c.boot || '', 'legacy').order || '').split(';').filter(Boolean);
-    const devices = Object.keys(c).filter((k) => /^(ide|sata|scsi|virtio|net)\d+$/.test(k) && !String(c[k]).includes('cloudinit'));
-    let order = [...current.filter((d) => devices.includes(d)), ...devices.filter((d) => !current.includes(d))];
-    const enabled = new Set(current.filter((d) => devices.includes(d)));
+    let order; let enabled;
     const list = h('div', { class: 'picker-list' });
-    const renderList = () => {
-      list.replaceChildren(...order.map((d, i) => {
-        const cb = h('input', { type: 'checkbox', checked: enabled.has(d), onchange: (e) => { if (e.target.checked) enabled.add(d); else enabled.delete(d); } });
-        const props = parsePropString(c[d], 'file');
-        const desc = d.startsWith('net') ? `Netzwerk (PXE) · ${String(c[d]).split(',').find((p) => p.startsWith('bridge=')) || ''}` : props.media === 'cdrom' ? `CD/DVD · ${props.file === 'none' ? 'leer' : volName(props.file)}` : `Disk · ${props.file}`;
-        return h('div', { class: 'picker-item' },
-          h('label', { class: 'check' }, cb, h('span', { class: 'strong mono' }, d)),
-          h('div', { class: 'pi-main' }, h('div', { class: 'pi-sub' }, desc)),
-          btn('Nach oben', { iconOnly: true, icon: 'arrowUp', size: 'xs', kind: 'ghost', disabled: i === 0, onClick: () => { [order[i - 1], order[i]] = [order[i], order[i - 1]]; renderList(); } }),
-          btn('Nach unten', { iconOnly: true, icon: 'arrowDown', size: 'xs', kind: 'ghost', disabled: i === order.length - 1, onClick: () => { [order[i + 1], order[i]] = [order[i], order[i + 1]]; renderList(); } }));
-      }));
-    };
-    renderList();
-    await formDialog({
-      title: 'Bootreihenfolge',
-      fields: [{ type: 'info', content: h('div', null, h('p', { class: 'muted' }, 'Aktivierte Geräte werden in dieser Reihenfolge zum Booten versucht.'), list) }],
-      onSubmit: () => {
-        order = order.filter((d) => enabled.has(d));
-        return put(order.length ? { boot: `order=${order.join(';')}` } : { delete: 'boot' }, 'Bootreihenfolge gespeichert');
-      },
-    });
+    const swap = (i, k) => { [order[i], order[k]] = [order[k], order[i]]; renderList(); };
+    const renderList = () => mount(list, order.map((d, i) => {
+      const props = parsePropString(c[d], 'file');
+      const desc = d.startsWith('net') ? `Netzwerk (PXE) · ${props.bridge ? `bridge=${props.bridge}` : ''}` : props.media === 'cdrom' ? `CD/DVD · ${props.file === 'none' ? 'leer' : volName(props.file)}` : `Disk · ${props.file}`;
+      return h('div', { class: 'picker-item' },
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: enabled.has(d), onchange: (e) => enabled[e.target.checked ? 'add' : 'delete'](d) }), h('span', { class: 'strong mono' }, d)),
+        h('div', { class: 'pi-main' }, h('div', { class: 'pi-sub' }, desc)),
+        btn('Nach oben', { iconOnly: true, icon: 'arrowUp', size: 'xs', kind: 'ghost', disabled: i === 0, onClick: () => swap(i, i - 1) }),
+        btn('Nach unten', { iconOnly: true, icon: 'arrowDown', size: 'xs', kind: 'ghost', disabled: i === order.length - 1, onClick: () => swap(i, i + 1) }));
+    }));
+    return edit('boot', 'Bootreihenfolge', () => {
+      const devices = Object.keys(c).filter((k) => /^(ide|sata|scsi|virtio|net)\d+$/.test(k) && !String(c[k]).includes('cloudinit'));
+      const current = bootOrder().filter((d) => devices.includes(d));
+      order = [...current, ...devices.filter((d) => !current.includes(d))];
+      enabled = new Set(current);
+      renderList();
+      return [{ type: 'info', content: h('div', null, h('p', { class: 'muted' }, 'Aktivierte Geräte werden in dieser Reihenfolge zum Booten versucht.'), list) }];
+    }, () => { const on = order.filter((d) => enabled.has(d)); return on.length ? `order=${on.join(';')}` : ''; });
   };
 
-  const editFeatures = async () => {
-    const f = parsePropString(inst.config.features || '');
+  const editFeatures = (f) => {
     const privileged = !inst.config.unprivileged;
-    await formDialog({
-      title: 'Container-Features',
-      fields: [
-        { name: 'nesting', type: 'checkbox', label: 'Nesting (z. B. für Docker, systemd)', value: f.nesting === '1' },
-        { name: 'keyctl', type: 'checkbox', label: 'keyctl (für Docker in unprivilegierten Containern)', value: f.keyctl === '1', showIf: () => !privileged },
-        { name: 'fuse', type: 'checkbox', label: 'FUSE erlauben', value: f.fuse === '1' },
-        { name: 'nfs', type: 'checkbox', label: 'NFS-Mounts erlauben', value: String(f.mount || '').includes('nfs'), showIf: () => privileged },
-        { name: 'cifs', type: 'checkbox', label: 'CIFS/SMB-Mounts erlauben', value: String(f.mount || '').includes('cifs'), showIf: () => privileged },
-      ],
-      onSubmit: (v) => {
-        const o = { ...f };
-        o.nesting = v.nesting ? 1 : undefined;
-        if ('keyctl' in v) o.keyctl = v.keyctl ? 1 : undefined;
-        o.fuse = v.fuse ? 1 : undefined;
-        const mounts = [v.nfs && 'nfs', v.cifs && 'cifs'].filter(Boolean);
-        o.mount = mounts.length ? mounts.join(';') : undefined;
-        const str = buildPropString(o);
-        return put(setOrDelete('features', str), 'Features gespeichert');
-      },
+    const mounts = String(f.mount || '');
+    return edit('features', 'Container-Features', [
+      { name: 'nesting', type: 'checkbox', label: 'Nesting (z. B. für Docker, systemd)', value: f.nesting },
+      privileged ? null : { name: 'keyctl', type: 'checkbox', label: 'keyctl (für Docker in unprivilegierten Containern)', value: f.keyctl },
+      { name: 'fuse', type: 'checkbox', label: 'FUSE erlauben', value: f.fuse },
+      privileged ? { name: 'nfs', type: 'checkbox', label: 'NFS-Mounts erlauben', value: mounts.includes('nfs') } : null,
+      privileged ? { name: 'cifs', type: 'checkbox', label: 'CIFS/SMB-Mounts erlauben', value: mounts.includes('cifs') } : null,
+    ], ({ nfs, cifs, ...v }) => {
+      const flags = Object.fromEntries(Object.entries(v).map(([k, on]) => [k, on ? 1 : undefined]));
+      return buildPropString({ ...f, ...flags, mount: privileged ? [nfs && 'nfs', cifs && 'cifs'].filter(Boolean).join(';') : f.mount });
     });
   };
 
-  const toggle = (key, { invertDefault = false, transform } = {}) => {
+  const isOn = (v) => v === '1' || v === 1;
+  const toggle = (key, { byDefault = false, prop } = {}) => {
     const raw = inst.config[key];
-    const on = raw === undefined ? invertDefault : (transform ? transform(raw) : raw === '1' || raw === 1);
-    return switchToggle(on, async (checked) => {
-      let val = checked ? 1 : 0;
-      if (key === 'agent') { const a = parsePropString(raw || '', 'enabled'); a.enabled = val; val = buildPropString(a, 'enabled'); }
-      await api.put(`${base}/config`, { [key]: val });
-      await inst.refresh();
+    const props = prop && parsePropString(raw, prop);
+    return switchToggle(raw === undefined ? byDefault : isOn(prop ? props[prop] : raw), async (on) => {
+      await put(key, prop ? buildPropString({ ...props, [prop]: on ? 1 : 0 }, prop) : on);
       toastOk('Gespeichert');
-    }, { label: '' });
+    });
   };
 
   const row = (label, value, action, help) => h('tr', null,
     h('td', { style: { width: '260px' } }, h('div', { class: 'strong' }, label), help ? h('div', { class: 'cell-sub' }, help) : null),
-    h('td', null, value === undefined || value === null || value === '' ? h('span', { class: 'faint' }, '–') : value),
-    h('td', { class: 'col-actions' }, action || null));
-  const editBtn = (fn) => btn('Bearbeiten', { size: 'sm', icon: 'edit', onClick: fn });
+    h('td', null, value || faint()),
+    h('td', { class: 'col-actions' }, action));
 
   function render() {
     const c = inst.config;
-    const startup = parsePropString(c.startup || '');
-    const rows = [];
-    if (type === 'qemu') {
-      rows.push(row('Name', c.name, editBtn(textOption('name', 'Name', { required: true, pattern: /^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/, patternMsg: 'Nur Buchstaben, Ziffern, Punkt und Bindestrich (DNS-Name)' }))));
-    } else {
-      rows.push(row('Hostname', c.hostname, editBtn(textOption('hostname', 'Hostname', { required: true, pattern: /^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/, patternMsg: 'Ungültiger Hostname' }))));
-    }
-    rows.push(row('Tags', splitTags(c.tags).length ? h('span', { class: 'tags' }, splitTags(c.tags).map((t) => badge(t))) : null, editBtn(editTags)));
-    rows.push(row('Beim Host-Start starten', null, toggle('onboot'), 'Instanz automatisch starten, wenn der Host hochfährt'));
-    rows.push(row('Start-/Stopp-Reihenfolge', c.startup ? `Reihenfolge ${startup.order ?? 'beliebig'}${startup.up ? ` · ${startup.up}s Verzögerung` : ''}${startup.down ? ` · ${startup.down}s Timeout` : ''}` : 'Standard', editBtn(editStartup)));
-    rows.push(row('Löschschutz', null, toggle('protection'), 'Verhindert das Löschen der Instanz und ihrer Disks'));
-    if (type === 'qemu') {
-      rows.push(row('Betriebssystem', osLabel(c.ostype), editBtn(editOsType)));
-      rows.push(row('Bootreihenfolge', (parsePropString(c.boot || '', 'legacy').order || '').replace(/;/g, ' → ') || 'Standard', editBtn(editBoot)));
-      rows.push(row('QEMU Guest Agent', null, toggle('agent', { transform: (v) => parsePropString(v, 'enabled').enabled === '1' }), 'Ermöglicht IP-Anzeige, sauberes Herunterfahren und konsistente Backups (Agent muss im Gast installiert sein)'));
-      rows.push(row('KVM-Hardwarevirtualisierung', null, toggle('kvm', { invertDefault: true })));
-      rows.push(row('Echtzeituhr in Lokalzeit', null, toggle('localtime'), 'Empfohlen für Windows-Gäste'));
-      rows.push(row('Tablet-Zeiger', null, toggle('tablet', { invertDefault: true }), 'Verbessert die Mauszeiger-Synchronisation in der Konsole'));
-    } else {
-      const f = parsePropString(c.features || '');
-      rows.push(row('Betriebssystem', c.ostype || '–', null));
-      rows.push(row('Typ', c.unprivileged ? 'Unprivilegiert' : 'Privilegiert', null, 'Kann nach dem Erstellen nicht geändert werden'));
-      rows.push(row('Features', Object.keys(f).length ? h('span', { class: 'tags' }, Object.entries(f).map(([k, v]) => badge(v === '1' ? k : `${k}=${v}`))) : 'Keine', editBtn(editFeatures)));
-      rows.push(row('Konsolenmodus', c.cmode || 'tty', editBtn(async () => {
-        await formDialog({
-          title: 'Konsolenmodus',
-          fields: [{ name: 'cmode', label: 'Modus', type: 'select', value: c.cmode || 'tty', options: [['tty', 'tty (Standard)'], ['console', 'console'], ['shell', 'shell (direkt in eine Shell)']] }],
-          onSubmit: (v) => put({ cmode: v.cmode }, 'Konsolenmodus gespeichert'),
-        });
-      })));
-    }
+    const startup = parsePropString(c.startup);
+    const f = parsePropString(c.features);
+    const common = [
+      row('Tags', tagBadges(c.tags), editTags()),
+      row('Beim Host-Start starten', null, toggle('onboot'), 'Instanz automatisch starten, wenn der Host hochfährt'),
+      row('Start-/Stopp-Reihenfolge', c.startup ? `Reihenfolge ${startup.order ?? 'beliebig'}${startup.up ? ` · ${startup.up}s Verzögerung` : ''}${startup.down ? ` · ${startup.down}s Timeout` : ''}` : 'Standard', editStartup(startup)),
+      row('Löschschutz', null, toggle('protection'), 'Verhindert das Löschen der Instanz und ihrer Disks'),
+    ];
+    const rows = type === 'qemu' ? [
+      row('Name', c.name, editName('name', 'Name')),
+      ...common,
+      row('Betriebssystem', osLabel(c.ostype), editOsType()),
+      row('Bootreihenfolge', bootOrder().join(' → ') || 'Standard', editBoot()),
+      row('QEMU Guest Agent', null, toggle('agent', { prop: 'enabled' }), 'Ermöglicht IP-Anzeige, sauberes Herunterfahren und konsistente Backups (Agent muss im Gast installiert sein)'),
+      row('KVM-Hardwarevirtualisierung', null, toggle('kvm', { byDefault: true })),
+      row('Echtzeituhr in Lokalzeit', null, toggle('localtime'), 'Empfohlen für Windows-Gäste'),
+      row('Tablet-Zeiger', null, toggle('tablet', { byDefault: true }), 'Verbessert die Mauszeiger-Synchronisation in der Konsole'),
+    ] : [
+      row('Hostname', c.hostname, editName('hostname', 'Hostname')),
+      ...common,
+      row('Betriebssystem', c.ostype),
+      row('Typ', c.unprivileged ? 'Unprivilegiert' : 'Privilegiert', null, 'Kann nach dem Erstellen nicht geändert werden'),
+      row('Features', Object.keys(f).length ? tagBadges(Object.entries(f).map(([k, v]) => (isOn(v) ? k : `${k}=${v}`))) : 'Keine', editFeatures(f)),
+      row('Konsolenmodus', c.cmode || 'tty', edit('cmode', 'Konsolenmodus', [{ name: 'cmode', label: 'Modus', type: 'select', value: c.cmode || 'tty', options: [['tty', 'tty (Standard)'], 'console', ['shell', 'shell (direkt in eine Shell)']] }])),
+    ];
     mount(body, h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, h('tbody', null, rows))));
   }
 
@@ -463,5 +377,3 @@ export async function optionsTab(el, inst) {
   render();
   return { onConfig: render };
 }
-
-export { guestBase };
