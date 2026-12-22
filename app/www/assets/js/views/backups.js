@@ -232,7 +232,10 @@ export default async function backupsPage(ctx) {
   mount(ctx.el,
     pageHeader({
       title: 'Backups', subtitle: 'Sicherungen, Wiederherstellung und automatische Backup-Jobs',
-      actions: [btn('Jetzt sichern', { kind: 'primary', icon: 'archive', onClick: async () => { await backupNowMulti(); } })],
+      actions: [
+        can('appliance', 'Sys.Modify') ? btn('Backup Server', { icon: 'database', href: '#/pbs' }) : null,
+        btn('Jetzt sichern', { kind: 'primary', icon: 'archive', onClick: async () => { await backupNowMulti(); } }),
+      ].filter(Boolean),
     }),
     canJobs ? tabsNav([
       { id: 'list', label: 'Alle Backups', href: '#/backups' },

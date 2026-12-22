@@ -1,7 +1,8 @@
-import { h, mount, btn, card, formDialog, confirmDialog, toastOk, icon, menuButton, errorBox } from '../ui.js';
-import { cloud } from '../api.js';
+import { h, mount, btn, card, formDialog, confirmDialog, toastOk, icon, menuButton, errorBox, pageHeader, createTable, loading, alertBox, emptyState } from '../ui.js';
+import { cloud, api, context } from '../api.js';
 import { resources } from '../store.js';
-import { fmtDate } from '../util.js';
+import { restoreBackup } from './instance-tabs.js';
+import { fmtDate, fmtBytes } from '../util.js';
 
 export async function addPbs(done) {
   const address = await formDialog({
@@ -59,6 +60,7 @@ export async function renderPbs(el, connections, modify) {
           h('a', { class: 'strong', href: `https://${host}:${s.port}/`, target: '_blank', rel: 'noopener' }, s.name),
           h('div', { class: 'meta' }, `${host}:${s.port} · Zuletzt geprüft ${fmtDate(s.checked, true)}`),
           h('div', { class: 'meta' }, s.stores.length ? 'Datastores · ' + s.stores.join(', ') : 'Keine Datastores für diesen Token sichtbar')),
+        modify ? btn('Verwalten', { size: 'sm', href: '#/pbs?id=' + s.id }) : null,
         modify ? menuButton('Aktionen', [
           { label: 'Verbindung prüfen', icon: 'refresh', onClick: async () => {
             await cloud.post(path + '/refresh'); toastOk('Verbindung erfolgreich'); await reload();
@@ -73,4 +75,135 @@ export async function renderPbs(el, connections, modify) {
     });
     mount(el, rows.length ? card({ title: 'Proxmox Backup Server', flush: true, body: h('div', null, rows) }) : null);
   } catch (e) { mount(el, errorBox(e, reload)); }
+}
+
+async function restoreOnCluster(server, store, ns, snapshot) {
+  const nodes = resources.nodes(await resources.refresh()).filter((n) => n.status === 'online');
+  const label = (n) => (context.list.find((c) => c.id === n.connection)?.name || n.connection) + ' · ' + n.node;
+  const type = snapshot['backup-type'];
+  const id = snapshot['backup-id'];
+  const time = snapshot['backup-time'];
+  const origin = [server.name, store, ns, type + '/' + id, fmtDate(time, true)].filter(Boolean).join(' · ');
+  async function findBackup(target) {
+    const configs = await api.get('/storage', null, { connection: target.connection });
+    const matches = (configs || []).filter((c) => c.type === 'pbs' && c.datastore === store
+      && String(c.server).toLowerCase() === server.host && Number(c.port || 8007) === server.port
+      && (c.namespace || '') === ns && !Number(c.disable)
+      && (!c.nodes || String(c.nodes).split(',').includes(target.node)));
+    if (!matches.length) throw new Error('Binde zuerst diesen PBS mit demselben Datastore und Namespace auf dem Zielcluster ein. Nutze dafür „Speicher einbinden“.');
+    const errors = [];
+    for (const cfg of matches) {
+      try {
+        const path = '/nodes/' + enc(target.node) + '/storage/' + enc(cfg.storage) + '/content';
+        const list = await api.get(path, { content: 'backup', vmid: id });
+        const backup = list.find((b) => b.format === 'pbs-' + type && String(b.vmid) === String(id)
+          && Number(b.ctime) === time && b.volid.startsWith(cfg.storage + ':backup/'));
+        if (backup) return backup;
+      } catch (e) { errors.push(e.message); }
+    }
+    throw new Error('Das Backup ist auf dem Zielhost nicht lesbar. Prüfe PBS-Rechte und Namespace. ' + errors.join(' '));
+  }
+  const choice = await formDialog({
+    title: 'Auf einem Cluster wiederherstellen', intro: origin, submitText: 'Backup am Ziel prüfen',
+    fields: [{ name: 'node', label: 'Zielcluster und Host', type: 'select', required: true,
+      empty: 'Online-Host auswählen', options: nodes.map((n) => [n.node, label(n)]) }],
+    onSubmit: async (v) => {
+      const target = nodes.find((n) => n.node === v.node);
+      if (!target) throw new Error('Kein Zielhost ausgewählt.');
+      return { target, backup: await findBackup(target) };
+    },
+  });
+  if (!choice) return;
+  const { target, backup } = choice;
+  await restoreBackup(backup, {
+    node: target.node,
+    source: origin + ' → ' + label(target) + ' · ' + backup.volid.split(':')[0]
+      + (backup.encrypted ? ' · Der Entschlüsselungsschlüssel muss am Ziel eingerichtet sein.' : ''),
+    checkSource: async () => {
+      if ((await findBackup(target)).volid !== backup.volid) throw new Error('Die Speicherzuordnung hat sich geändert. Bitte erneut auswählen.');
+    },
+  });
+}
+
+export default async function pbsPage(ctx) {
+  ctx.setTitle('Backup Server');
+  const servers = await cloud.get('/cloud/pbs');
+  if (!ctx.alive) return;
+  const server = servers.find((s) => s.id === ctx.query.get('id')) || servers[0];
+  const body = h('div', { class: 'flex-col gap-16' });
+  const reload = () => location.reload();
+  mount(ctx.el, pageHeader({ title: 'Backup Server', actions: [
+    btn('PBS hinzufügen', { icon: 'plus', onClick: () => addPbs(reload) }),
+    server ? btn('Speicher einbinden', { icon: 'database', disabled: !server.stores.length || !context.list.length,
+      onClick: () => attach(server, context.list) }) : null,
+  ].filter(Boolean) }), body);
+  if (!server) { mount(body, emptyState({ icon: 'archive', title: 'Noch kein Backup Server verbunden' })); return; }
+  const base = '/cloud/pbs/' + server.id;
+  const select = (name, options, value) => h('select', { class: 'input', style: { width: 'auto', maxWidth: '100%' }, 'aria-label': name, value },
+    options.map(([key, text]) => h('option', { value: key }, text)));
+  const picker = select('Backup Server', servers.map((s) => [s.id, s.name + ' · ' + s.host]), server.id);
+  picker.onchange = () => { location.hash = '#/pbs?id=' + picker.value; };
+  const stores = select('Datastore', server.stores.map((s) => [s, s]), server.stores[0]);
+  const namespace = h('input', { class: 'input', placeholder: 'Namespace (optional)', 'aria-label': 'Namespace', style: { width: '200px' } });
+  const panel = h('div');
+  const jobs = h('div');
+  async function tasks() {
+    try {
+      const list = await cloud.get(base + '/tasks');
+      mount(jobs, ...list.map((t) => h('div', { class: 'inv-row' },
+        h('span', { class: 'grow' }, [t['worker-type'], t['worker-id']].filter(Boolean).join(' · ')),
+        fmtDate(t.starttime, true), h('strong', null, t.status || (t.endtime ? 'Beendet' : 'Läuft')))),
+      list.length ? null : 'Keine Aufgaben sichtbar.');
+    } catch (e) { mount(jobs, errorBox(e, tasks)); }
+  }
+  let generation = 0;
+  async function load() {
+    const run = ++generation;
+    const store = stores.value;
+    const ns = namespace.value.trim();
+    const scope = [server.name, store, ns].filter(Boolean).join(' / ');
+    if (!store) { mount(panel, alertBox('info', 'Keine Datastores sichtbar. Prüfe die Token-Rechte und aktualisiere die Verbindung.')); return; }
+    mount(panel, loading());
+    async function start(action, snapshot) {
+      const gc = action === 'gc';
+      const target = snapshot ? scope + ' · ' + snapshot['backup-type'] + '/' + snapshot['backup-id'] + ' · ' + fmtDate(snapshot['backup-time'], true) : scope;
+      if (!await confirmDialog({ title: gc ? 'Garbage Collection starten?' : 'Integrität prüfen?',
+        message: gc ? 'Ungenutzte Datenblöcke im gesamten Datastore ' + server.name + ' / ' + store + ' bereinigen. Dies betrifft alle Namespaces.' : 'Prüfung auf ' + target + ' starten? Dies kann längere Zeit dauern.',
+        confirmText: 'Starten' })) return;
+      await cloud.post(base + '/' + action, { store, ns, snapshot });
+      toastOk('PBS-Aufgabe gestartet');
+      await tasks();
+    }
+    const [status, snaps] = await Promise.allSettled([cloud.get(base + '/status', { store }), cloud.get(base + '/snapshots', { store, ns })]);
+    if (run !== generation || !ctx.alive) return;
+    const space = status.value;
+    const table = createTable({
+      rowKey: (s) => [s['backup-type'], s['backup-id'], s['backup-time']].join('/'),
+      search: true, defaultSort: { key: 'backup-time', dir: 'desc' }, empty: 'Keine Sicherungen in diesem Namespace sichtbar.',
+      columns: [
+        { key: 'backup-id', title: 'Sicherung', sort: true, render: (s) => s['backup-type'] + '/' + s['backup-id'] },
+        { key: 'backup-time', title: 'Zeitpunkt', sort: true, render: (s) => fmtDate(s['backup-time'], true) },
+        { key: 'size', title: 'Größe', render: (s) => s.size ? fmtBytes(s.size) : '–' },
+        { key: 'comment', title: 'Notiz' },
+        { key: 'verification', title: 'Prüfung', render: (s) => s.verification?.state || 'Ausstehend' },
+        { key: 'actions', title: '', render: (s) => h('div', { class: 'row-actions' },
+          btn('Prüfen', { size: 'sm', onClick: () => start('verify', s) }),
+          ['vm', 'ct'].includes(s['backup-type']) && /^\d+$/.test(s['backup-id'])
+            ? btn('Wiederherstellen', { size: 'sm', icon: 'restart', onClick: () => restoreOnCluster(server, store, ns, s) }) : null) },
+      ],
+    });
+    if (snaps.status === 'fulfilled') table.setRows(snaps.value); else table.setError(snaps.reason);
+    mount(panel, card({ title: scope, subtitle: space ? fmtBytes(space.used) + ' von ' + fmtBytes(space.total) + ' belegt' : 'Kapazität nicht verfügbar',
+      actions: [btn('Alle prüfen', { size: 'sm', onClick: () => start('verify') }),
+        btn('Garbage Collection', { size: 'sm', onClick: () => start('gc') })], body: table.el, flush: true }));
+  }
+  stores.onchange = load;
+  namespace.oninput = () => { generation++; mount(panel, alertBox('info', 'Mit „Anzeigen“ den Namespace laden.')); };
+  namespace.onkeydown = (e) => { if (e.key === 'Enter') load(); };
+  mount(body, h('div', { class: 'flex wrap gap-12' }, picker, stores, namespace,
+    btn('Anzeigen', { kind: 'primary', onClick: load }),
+    btn('Verbindung aktualisieren', { icon: 'refresh', onClick: async () => { await cloud.post(base + '/refresh'); location.reload(); } })),
+    panel, card({ title: 'Letzte PBS-Aufgaben', body: jobs }));
+  ctx.poll(tasks, 10000);
+  await load();
 }

@@ -141,25 +141,29 @@ export async function backupNow(g, { node } = {}) {
   return null;
 }
 
-export async function restoreBackup(b, { targetVmid, node, existing } = {}) {
+export async function restoreBackup(b, { targetVmid, node, existing, source, checkSource } = {}) {
   const isLxc = b.subtype === 'lxc' || /vzdump-lxc|pbs-ct|\/ct\//.test(`${b.volid} ${b.format}`);
   const n = node;
   const overwrite = !!existing;
-  const nextid = overwrite ? targetVmid : await api.get('/cluster/nextid');
+  const nextid = overwrite ? targetVmid : await api.get('/cluster/nextid', { node: n });
   const r = await formDialog({
     title: overwrite ? 'Backup wiederherstellen' : 'Als neue Instanz wiederherstellen',
     icon: 'archive', danger: overwrite, submitText: overwrite ? 'Überschreiben & wiederherstellen' : 'Wiederherstellen',
     intro: overwrite
       ? alertBox('warning', `Die bestehende Instanz ${targetVmid} wird vollständig durch den Stand vom ${fmtDate(b.ctime)} ersetzt. Alle aktuellen Daten gehen verloren.`)
-      : `Backup vom ${fmtDate(b.ctime)} (${volName(b.volid)})`,
+      : source || `Backup vom ${fmtDate(b.ctime)} (${volName(b.volid)})`,
     fields: [
       { name: 'vmid', label: 'ID der Instanz', type: 'number', required: true, min: 100, value: nextid, readonly: overwrite, half: true },
-      { name: 'storage', label: 'Ziel-Speicher', type: 'select', empty: 'Wie im Backup', options: () => storageOptions(n, isLxc ? 'rootdir' : 'images'), half: true },
+      { name: 'storage', label: 'Ziel-Speicher', type: 'select', required: !!source, empty: source ? 'Ziel-Speicher wählen' : 'Wie im Backup', options: () => storageOptions(n, isLxc ? 'rootdir' : 'images'), half: true },
       { name: 'unique', type: 'checkbox', label: 'Eindeutige Merkmale neu erzeugen (MAC-Adressen)', value: !overwrite },
       { name: 'start', type: 'checkbox', label: 'Nach der Wiederherstellung starten', value: false },
       overwrite ? { name: 'confirm', type: 'checkbox', label: 'Ich habe verstanden, dass die bestehende Instanz überschrieben wird', value: false, validate: (v) => (v ? null : 'Bitte bestätigen'), required: true } : null,
     ].filter(Boolean),
-    onSubmit: (v) => {
+    onSubmit: async (v) => {
+      if (checkSource) {
+        await api.get('/cluster/nextid', { node: n, vmid: v.vmid });
+        await checkSource();
+      }
       if (overwrite && !v.confirm) throw new Error('Bitte bestätigen Sie das Überschreiben.');
       const p = { vmid: v.vmid, storage: v.storage || undefined, unique: v.unique ? 1 : undefined, start: v.start ? 1 : undefined, force: overwrite ? 1 : undefined };
       if (isLxc) return api.post(`/nodes/${enc(n)}/lxc`, { ...p, ostemplate: b.volid, restore: 1 });

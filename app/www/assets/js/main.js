@@ -42,6 +42,7 @@ route('/images', () => import('./views/images.js'));
 route('/keys', () => import('./views/keys.js'));
 route('/storage', () => import('./views/storage.js'));
 route('/storage/:node/:storage', () => import('./views/storage.js'));
+route('/pbs', () => import('./views/pbs.js'));
 route('/backups', () => import('./views/backups.js'));
 route('/networks', () => import('./views/network.js'));
 route('/firewall', () => import('./views/firewall.js'));
@@ -94,6 +95,7 @@ const NAV = [
     items: [
       { path: '/connections', label: 'Hosts & Cluster', icon: 'globe', match: ['/connections', '/connection/'], visible: () => can('appliance', 'Sys.Audit') },
       { path: '/nodes', label: 'Hosts', icon: 'cpu', match: ['/nodes', '/node/'], visible: () => can('nodes', 'Sys.Audit') },
+      { path: '/pbs', label: 'Backup Server', icon: 'archive', visible: () => can('appliance', 'Sys.Modify') },
       { path: '/tasks', label: 'Aufgaben', icon: 'activity' },
     ],
   },

@@ -39,7 +39,7 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.7"
+VERSION = "2.3.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -1182,6 +1182,50 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(502, "Keine gültige Datastore-Liste vom Backup Server erhalten")
         return sorted(r["store"] for r in rows)
 
+    def h_pbs_admin(self, user, m, body, query):
+        # The stored token can see backups outside a tenant's PVE scope.
+        self.need(user, "Sys.Modify")
+        key, action = m.groups()
+        entry = self.inv.secrets.load().get("pbs", {}).get(key)
+        if not entry:
+            raise ApiError(404, "Backup Server nicht gefunden")
+        auth = "PBSAPIToken=%s:%s" % (entry["token"], entry["secret"])
+
+        def call(method, path, params):
+            return pve.request(entry["host"], entry["port"], entry["fingerprint"], method,
+                               path, params, auth=auth, timeout=30)
+
+        if action == "tasks":
+            tasks = call("GET", "/nodes/localhost/tasks", {"limit": 25})
+            return [{k: t.get(k) for k in ("worker-type", "worker-id", "starttime", "endtime", "status")}
+                    for t in tasks or []]
+        write = self.command == "POST"
+        store = body.get("store") if write else qs_get(query, "store")
+        if store not in entry["stores"] or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", store):
+            raise ApiError(400, "Unbekannter Datastore. Bitte die Verbindung aktualisieren.")
+        base = "/admin/datastore/%s/" % store
+        ns = body.get("ns") if write else qs_get(query, "ns")
+        params = {"ns": ns} if ns else {}
+        if action == "status":
+            return call("GET", base + "status", {})
+        if action == "snapshots":
+            rows = call("GET", base + "snapshots", params)
+            fields = ("backup-type", "backup-id", "backup-time", "size", "comment", "protected", "verification")
+            return [{k: row.get(k) for k in fields} for row in rows or []]
+        if action == "verify":
+            params["ignore-verified"] = 0
+            if "snapshot" in body:
+                snap = body["snapshot"]
+                fields = ("backup-type", "backup-id", "backup-time")
+                if not isinstance(snap, dict) or not all(snap.get(k) for k in fields):
+                    raise ApiError(400, "Unvollständige Snapshot-Angabe")
+                params.update({k: snap[k] for k in fields})
+        elif action == "gc":
+            params = {}
+        else:
+            raise ApiError(400, "Unbekannte PBS-Aktion")
+        return {"upid": call("POST", base + action, params)}
+
     def h_pbs(self, user, m, body, _q):
         vault = self.inv.secrets
         if self.command in ("GET", "HEAD"):
@@ -2123,6 +2167,8 @@ for _r in [
     ("GET", "/cloud/sso/acl", "h_sso_acl", True),
     ("PUT", "/cloud/sso/acl", "h_sso_acl_put", True),
     ("GET", "/cloud/sso/objects", "h_sso_objects", True),
+    ("GET", "/cloud/pbs/" + SEG + "/(snapshots|status|tasks)", "h_pbs_admin", True),
+    ("POST", "/cloud/pbs/" + SEG + "/(verify|gc)", "h_pbs_admin", True),
     ("GET", "/cloud/pbs", "h_pbs", True),
     ("POST", "/cloud/pbs", "h_pbs", True),
     ("POST", "/cloud/pbs/" + SEG + "/(refresh|attach)", "h_pbs", True),
