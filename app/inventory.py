@@ -2,20 +2,19 @@
 synchronisation of the SSO directory to every host, adding/removing hosts, placement."""
 
 import concurrent.futures
+import contextlib
 import logging
 import os
 import re
 import threading
 import time
-import urllib.parse
 
 import pve
-from common import ApiError, JsonFile, now, read_secret_file, slugify
-from pve import Endpoint, PveError
+from common import ApiError, JsonFile, now, q, read_secret_file, slugify
+from pve import PveError
 from sso import GROUP_PREFIX, REALM, SERVICE_TOKEN, SERVICE_USER, USER_TOKEN, pve_user
 
 log = logging.getLogger("pve-cloud")
-q = lambda s: urllib.parse.quote(str(s), safe="")  # noqa: E731
 
 REALM_PARAMS = {
     "type": "ldap", "server1": "sso.invalid", "base_dn": "dc=pvecloud,dc=invalid", "user_attr": "uid",
@@ -27,11 +26,11 @@ SERVICE_TOKENID = "%s!%s" % (pve_user(SERVICE_USER), SERVICE_TOKEN)
 
 
 def is_managed_principal(kind, ugid):
-    if kind == "user":
-        return ugid.endswith("@" + REALM)
-    if kind == "group":
-        return ugid.startswith(GROUP_PREFIX)
-    return False
+    return ugid.endswith("@" + REALM) if kind == "user" else kind == "group" and ugid.startswith(GROUP_PREFIX)
+
+
+def is_guest(resource):
+    return resource.get("type") in ("qemu", "lxc")
 
 
 class Inventory:
@@ -55,6 +54,15 @@ class Inventory:
         self._tick = 0
         self.on_synced = None      # callback after a sync that changed something on a host
         self.instance_id = read_secret_file(os.path.join(state_dir, "instance.key"), 6).hex()
+        self.owner_comment = "Dienstkonto der PVE Cloud Appliance [appliance:%s]" % self.instance_id
+
+    @contextlib.contextmanager
+    def _secrets_of(self, cid):
+        """The stored secrets of a connection for modification; saved at the end."""
+        with self.secrets.lock:
+            sec = self.secrets.load()
+            yield sec["connections"].setdefault(cid, {})
+            self.secrets.save(sec)
 
     # ------------------------------------------------------------ connections
     def specs(self):
@@ -196,53 +204,42 @@ class Inventory:
             return self.cache.get(cid) or {}
 
     def resources(self, rtype=None):
-        out = []
         with self.lock:
             items = list(self.cache.items())
-        for cid, entry in items:
-            for r in entry.get("resources") or []:
-                if rtype and r.get("type") != rtype:
-                    continue
-                r = dict(r)
-                r["connection"] = cid
-                out.append(r)
-        return out
+        return [dict(r, connection=cid) for cid, entry in items for r in entry.get("resources") or []
+                if not rtype or r.get("type") == rtype]
 
     def guests(self):
-        return [r for r in self.resources() if r.get("type") in ("qemu", "lxc")]
+        return [r for r in self.resources() if is_guest(r)]
 
     def node_owner(self, node):
         for cid, spec in self.specs().items():
             if node in (spec.get("nodes") or []):
                 return cid
-        for r in self.resources("node"):
-            if r.get("node") == node:
-                return r["connection"]
-        return None
+        return next((r["connection"] for r in self.resources("node") if r.get("node") == node), None)
 
     def vmid_owners(self, vmid):
-        vmid = int(vmid)
-        return sorted({g["connection"] for g in self.guests() if int(g.get("vmid", -1)) == vmid})
-
-    def all_vmids(self):
-        return {int(g["vmid"]) for g in self.guests() if str(g.get("vmid", "")).isdigit()}
+        return {g["connection"] for g in self.guests() if int(g.get("vmid", -1)) == vmid}
 
     def node_info(self, node):
         cid = self.node_owner(node)
         return (self.entry(cid).get("nodeinfo") or {}).get(node, {}) if cid else {}
 
     # ----------------------------------------------------------------- tokens
+    def _known_tokens(self, cid):
+        return (self.secrets.load()["connections"].get(cid) or {}).get("users") or {}
+
     def user_token(self, cid, name, force=False):
+        """(token id, secret) of a user on a connection; created on first use or with `force`."""
         uid = pve_user(name)
-        if not force:
-            sec = ((self.secrets.load()["connections"].get(cid) or {}).get("users") or {}).get(uid)
-            if sec:
-                return ("%s!%s" % (uid, USER_TOKEN), sec)
+        tokenid = "%s!%s" % (uid, USER_TOKEN)
+        secret = None if force else self._known_tokens(cid).get(uid)
+        if secret:
+            return tokenid, secret
         with self._cid_lock(cid):
-            if not force:
-                sec = ((self.secrets.load()["connections"].get(cid) or {}).get("users") or {}).get(uid)
-                if sec:
-                    return ("%s!%s" % (uid, USER_TOKEN), sec)
+            secret = None if force else self._known_tokens(cid).get(uid)  # created meanwhile?
+            if secret:
+                return tokenid, secret
             conn = self.connection(cid)
             desired = self.sso.desired_for_connection(cid)["users"].get(uid)
             if desired is None:
@@ -257,29 +254,21 @@ class Inventory:
                 except PveError:  # groups not mirrored yet: the next sync adds them
                     conn.call("POST", "/access/users", self._user_params(uid, desired, with_groups=False))
                     self.request_sync("user %s created on demand" % uid)
-            return ("%s!%s" % (uid, USER_TOKEN), self._new_token(conn, cid, uid))
+            return tokenid, self._new_token(conn, cid, uid)
+
+    @staticmethod
+    def _create_token(call, uid, name, comment):
+        """Replaces the token `name` of a user and returns its secret."""
+        path = "/access/users/%s/token/%s" % (q(uid), name)
+        with contextlib.suppress(PveError):
+            call("DELETE", path)
+        return call("POST", path, {"privsep": 0, "comment": comment})["value"]
 
     def _new_token(self, conn, cid, uid):
-        try:
-            conn.call("DELETE", "/access/users/%s/token/%s" % (q(uid), USER_TOKEN))
-        except PveError:
-            pass
-        res = conn.call("POST", "/access/users/%s/token/%s" % (q(uid), USER_TOKEN),
-                        {"privsep": 0, "comment": "PVE Cloud Appliance (SSO)"})
-        secret = res["value"]
-        with self.secrets.lock:
-            sec = self.secrets.load()
-            sec["connections"].setdefault(cid, {}).setdefault("users", {})[uid] = secret
-            self.secrets.save(sec)
+        secret = self._create_token(conn.call, uid, USER_TOKEN, "PVE Cloud Appliance (SSO)")
+        with self._secrets_of(cid) as sec:
+            sec.setdefault("users", {})[uid] = secret
         return secret
-
-    def forget_user_token(self, cid, name):
-        uid = pve_user(name)
-        with self.secrets.lock:
-            sec = self.secrets.load()
-            users = (sec["connections"].get(cid) or {}).get("users") or {}
-            if users.pop(uid, None) is not None:
-                self.secrets.save(sec)
 
     @staticmethod
     def _user_params(uid, spec, with_groups=True):
@@ -355,9 +344,7 @@ class Inventory:
         # roles
         roles = {r["roleid"]: set(filter(None, str(r.get("privs") or "").split(","))) for r in call("GET", "/access/roles") or []}
         known = roles.get("Administrator") or set()
-        with self.secrets.lock:
-            sec = self.secrets.load()
-            managed = set((sec["connections"].get(cid) or {}).get("roles") or [])
+        managed = set((self.secrets.load()["connections"].get(cid) or {}).get("roles") or [])
         for rid, privs in sorted(desired["roles"].items()):
             want = sorted(p for p in privs if not known or p in known)
             if rid not in roles:
@@ -367,10 +354,9 @@ class Inventory:
         for rid in sorted(managed - set(desired["roles"])):
             if rid in roles:
                 attempt("Rolle %s entfernt" % rid, lambda rid=rid: call("DELETE", "/access/roles/" + q(rid)))
-        with self.secrets.lock:
-            sec = self.secrets.load()
-            sec["connections"].setdefault(cid, {})["roles"] = sorted(desired["roles"])
-            self.secrets.save(sec)
+        if managed != set(desired["roles"]):
+            with self._secrets_of(cid) as sec:
+                sec["roles"] = sorted(desired["roles"])
         # groups
         groups = {g["groupid"]: g for g in call("GET", "/access/groups") or []}
         for gid, comment in sorted(desired["groups"].items()):
@@ -383,6 +369,9 @@ class Inventory:
         existing = {u["userid"]: u for u in call("GET", "/access/users", {"full": 1}) or []
                     if str(u.get("userid", "")).endswith("@" + REALM)}
         svc = pve_user(SERVICE_USER)
+        if svc in existing and existing[svc].get("comment") != self.owner_comment:
+            attempt("Kennung der Appliance am Dienstkonto aktualisiert",
+                    lambda: call("PUT", "/access/users/" + q(svc), {"comment": self.owner_comment}))
         for uid, spec in sorted(desired["users"].items()):
             cur = existing.get(uid)
             if cur is None:
@@ -420,9 +409,7 @@ class Inventory:
             params = {"path": path, "roles": role, "delete": 1, ("users" if kind == "user" else "groups"): ugid}
             attempt("Berechtigung %s %s %s entfernt" % (path, ugid, role), lambda params=params: call("PUT", "/access/acl", params))
         # tokens: every active user needs one whose secret the appliance knows
-        with self.secrets.lock:
-            sec = self.secrets.load()
-            known_secrets = dict((sec["connections"].get(cid) or {}).get("users") or {})
+        known_secrets = self._known_tokens(cid)
         current = {u["userid"]: u for u in call("GET", "/access/users", {"full": 1}) or []
                    if str(u.get("userid", "")).endswith("@" + REALM)}
         for uid, spec in sorted(desired["users"].items()):
@@ -433,12 +420,9 @@ class Inventory:
                 attempt("Token für %s erstellt" % uid, lambda uid=uid: self._new_token(conn, cid, uid))
         stale = set(known_secrets) - set(desired["users"])
         if stale:
-            with self.secrets.lock:
-                sec = self.secrets.load()
-                users = (sec["connections"].get(cid) or {}).get("users") or {}
+            with self._secrets_of(cid) as sec:
                 for uid in stale:
-                    users.pop(uid, None)
-                self.secrets.save(sec)
+                    sec.get("users", {}).pop(uid, None)
 
     # -------------------------------------------------------- add / remove
     @staticmethod
@@ -447,18 +431,14 @@ class Inventory:
         if not re.fullmatch(r"[A-Za-z0-9.\-]{1,253}|[0-9A-Fa-f:]{2,39}", host):
             raise ApiError(400, "Ungültige Adresse")
         try:
-            info = pve.probe_certificate(host, int(port or pve.DEFAULT_PORT))
+            return pve.probe_certificate(host, port or pve.DEFAULT_PORT)
         except OSError as exc:
             raise ApiError(502, "%s:%s nicht erreichbar (%s)" % (host, port, exc)) from exc
-        return info
 
     def add(self, host, port, fingerprint, auth, actor, name=None):
         host = str(host or "").strip()
         port = int(port or pve.DEFAULT_PORT)
-        try:
-            fingerprint = pve.normalize_fingerprint(fingerprint)
-        except ValueError as exc:
-            raise ApiError(400, str(exc)) from exc
+        fingerprint = pve.normalize_fingerprint(fingerprint)
         log_lines = []
         call = self._bootstrap_call(host, port, fingerprint, auth)
         perms = (call("GET", "/access/permissions", {"path": "/"}) or {}).get("/") or {}
@@ -498,25 +478,19 @@ class Inventory:
                                     "(ID %s). Mit „Verwaltung übernehmen“ verliert die andere Appliance den Zugriff."
                                % owner.group(1), {"takeover": owner.group(1)})
             log_lines.append("Verwaltung von Appliance %s übernommen" % owner.group(1))
-        comment = "Dienstkonto der PVE Cloud Appliance [appliance:%s]" % self.instance_id
         if not any(d.get("realm") == REALM for d in call("GET", "/access/domains") or []):
             call("POST", "/access/domains", dict(REALM_PARAMS, realm=REALM))
             log_lines.append("Realm %s angelegt" % REALM)
         if svc not in users:
-            call("POST", "/access/users", {"userid": svc, "comment": comment})
+            call("POST", "/access/users", {"userid": svc, "comment": self.owner_comment})
             log_lines.append("Dienstkonto %s angelegt" % svc)
         else:
-            call("PUT", "/access/users/%s" % q(svc), {"comment": comment})
+            call("PUT", "/access/users/%s" % q(svc), {"comment": self.owner_comment})
         call("PUT", "/access/acl", {"path": "/", "users": svc, "roles": "Administrator", "propagate": 1})
-        try:
-            call("DELETE", "/access/users/%s/token/%s" % (q(svc), SERVICE_TOKEN))
-        except PveError:
-            pass
-        tok = call("POST", "/access/users/%s/token/%s" % (q(svc), SERVICE_TOKEN),
-                   {"privsep": 0, "comment": "PVE Cloud Appliance"})
+        secret = self._create_token(call, svc, SERVICE_TOKEN, "PVE Cloud Appliance")
         log_lines.append("Token %s erstellt" % SERVICE_TOKENID)
         version = (call("GET", "/version") or {}).get("version")
-        label = (name or (cluster or {}).get("name") or local["name"]).strip()[:64]
+        label = (str(name or "").strip() or (cluster or {}).get("name") or local["name"])[:64]
         with self.file.lock:
             data = self.file.load()
             base = slugify(label)
@@ -528,15 +502,14 @@ class Inventory:
                 "cluster": (cluster or {}).get("name"), "endpoints": endpoints,
                 "nodes": sorted(n["name"] for n in nodes), "added": now(), "added_by": actor, "version": version,
             }
-            with self.secrets.lock:
-                sec = self.secrets.load()
-                sec["connections"][cid] = {"service": {"tokenid": SERVICE_TOKENID, "secret": tok["value"]}, "users": {}, "roles": []}
-                self.secrets.save(sec)
+            with self._secrets_of(cid) as sec:
+                sec.clear()
+                sec["service"] = {"tokenid": SERVICE_TOKENID, "secret": secret}
             self.file.save(data)
         log.info("connection %s (%s) added by %s", cid, host, actor)
         self.refresh(cid)
-        state = self.sync_connection(cid)
-        return {"id": cid, "log": log_lines + (state or {}).get("actions", []), "errors": (state or {}).get("errors", [])}
+        state = self.sync_connection(cid) or {}
+        return {"id": cid, "log": log_lines + state.get("actions", []), "errors": state.get("errors", [])}
 
     @staticmethod
     def _bootstrap_call(host, port, fingerprint, auth):
@@ -581,44 +554,44 @@ class Inventory:
     def remove(self, cid, cleanup=True):
         conn = self.connection(cid)
         out = []
-        if cleanup:
-            call = conn.call
-            try:
-                svc = pve_user(SERVICE_USER)
-                for u in call("GET", "/access/users") or []:
-                    if u["userid"].endswith("@" + REALM) and u["userid"] != svc:
-                        call("DELETE", "/access/users/" + q(u["userid"]))
-                        out.append("Benutzer %s entfernt" % u["userid"])
-                for g in call("GET", "/access/groups") or []:
-                    if g["groupid"].startswith(GROUP_PREFIX):
-                        call("DELETE", "/access/groups/" + q(g["groupid"]))
-                        out.append("Gruppe %s entfernt" % g["groupid"])
-                roles = set((self.secrets.load()["connections"].get(cid) or {}).get("roles") or [])
-                existing = {r["roleid"] for r in call("GET", "/access/roles") or []}
-                used = {a.get("roleid") for a in call("GET", "/access/acl") or []
-                        if not is_managed_principal(a.get("type"), str(a.get("ugid", "")))}
-                for rid in sorted(roles & existing - used):
-                    call("DELETE", "/access/roles/" + q(rid))
-                    out.append("Rolle %s entfernt" % rid)
-                call("DELETE", "/access/domains/" + q(REALM))
-                out.append("Realm %s entfernt" % REALM)
-                call("DELETE", "/access/users/" + q(svc))
-                out.append("Dienstkonto %s entfernt" % svc)
-            except PveError as exc:
-                out.append("Bereinigung unvollständig: %s" % exc.message)
-        with self.file.lock:
-            data = self.file.load()
-            data["connections"].pop(cid, None)
-            self.file.save(data)
-        with self.secrets.lock:
-            sec = self.secrets.load()
-            sec["connections"].pop(cid, None)
-            self.secrets.save(sec)
+        with self._cid_lock(cid):  # no sync or new user token meanwhile
+            if cleanup:
+                try:
+                    self._cleanup(conn.call, cid, out)
+                except PveError as exc:
+                    out.append("Bereinigung unvollständig: %s" % exc.message)
+            for file in (self.file, self.secrets):
+                with file.lock:
+                    data = file.load()
+                    data["connections"].pop(cid, None)
+                    file.save(data)
         with self.lock:
             self.cache.pop(cid, None)
             self.sync_state.pop(cid, None)
         log.info("connection %s removed (%s)", cid, "; ".join(out) or "-")
         return out
+
+    def _cleanup(self, call, cid, out):
+        """Removes everything the appliance created on a host, the service account last."""
+        def delete(kind, ident, label):
+            call("DELETE", "/access/%s/%s" % (kind, q(ident)))
+            out.append("%s %s entfernt" % (label, ident))
+
+        svc = pve_user(SERVICE_USER)
+        for u in call("GET", "/access/users") or []:
+            if is_managed_principal("user", u["userid"]) and u["userid"] != svc:
+                delete("users", u["userid"], "Benutzer")
+        for g in call("GET", "/access/groups") or []:
+            if is_managed_principal("group", g["groupid"]):
+                delete("groups", g["groupid"], "Gruppe")
+        roles = set((self.secrets.load()["connections"].get(cid) or {}).get("roles") or [])
+        existing = {r["roleid"] for r in call("GET", "/access/roles") or []}
+        used = {a.get("roleid") for a in call("GET", "/access/acl") or []
+                if not is_managed_principal(a.get("type"), str(a.get("ugid", "")))}
+        for rid in sorted(roles & existing - used):
+            delete("roles", rid, "Rolle")
+        delete("domains", REALM, "Realm")
+        delete("users", svc, "Dienstkonto")
 
     # ------------------------------------------------------------- placement
     def placement(self, gtype="qemu", cores=1, memory=1024, disk=0, storage=None, allowed_nodes=None):
@@ -667,10 +640,9 @@ class Inventory:
 
     # ---------------------------------------------------------------- status
     def status(self):
-        specs = self.specs()
         out = []
         conns = self.connections()
-        for cid, spec in sorted(specs.items(), key=lambda x: x[1].get("name", x[0]).lower()):
+        for cid, spec in sorted(self.specs().items(), key=lambda x: x[1].get("name", x[0]).lower()):
             entry = self.entry(cid)
             res = entry.get("resources") or []
             conn = conns.get(cid)
@@ -681,10 +653,9 @@ class Inventory:
                           for r in res if r.get("type") == "node"],
                 "endpoints": [dict(e, active=(conn is not None and conn.last_endpoint is not None
                                               and conn.last_endpoint.host == e["host"])) for e in spec.get("endpoints", [])],
-                "guests": sum(1 for r in res if r.get("type") in ("qemu", "lxc")),
+                "guests": sum(map(is_guest, res)),
                 "version": entry.get("version") or spec.get("version"),
                 "ok": entry.get("ok"), "error": entry.get("error"), "checked": entry.get("checked"),
                 "sync": self.sync_state.get(cid), "added": spec.get("added"), "added_by": spec.get("added_by"),
-                "conflicts": [],
             })
         return out

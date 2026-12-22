@@ -1,16 +1,19 @@
-"""Unit tests of the appliance backend: python3 -I tests/run.py"""
+"""Tests of the appliance backend: python3 -I tests/run.py"""
 
 import os
+import shutil
 import sys
 import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "app"))
+tempfile.tempdir = tempfile.mkdtemp(prefix="pve-cloud-tests-")  # removed at the end
+sys.path[:0] = [os.path.join(HERE, "..", "app"), HERE]
 
 import sso as S  # noqa: E402
 import tenancy as T  # noqa: E402
 import appliance as A  # noqa: E402
+import integration  # noqa: E402
 from common import ApiError  # noqa: E402
 
 FAILED = []
@@ -229,5 +232,9 @@ with tempfile.TemporaryDirectory() as td:
         check("restore", open(os.path.join(td2, "instance.key")).read() == "abcdef"
               and not os.path.exists(os.path.join(td2, "tenants.json")))
 
+# ---- the whole appliance against simulated hosts
+integration.run(check)
+
+shutil.rmtree(tempfile.tempdir, ignore_errors=True)
 print("%d test(s) failed" % len(FAILED) if FAILED else "all appliance tests passed")
 sys.exit(1 if FAILED else 0)

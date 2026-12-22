@@ -17,35 +17,22 @@ import secrets
 import socket
 import subprocess
 import tempfile
-import time
 
-from common import ApiError, JsonFile
+from common import ApiError, JsonFile, now, write_file
 
 log = logging.getLogger("pve-cloud")
 
 # files of the state directory that make up the configuration
 STATE_FILES = ("instance.key", "session.key", "secrets.json", "connections.json", "sso.json",
-               "tenants.json", "ssh-keys.json", "settings.json")
+               "tenants.json", "ssh-keys.json", "settings.json", "instance-folders.json")
 MAGIC = b"PVECLOUD-BACKUP\x001"
 KDF_ITER = 600000
 LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 NAME_RE = re.compile(r"^(?:\*\.)?%s(?:\.%s)*$" % (LABEL, LABEL))
 
 
-def uptime():
-    try:
-        with open("/proc/uptime") as fh:
-            return int(float(fh.read().split()[0]))
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def runtime():
-    if os.environ.get("PVE_CLOUD_RUNTIME"):
-        return os.environ["PVE_CLOUD_RUNTIME"]
-    if os.path.exists("/.dockerenv"):
-        return "docker"
-    return "host"
+    return os.environ.get("PVE_CLOUD_RUNTIME") or ("docker" if os.path.exists("/.dockerenv") else "host")
 
 
 def parse_names(raw):
@@ -94,7 +81,7 @@ class Settings:
     def complete_setup(self, user):
         with self.file.lock:
             data = self.file.load()
-            data["setup"] = {"completed": int(time.time()), "by": user}
+            data["setup"] = {"completed": now(), "by": user}
             self.file.save(data)
 
 
@@ -106,26 +93,10 @@ def _openssl(args, data=None, timeout=60):
         raise ApiError(500, "openssl nicht ausführbar: %s" % exc) from exc
 
 
-def _write(path, data, mode):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
 def _install(cert, key, cert_pem, key_pem):
     """Writes key and certificate atomically (the TLS manager is reloaded by the caller)."""
-    _write(key, key_pem, 0o600)
-    _write(cert, cert_pem, 0o644)
+    write_file(key, key_pem, 0o600)
+    write_file(cert, cert_pem, 0o644)
 
 
 def self_signed(cert, key, names, brand="PVE Cloud"):
@@ -198,7 +169,7 @@ def export_backup(state_dir, passphrase, version):
                 files[name] = base64.b64encode(fh.read()).decode()
         except FileNotFoundError:
             continue
-    payload = json.dumps({"format": 1, "version": version, "created": int(time.time()),
+    payload = json.dumps({"format": 1, "version": version, "created": now(),
                           "hostname": socket.gethostname(), "files": files}).encode()
     salt, iv = secrets.token_bytes(16), secrets.token_bytes(16)
     ekey, mkey = _keys(passphrase, salt)
@@ -228,7 +199,7 @@ def read_backup(blob, passphrase):
     for name, b64 in data["files"].items():
         if name in STATE_FILES:
             files[name] = base64.b64decode(b64)
-            if name.endswith(".json"):
+            if name.endswith(".json"):  # must be readable before anything is replaced
                 json.loads(files[name])
     if "sso.json" not in files:
         raise ApiError(400, "Die Sicherung ist unvollständig")
@@ -240,6 +211,6 @@ def restore_backup(state_dir, files):
     for name in STATE_FILES:
         path = os.path.join(state_dir, name)
         if name in files:
-            _write(path, files[name], 0o600)
+            write_file(path, files[name], 0o600)
         elif os.path.exists(path):
             os.unlink(path)

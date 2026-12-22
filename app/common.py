@@ -1,12 +1,15 @@
 """Small helpers shared by the appliance modules (stdlib only)."""
 
+import contextlib
 import copy
 import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
+import urllib.parse
 
 
 class ApiError(Exception):
@@ -28,8 +31,32 @@ def now():
     return int(time.time())
 
 
-def random_token(nbytes=24):
-    return secrets.token_urlsafe(nbytes)
+def q(text):
+    """One URL path segment."""
+    return urllib.parse.quote(str(text), safe="")
+
+
+def truthy(value):
+    """Booleans from forms and JSON: 1, "1", True, "true", "yes", "on"."""
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def write_file(path, data, mode=0o600):
+    """Replaces a file atomically (a crash leaves the old or the new content, never a mix)."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".tmp-")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 class JsonFile:
@@ -69,15 +96,8 @@ class JsonFile:
 
     def save(self, data):
         with self.lock:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            tmp = "%s.%d.tmp" % (self.path, os.getpid())
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=1, sort_keys=True, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.path)
-            self._cache, self._stamp = None, None
+            write_file(self.path, json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+            self._cache = self._stamp = None
 
 
 def read_secret_file(path, nbytes=32):
@@ -85,20 +105,13 @@ def read_secret_file(path, nbytes=32):
     try:
         with open(path, "rb") as fh:
             data = fh.read()
-        if len(data) >= 16:
+        if len(data) >= nbytes:
             return data
     except FileNotFoundError:
         pass
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     data = secrets.token_bytes(nbytes)
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-    os.replace(path + ".tmp", path)
+    write_file(path, data)
     return data
-
-
-ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 
 
 def slugify(text, limit=32):

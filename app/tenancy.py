@@ -9,19 +9,16 @@ The synchronisation mirrors groups and ACLs to the hosts, so Proxmox VE enforces
 Limits (instances, vCPU, memory, disk) and the VMID range are enforced by the API gateway.
 """
 
+import contextlib
 import json
-import logging
 import os
 import re
 import threading
 import time
 import urllib.parse
 
-from common import ApiError, JsonFile, now
+from common import ApiError, JsonFile, now, q, truthy
 from pve import PveError
-
-log = logging.getLogger("pve-cloud")
-q = lambda s: urllib.parse.quote(str(s), safe="")  # noqa: E731
 
 GiB = 1024 ** 3
 MiB = 1024 ** 2
@@ -37,13 +34,12 @@ POOL_ROLE = {"admin": "CloudTenant", "member": "CloudTenant", "viewer": "CloudTe
 BRIDGE_ROLE = "PVESDNUser"
 MANAGED_ROLES = {"CloudTenant", "CloudTenantViewer", "CloudImageUser", BRIDGE_ROLE}
 
-ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 CID = r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?"
+ID_RE = re.compile(r"^" + CID + r"$")
 STORAGE_RE = re.compile(r"^(" + CID + r")/([a-z][a-z0-9\-_.]*[a-z0-9])$")
 BRIDGE_RE = re.compile(r"^(" + CID + r")/([A-Za-z0-9][A-Za-z0-9_.\-]{0,14})(?:/([1-9][0-9]{0,3}))?$")
 VNET_RE = re.compile(r"^(" + CID + r")/([a-z][a-z0-9]{0,7})/([a-z][a-z0-9]{0,7})$")
 
-API_RE = re.compile(r"^/api2/[a-z]+(/.*)$")
 CREATE_RE = re.compile(r"^/nodes/([^/]+)/(qemu|lxc)/?$")
 GUEST_OP_RE = re.compile(r"^/nodes/([^/]+)/(qemu|lxc)/(\d+)/(clone|config|resize)/?$")
 QEMU_DISK_RE = re.compile(r"^(?:(?:ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0)$")
@@ -51,11 +47,8 @@ LXC_DISK_RE = re.compile(r"^(?:rootfs|mp\d+)$")
 RESIZE_RE = re.compile(r"^(\+?)(\d+(?:\.\d+)?)([KMGT]?)$", re.I)
 
 
-class QuotaError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-        self.message = message
+class QuotaError(ApiError):
+    """A request that a tenant limit (or its check) refuses."""
 
 
 # --------------------------------------------------------------------------
@@ -66,10 +59,6 @@ def _int(value, default):
         return int(float(str(value).strip()))
     except (TypeError, ValueError):
         return default
-
-
-def truthy(value):
-    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def parse_size(text):
@@ -296,7 +285,6 @@ def storage_warnings(spec, storages, names, all_cids):
 class TenantStore:
     def __init__(self, state_dir):
         self.file = JsonFile(os.path.join(state_dir, "tenants.json"), {"version": 2, "tenants": {}})
-        self.lock = self.file.lock
 
     def all(self):
         return self.file.load()["tenants"]
@@ -482,7 +470,7 @@ class Provisioner:
         if guests:
             raise ApiError(409, "Der Mandant hat noch %d Instanz(en). Löschen oder verschieben Sie diese zuerst." % len(guests))
         conns = self.inv.connections()
-        for cid, conn in sorted(conns.items()):
+        for _cid, conn in sorted(conns.items()):
             try:
                 pools = {p.get("poolid") for p in conn.call("GET", "/pools") or []}
                 sub = sorted(p for p in pools if p and p.startswith(tid + "/"))
@@ -515,7 +503,7 @@ class Provisioner:
                         self.log.append("Benutzer %s gelöscht" % name)
             for gid in sorted(tgroups):
                 if gid in data["groups"]:
-                    self.sso.delete_group(gid, data=data, commit=False)
+                    self.sso.delete_group(gid, data)
                     self.log.append("Gruppe %s gelöscht" % gid)
             self.sso.commit(data, "tenant")
 
@@ -524,6 +512,8 @@ class Provisioner:
 # Snapshot (inventory cache + guest configs via the service account)
 # --------------------------------------------------------------------------
 class Snapshot:
+    """Guests are identified by (connection id, VMID): each connection has its own VMIDs."""
+
     def __init__(self, tenants, inventory, sso_data, configs):
         self.tenants = tenants
         self.inv = inventory
@@ -531,11 +521,8 @@ class Snapshot:
         self.configs = configs  # ConfigCache
         self.guests = {}
         for g in inventory.guests():
-            try:
-                self.guests[int(g["vmid"])] = g
-            except (KeyError, ValueError):
-                continue
-        self.vmlist = set(self.guests)
+            with contextlib.suppress(KeyError, ValueError):
+                self.guests[(g["connection"], int(g["vmid"]))] = g
 
     def tenant_of_pool(self, pool):
         if not pool:
@@ -545,12 +532,11 @@ class Snapshot:
                 return tid
         return None
 
-    def tenant_of_vmid(self, vmid):
-        g = self.guests.get(vmid)
-        return self.tenant_of_pool(g.get("pool")) if g else None
+    def tenant_of_guest(self, key):
+        return self.tenant_of_pool((self.guests.get(key) or {}).get("pool"))
 
-    def tenant_vmids(self, tid):
-        return {v for v, g in self.guests.items() if self.tenant_of_pool(g.get("pool")) == tid}
+    def tenant_guests(self, tid):
+        return {key for key, g in self.guests.items() if self.tenant_of_pool(g.get("pool")) == tid}
 
     def memberships(self, user):
         groups = set((self.sso["users"].get(user) or {}).get("groups", []))
@@ -570,16 +556,13 @@ class Snapshot:
                 out.append({"userid": name, "role": role})
         return out
 
-    def host_cpus(self, vmid):
-        g = self.guests.get(vmid) or {}
-        return int(self.inv.node_info(g.get("node")).get("cpus") or 1)
+    def host_cpus(self, key):
+        return int(self.inv.node_info((self.guests.get(key) or {}).get("node")).get("cpus") or 1)
 
-    def guest(self, vmid, fresh=False):
+    def guest(self, key, fresh=False):
         """(type, main config, pending config) or None."""
-        g = self.guests.get(vmid)
-        if not g:
-            return None
-        return self.configs.get(g["connection"], g["node"], g["type"], vmid, fresh=fresh)
+        g = self.guests.get(key)
+        return self.configs.get(key, g["node"], g["type"], fresh=fresh) if g else None
 
 
 class ConfigCache:
@@ -590,8 +573,8 @@ class ConfigCache:
         self.lock = threading.Lock()
         self.cache = {}
 
-    def get(self, cid, node, gtype, vmid, fresh=False):
-        key = (cid, vmid)
+    def get(self, key, node, gtype, fresh=False):
+        cid, vmid = key
         t = time.monotonic()
         with self.lock:
             hit = self.cache.get(key)
@@ -625,10 +608,12 @@ def max_resources(gtype, main, pending, host_cpus):
 # Quota enforcement
 # --------------------------------------------------------------------------
 class Gate:
-    def __init__(self, guard, tid, vmid, res, lock, body, dims=DIMS):
+    """Holds the tenant's lock until the request is answered, then reserves the resources."""
+
+    def __init__(self, guard, tid, key, res, lock, body, dims):
         self.guard = guard
         self.tid = tid
-        self.vmid = vmid
+        self.key = key
         self.res = res
         self.dims = dims
         self.lock = lock
@@ -641,7 +626,7 @@ class Gate:
         self.done = True
         try:
             if ok:
-                self.guard.reserve(self.tid, self.vmid, self.res, self.dims)
+                self.guard.reserve(self.tid, self.key, self.res, self.dims)
         finally:
             self.lock.release()
 
@@ -659,9 +644,9 @@ class Guard:
     def snapshot(self, tenants=None):
         return Snapshot(self.store.all() if tenants is None else tenants, self.inv, self.sso.data(), self.configs)
 
-    def reserve(self, tid, vmid, res, dims=DIMS):
+    def reserve(self, tid, key, res, dims):
         with self.mutex:
-            self.reservations.setdefault(tid, {})[vmid] = {"res": dict(res), "dims": tuple(dims), "t": time.monotonic()}
+            self.reservations.setdefault(tid, {})[key] = {"res": dict(res), "dims": tuple(dims), "t": time.monotonic()}
 
     def _lock(self, tid):
         with self.mutex:
@@ -669,32 +654,31 @@ class Guard:
 
     def usage(self, snap, tid, fresh=False):
         per, locked = {}, set()
-        for vmid in snap.tenant_vmids(tid):
-            guest = snap.guest(vmid, fresh=fresh)
+        for key in snap.tenant_guests(tid):
+            guest = snap.guest(key, fresh=fresh)
             if guest is None:
-                g = snap.guests.get(vmid) or {}
+                g = snap.guests[key]
                 # fall back to the cache values of /cluster/resources
-                per[vmid] = {"cpu": int(g.get("maxcpu") or 0), "memory": int(g.get("maxmem") or 0),
-                             "disk": int(g.get("maxdisk") or 0)}
+                per[key] = {"cpu": int(g.get("maxcpu") or 0), "memory": int(g.get("maxmem") or 0),
+                            "disk": int(g.get("maxdisk") or 0)}
                 continue
             gtype, main, pending = guest
-            per[vmid] = max_resources(gtype, main, pending, snap.host_cpus(vmid))
+            per[key] = max_resources(gtype, main, pending, snap.host_cpus(key))
             if "lock" in main:
-                locked.add(vmid)
+                locked.add(key)
         t = time.monotonic()
         with self.mutex:
             resv = self.reservations.get(tid, {})
-            for vmid, entry in list(resv.items()):
+            for key, entry in list(resv.items()):
                 age = t - entry["t"]
-                cur = per.get(vmid)
-                if age > 7200 or (vmid not in snap.vmlist and age > 120):
-                    del resv[vmid]
+                cur = per.get(key)
+                expired = age > 7200 or (key not in snap.guests and age > 120)
+                fulfilled = (cur is not None and key not in locked
+                             and all(cur[d] >= entry["res"][d] for d in entry["dims"]))
+                if expired or fulfilled:
+                    del resv[key]
                     continue
-                if cur is not None and vmid not in locked and all(cur[d] >= entry["res"][d] for d in entry["dims"]):
-                    del resv[vmid]
-                    continue
-                base = cur or ZERO
-                per[vmid] = {d: max(base[d], entry["res"][d]) for d in DIMS}
+                per[key] = {d: max((cur or ZERO)[d], entry["res"][d]) for d in DIMS}
         total = {d: sum(p[d] for p in per.values()) for d in DIMS}
         total["instances"] = len(per)
         return total, per
@@ -721,13 +705,13 @@ class Guard:
         m = GUEST_OP_RE.match(apipath)
         if not m:
             return None
-        gtype, vmid, op = m.group(2), int(m.group(3)), m.group(4)
+        gtype, key, op = m.group(2), (cid, int(m.group(3))), m.group(4)
         if op == "clone" and method == "POST":
-            return self._clone(snap, member_of, vmid, params, body, ctype)
+            return self._clone(snap, member_of, key, params, body, ctype)
         if op == "config" and method in ("POST", "PUT"):
-            return self._change(snap, vmid, lambda conf: apply_config(conf, params, gtype))
+            return self._change(snap, key, lambda conf: apply_config(conf, params, gtype))
         if op == "resize" and method == "PUT":
-            return self._change(snap, vmid, lambda conf: apply_resize(conf, params, gtype))
+            return self._change(snap, key, lambda conf: apply_resize(conf, params, gtype))
         return None
 
     def _target(self, snap, member_of, params, body, ctype):
@@ -756,7 +740,8 @@ class Guard:
         if vmid is None:
             return None
         archive = params.get("archive") if gtype == "qemu" else (params.get("ostemplate") if truthy(params.get("restore")) else None)
-        exists = vmid in snap.vmlist
+        key = (cid, vmid)
+        exists = key in snap.guests
         if exists and not (archive and truthy(params.get("force"))):
             return None
         tid, new_body = self._target(snap, member_of, params, body, ctype)
@@ -778,24 +763,25 @@ class Guard:
             conf = {k: v for k, v in params.items() if relevant_key(k, gtype)}
         host_cpus = int(self.inv.node_info(node).get("cpus") or 1)
         res = guest_resources(gtype, conf, host_cpus)
-        return self._gate(tid, vmid, res, not exists, new_body)
+        return self._gate(tid, key, res, not exists, new_body)
 
-    def _clone(self, snap, member_of, vmid, params, body, ctype):
-        src = snap.guest(vmid, fresh=True)
+    def _clone(self, snap, member_of, key, params, body, ctype):
+        src = snap.guest(key, fresh=True)
         newid = _int(params.get("newid"), None)
-        if src is None or newid is None or newid in snap.vmlist:
+        new_key = (key[0], newid)
+        if src is None or newid is None or new_key in snap.guests:
             return None
         tid, new_body = self._target(snap, member_of, params, body, ctype)
         if tid is None:
             return None
+        self._check_scope(snap.tenants[tid], key[0])
         self._check_range(snap.tenants[tid], newid)
         gtype, main, _pending = src
-        res = guest_resources(gtype, main, snap.host_cpus(vmid))
-        return self._gate(tid, newid, res, True, new_body)
+        return self._gate(tid, new_key, guest_resources(gtype, main, snap.host_cpus(key)), True, new_body)
 
-    def _change(self, snap, vmid, apply):
-        tid = snap.tenant_of_vmid(vmid)
-        guest = snap.guest(vmid, fresh=True)
+    def _change(self, snap, key, apply):
+        tid = snap.tenant_of_guest(key)
+        guest = snap.guest(key, fresh=True)
         if tid is None or guest is None:
             return None
         gtype, main, pending = guest
@@ -804,15 +790,15 @@ class Guard:
         new_conf = apply(merged)
         if new_conf is None:
             return None
-        cpus = snap.host_cpus(vmid)
+        cpus = snap.host_cpus(key)
         old = max_resources(gtype, main, pending, cpus)
         new = guest_resources(gtype, new_conf, cpus)
         if all(new[d] <= old[d] for d in DIMS):
             return None
         growth = {d: max(0, new[d] - old[d]) for d in DIMS}
-        return self._gate(tid, vmid, None, False, None, growth=growth)
+        return self._gate(tid, key, None, False, None, growth=growth)
 
-    def _gate(self, tid, vmid, res, new_instance, body, growth=None):
+    def _gate(self, tid, key, res, new_instance, body, growth=None):
         lock = self._lock(tid)
         if not lock.acquire(timeout=30):
             raise QuotaError(503, "Der Mandant ist gerade beschäftigt – bitte erneut versuchen")
@@ -822,21 +808,21 @@ class Guard:
             if spec is None:
                 lock.release()
                 return None
-            res = self._enforce(snap, spec, vmid, res, new_instance, growth)
+            res = self._enforce(snap, spec, key, res, new_instance, growth)
         except BaseException:
             lock.release()
             raise
         dims = DIMS if growth is None else tuple(d for d in DIMS if growth[d] > 0)
-        return Gate(self, tid, vmid, res, lock, body, dims)
+        return Gate(self, tid, key, res, lock, body, dims)
 
-    def _enforce(self, snap, spec, vmid, res, new_instance, growth=None):
+    def _enforce(self, snap, spec, key, res, new_instance, growth):
         lim = spec.get("limits") or {}
         total, per = self.usage(snap, spec["id"], fresh=True)
-        old = per.get(vmid, ZERO)
+        old = per.get(key, ZERO)
         if growth is not None:
             res = {d: old[d] + growth[d] for d in DIMS}
         new = {d: total[d] - old[d] + res[d] for d in DIMS}
-        count = total["instances"] + (1 if new_instance and vmid not in per else 0)
+        count = total["instances"] + (1 if new_instance and key not in per else 0)
         problems = []
         if lim.get("instances") and count > lim["instances"] and count > total["instances"]:
             problems.append("Instanzen %d von max. %d" % (count, lim["instances"]))

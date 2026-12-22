@@ -10,7 +10,7 @@ import threading
 import time
 import urllib.parse
 
-from common import ApiError, JsonFile, now
+from common import ApiError, JsonFile, now, truthy
 from pveroles import BUILTIN_ROLES
 
 REALM = "pvecloud"          # realm of the mirrored users on every host
@@ -67,7 +67,7 @@ def pve_group(group):
 
 def map_path(path):
     """SSO inventory path -> (connection id or None for all, PVE path)."""
-    m = PATH_RE.match(path or "")
+    m = PATH_RE.fullmatch(path or "")
     if not m:
         raise ValueError("Ungültiger Objektpfad „%s“" % path)
     if path == "/":
@@ -170,20 +170,29 @@ class Sso:
     def data(self):
         return self.file.load()
 
-    def _commit(self, data, reason):
+    def commit(self, data, reason):
         self.file.save(data)
         self.on_change(reason)
+
+    @staticmethod
+    def _known(data, kind, name):
+        """The entry of a user, group or role; 404 if there is none."""
+        try:
+            return data[kind][name]
+        except KeyError:
+            label = {"users": "Benutzer", "groups": "Gruppe", "roles": "Rolle"}[kind]
+            raise ApiError(404, "%s „%s“ nicht gefunden" % (label, name)) from None
 
     def needs_setup(self):
         return not self.data()["users"]
 
     def all_roles(self, data=None):
-        data = data or self.data()
-        roles = {k: {"privs": list(v), "kind": "builtin"} for k, v in BUILTIN_ROLES.items()}
-        roles.update({k: {"privs": list(v), "kind": "system"} for k, v in SYSTEM_ROLES.items()})
-        for k, v in data["roles"].items():
-            roles[k] = {"privs": list(v.get("privs", [])), "kind": "custom", "comment": v.get("comment", "")}
-        return roles
+        custom = (data or self.data())["roles"]
+        return {
+            **{k: {"privs": v, "kind": "builtin"} for k, v in BUILTIN_ROLES.items()},
+            **{k: {"privs": v, "kind": "system"} for k, v in SYSTEM_ROLES.items()},
+            **{k: {"privs": v.get("privs", []), "kind": "custom", "comment": v.get("comment", "")} for k, v in custom.items()},
+        }
 
     def user(self, name, data=None):
         return (data or self.data())["users"].get(name)
@@ -201,19 +210,15 @@ class Sso:
         groups = set(u.get("groups", []))
         roles = self.all_roles(data)
         privs = set()
-        levels = ancestors(path)
-        for level in levels:
+        for level in ancestors(path):
             entries = [e for e in data["acl"] if e["path"] == level and (e.get("propagate", True) or level == path)]
             mine = [e for e in entries if e["ugid"] == "user:" + name]
             if not mine:
                 mine = [e for e in entries if e["ugid"].startswith("group:") and e["ugid"][6:] in groups]
-            if mine:
+            if any(e["role"] == "NoAccess" for e in mine):
                 privs = set()
-                for e in mine:
-                    if e["role"] == "NoAccess":
-                        privs = set()
-                        break
-                    privs.update(roles.get(e["role"], {}).get("privs", []))
+            elif mine:
+                privs = {p for e in mine for p in roles.get(e["role"], {}).get("privs", [])}
         return privs
 
     def has(self, name, priv, path="/"):
@@ -334,7 +339,7 @@ class Sso:
             if data["users"]:
                 raise ApiError(409, "Die Appliance ist bereits eingerichtet")
             check_password_policy(password)
-            if not USER_RE.match(name) or name in RESERVED_USERS:
+            if not USER_RE.fullmatch(name) or name in RESERVED_USERS:
                 raise ApiError(400, "Ungültiger Benutzername")
             data["groups"]["administratoren"] = {"comment": "Administratoren der Appliance", "created": now()}
             data["users"][name] = {
@@ -343,7 +348,7 @@ class Sso:
                 "pwgen": 1, "created": now(),
             }
             data["acl"].append({"path": "/", "ugid": "group:administratoren", "role": "Administrator", "propagate": True})
-            self._commit(data, "setup")
+            self.commit(data, "setup")
 
     # ------------------------------------------------------------ users CRUD
     @staticmethod
@@ -360,16 +365,9 @@ class Sso:
         data = self.data()
         return [self.public_user(k, v) for k, v in sorted(data["users"].items())]
 
-    def _check_groups(self, data, groups):
-        groups = [g for g in groups if g]
-        for g in groups:
-            if g not in data["groups"]:
-                raise ApiError(400, "Gruppe „%s“ existiert nicht" % g)
-        return sorted(set(groups))
-
     def create_user(self, name, fields, password=None):
         name = str(name or "").strip().lower()
-        if not USER_RE.match(name) or name in RESERVED_USERS:
+        if not USER_RE.fullmatch(name) or name in RESERVED_USERS:
             raise ApiError(400, "Ungültiger Benutzername (Kleinbuchstaben, Ziffern, . _ -; nicht „%s“)" % SERVICE_USER)
         with self.file.lock:
             data = self.data()
@@ -382,7 +380,7 @@ class Sso:
             if password:
                 u["pw"] = hash_password(password)
             data["users"][name] = u
-            self._commit(data, "user")
+            self.commit(data, "user")
         return self.public_user(name, u)
 
     def _apply_user_fields(self, data, u, fields):
@@ -393,38 +391,34 @@ class Sso:
                     raise ApiError(400, "Ungültiger Wert für %s" % key)
                 u[key] = val
         if "enable" in fields and fields["enable"] is not None:
-            u["enabled"] = str(fields["enable"]) not in ("0", "false", "False", "")
+            u["enabled"] = truthy(fields["enable"])
         if "expire" in fields and fields["expire"] is not None:
             try:
                 u["expire"] = max(0, int(fields["expire"] or 0))
             except (TypeError, ValueError) as exc:
                 raise ApiError(400, "Ungültiges Ablaufdatum") from exc
         if "groups" in fields and fields["groups"] is not None:
-            groups = fields["groups"]
-            if isinstance(groups, str):
-                groups = [g.strip() for g in groups.split(",")]
-            u["groups"] = self._check_groups(data, groups)
+            for g in fields["groups"]:
+                if g not in data["groups"]:
+                    raise ApiError(400, "Gruppe „%s“ existiert nicht" % g)
+            u["groups"] = sorted(set(fields["groups"]))
 
     def update_user(self, name, fields):
         with self.file.lock:
             data = self.data()
-            u = data["users"].get(name)
-            if not u:
-                raise ApiError(404, "Benutzer „%s“ nicht gefunden" % name)
+            u = self._known(data, "users", name)
             was_enabled = u.get("enabled", True)
             self._apply_user_fields(data, u, fields)
             if was_enabled and not u.get("enabled", True):
                 u["pwgen"] = int(u.get("pwgen", 1)) + 1  # ends running sessions
-            self._commit(data, "user")
+            self.commit(data, "user")
         return self.public_user(name, u)
 
     def set_password(self, name, password):
         check_password_policy(password)
         with self.file.lock:
             data = self.data()
-            u = data["users"].get(name)
-            if not u:
-                raise ApiError(404, "Benutzer „%s“ nicht gefunden" % name)
+            u = self._known(data, "users", name)
             u["pw"] = hash_password(password)
             u["pwgen"] = int(u.get("pwgen", 1)) + 1
             self.file.save(data)
@@ -432,11 +426,10 @@ class Sso:
     def delete_user(self, name):
         with self.file.lock:
             data = self.data()
-            if name not in data["users"]:
-                raise ApiError(404, "Benutzer „%s“ nicht gefunden" % name)
+            self._known(data, "users", name)
             del data["users"][name]
             data["acl"] = [e for e in data["acl"] if e["ugid"] != "user:" + name]
-            self._commit(data, "user")
+            self.commit(data, "user")
 
     # ----------------------------------------------------------------- TOTP
     def totp_begin(self, name):
@@ -469,10 +462,7 @@ class Sso:
     def totp_disable(self, name):
         with self.file.lock:
             data = self.data()
-            u = data["users"].get(name)
-            if not u:
-                raise ApiError(404, "Benutzer „%s“ nicht gefunden" % name)
-            u.pop("totp", None)
+            self._known(data, "users", name).pop("totp", None)
             self.file.save(data)
 
     def recovery_left(self, name):
@@ -488,27 +478,22 @@ class Sso:
             out.append({"groupid": g, "comment": v.get("comment", ""), "members": members, "tenant": v.get("tenant")})
         return out
 
-    def create_group(self, group, comment="", tenant=None, data=None, commit=True):
-        if not GROUP_RE.match(group or ""):
+    def create_group(self, group, comment=""):
+        if not GROUP_RE.fullmatch(group or ""):
             raise ApiError(400, "Ungültiger Gruppenname")
         with self.file.lock:
-            data = data or self.data()
+            data = self.data()
             if group in data["groups"]:
                 raise ApiError(409, "Gruppe „%s“ existiert bereits" % group)
             data["groups"][group] = {"comment": str(comment or "")[:200], "created": now()}
-            if tenant:
-                data["groups"][group]["tenant"] = tenant
-            if commit:
-                self._commit(data, "group")
-        return data
+            self.commit(data, "group")
 
     def update_group(self, group, comment=None, members=None):
         with self.file.lock:
             data = self.data()
-            if group not in data["groups"]:
-                raise ApiError(404, "Gruppe „%s“ nicht gefunden" % group)
+            entry = self._known(data, "groups", group)
             if comment is not None:
-                data["groups"][group]["comment"] = str(comment)[:200]
+                entry["comment"] = str(comment)[:200]
             if members is not None:
                 members = set(members)
                 for m in members:
@@ -521,38 +506,34 @@ class Sso:
                     else:
                         gs.discard(group)
                     u["groups"] = sorted(gs)
-            self._commit(data, "group")
+            self.commit(data, "group")
 
-    def delete_group(self, group, data=None, commit=True):
+    def delete_group(self, group, data=None):
+        """With `data` (caller holds the lock) the change is left for the caller to commit."""
         with self.file.lock:
-            data = data or self.data()
-            if group not in data["groups"]:
-                raise ApiError(404, "Gruppe „%s“ nicht gefunden" % group)
+            commit, data = data is None, data or self.data()
+            self._known(data, "groups", group)
             del data["groups"][group]
             for u in data["users"].values():
                 if group in u.get("groups", []):
                     u["groups"] = [g for g in u["groups"] if g != group]
             data["acl"] = [e for e in data["acl"] if e["ugid"] != "group:" + group]
             if commit:
-                self._commit(data, "group")
-        return data
+                self.commit(data, "group")
 
     # ---------------------------------------------------------------- roles
     def list_roles(self):
-        out = []
-        for name, r in sorted(self.all_roles().items()):
-            out.append({"roleid": name, "privs": ",".join(sorted(r["privs"])), "special": 1 if r["kind"] != "custom" else 0,
-                        "kind": r["kind"], "comment": r.get("comment", "")})
-        return out
+        return [{"roleid": name, "privs": ",".join(sorted(r["privs"])), "special": 1 if r["kind"] != "custom" else 0,
+                 "kind": r["kind"], "comment": r.get("comment", "")} for name, r in sorted(self.all_roles().items())]
 
     def save_role(self, name, privs, comment="", create=False):
-        if not ROLE_RE.match(name or ""):
+        if not ROLE_RE.fullmatch(name or ""):
             raise ApiError(400, "Ungültiger Rollenname")
         if name in BUILTIN_ROLES or name in SYSTEM_ROLES:
             raise ApiError(400, "Eingebaute Rollen können nicht geändert werden")
         if isinstance(privs, str):
             privs = [p.strip() for p in privs.split(",")]
-        privs = sorted(set(p for p in privs if p))
+        privs = sorted({p for p in privs if p})
         bad = [p for p in privs if p not in ALL_PRIVS]
         if bad:
             raise ApiError(400, "Unbekannte Privilegien: %s" % ", ".join(bad))
@@ -560,31 +541,29 @@ class Sso:
             data = self.data()
             if create and name in data["roles"]:
                 raise ApiError(409, "Rolle „%s“ existiert bereits" % name)
-            if not create and name not in data["roles"]:
-                raise ApiError(404, "Rolle „%s“ nicht gefunden" % name)
+            if not create:
+                self._known(data, "roles", name)
             data["roles"][name] = {"privs": privs, "comment": str(comment or "")[:200]}
-            self._commit(data, "role")
+            self.commit(data, "role")
 
     def delete_role(self, name):
         with self.file.lock:
             data = self.data()
-            if name not in data["roles"]:
-                raise ApiError(404, "Rolle „%s“ nicht gefunden" % name)
+            self._known(data, "roles", name)
             if any(e["role"] == name for e in data["acl"]):
                 raise ApiError(409, "Die Rolle wird noch in Berechtigungen verwendet")
             del data["roles"][name]
-            self._commit(data, "role")
+            self.commit(data, "role")
 
     # ------------------------------------------------------------------ ACL
     def list_acl(self):
-        return [dict(e) for e in self.data()["acl"]]
+        return self.data()["acl"]
 
-    def set_acl(self, path, ugids, role, propagate=True, delete=False, data=None, commit=True):
+    def set_acl(self, path, ugids, role, propagate=True, delete=False):
         map_path(path)
         with self.file.lock:
-            data = data or self.data()
-            roles = self.all_roles(data)
-            if role not in roles:
+            data = self.data()
+            if role not in self.all_roles(data):
                 raise ApiError(400, "Rolle „%s“ existiert nicht" % role)
             for ugid in ugids:
                 kind, _, ident = ugid.partition(":")
@@ -598,18 +577,12 @@ class Sso:
                 if not delete:
                     data["acl"].append({"path": path, "ugid": ugid, "role": role, "propagate": bool(propagate)})
             data["acl"].sort(key=lambda e: (e["path"], e["ugid"], e["role"]))
-            if commit:
-                self._commit(data, "acl")
-        return data
-
-    def commit(self, data, reason):
-        with self.file.lock:
-            self._commit(data, reason)
+            self.commit(data, "acl")
 
     # -------------------------------------------------- desired host state
-    def desired_for_connection(self, cid, data=None):
+    def desired_for_connection(self, cid):
         """Users, groups, roles and ACLs that must exist on connection `cid`."""
-        data = data or self.data()
+        data = self.data()
         users = {}
         for name, u in data["users"].items():
             users[pve_user(name)] = {

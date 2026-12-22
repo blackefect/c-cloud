@@ -15,11 +15,11 @@ Only the Python standard library is used.
 
 import base64
 import concurrent.futures
+import contextlib
 import gzip
 import hashlib
 import hmac
 import http.client
-import ipaddress
 import json
 import logging
 import mimetypes
@@ -31,7 +31,6 @@ import signal
 import socket
 import socketserver
 import ssl
-import subprocess
 import sys
 import threading
 import time
@@ -49,7 +48,7 @@ import inventory as inventory_mod  # noqa: E402
 import pve  # noqa: E402
 import sso as sso_mod  # noqa: E402
 import tenancy  # noqa: E402
-from common import ApiError, JsonFile, latin1, read_secret_file  # noqa: E402
+from common import ApiError, JsonFile, latin1, now, q, read_secret_file, truthy, write_file  # noqa: E402
 from pve import PveError  # noqa: E402
 
 CONFIG_FILE = os.environ.get("PVE_CLOUD_CONFIG", "/etc/pve-cloud/config.json")
@@ -87,12 +86,8 @@ log = logging.getLogger("pve-cloud")
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
-    except FileNotFoundError:
-        pass
+        with contextlib.suppress(FileNotFoundError), open(CONFIG_FILE, "r", encoding="utf-8") as fh:
+            cfg.update({k: v for k, v in json.load(fh).items() if k in DEFAULT_CONFIG})
     except Exception as exc:  # noqa: BLE001
         print("pve-cloud: cannot read %s: %s" % (CONFIG_FILE, exc), file=sys.stderr)
     for key in ("listen", "port", "http_port", "public_port", "brand", "state_dir", "cert", "key"):
@@ -120,6 +115,8 @@ DROP_HEADERS = HOP_HEADERS | {
 }
 STATIC_PROXY = ("/novnc/", "/xtermjs/")
 STATIC_PROXY_FILES = {"/qrcode.min.js"}
+TASK_OK = ("OK", "WARNINGS")  # exit status of successful Proxmox VE tasks
+TASK_POLL = 3  # seconds
 CONSOLE_TYPES = {"kvm", "lxc", "shell", "upgrade", "cmd"}
 API_PATH_RE = re.compile(r"^/api2/(json|extjs)(/[^?]*)?(?:\?(.*))?$")
 NODE_PATH_RE = re.compile(r"^/nodes/([^/]+)(?:/.*)?$")
@@ -142,29 +139,8 @@ class QuietAbort(Exception):
 # TLS (own certificate; generated on first start)
 # --------------------------------------------------------------------------
 def ensure_certificate(cert, key, sans):
-    if os.path.isfile(cert) and os.path.isfile(key):
-        return
-    os.makedirs(os.path.dirname(cert), exist_ok=True)
-    host = socket.gethostname()
-    names = ["DNS:%s" % host, "DNS:localhost"]
-    try:
-        fqdn = socket.getfqdn()
-        if fqdn and fqdn != host:
-            names.append("DNS:%s" % fqdn)
-    except OSError:
-        pass
-    for san in sans or []:
-        try:
-            ipaddress.ip_address(san)
-            names.append("IP:%s" % san)
-        except ValueError:
-            names.append("DNS:%s" % san)
-    cmd = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-           "-days", "3650", "-subj", "/CN=%s/O=PVE Cloud Appliance" % host, "-addext",
-           "subjectAltName=%s" % ",".join(dict.fromkeys(names)), "-keyout", key, "-out", cert]
-    subprocess.run(cmd, check=True, capture_output=True, timeout=60)
-    os.chmod(key, 0o600)
-    log.info("self-signed certificate created: %s", cert)
+    if not (os.path.isfile(cert) and os.path.isfile(key)):
+        appliance_mod.self_signed(cert, key, sans or [], CFG["brand"])
 
 
 class TLSManager:
@@ -177,9 +153,9 @@ class TLSManager:
         self._stamp = None
         self._checked = time.monotonic()
         self.generation = 0
-        self.reload(force=True)
+        self.reload()
 
-    def reload(self, force=False):
+    def reload(self, force=True):
         stamp = tuple((p, os.stat(p).st_mtime_ns, os.stat(p).st_size) for p in self.paths)
         if not force and stamp == self._stamp:
             return
@@ -193,13 +169,13 @@ class TLSManager:
         log.info("TLS certificate loaded from %s", self.paths[0])
 
     def context(self):
-        now = time.monotonic()
-        if now - self._checked > self.CHECK_INTERVAL:
+        t = time.monotonic()
+        if t - self._checked > self.CHECK_INTERVAL:
             with self._lock:
-                if now - self._checked > self.CHECK_INTERVAL:
-                    self._checked = now
+                if t - self._checked > self.CHECK_INTERVAL:
+                    self._checked = t
                     try:
-                        self.reload()
+                        self.reload(force=False)
                     except Exception as exc:  # noqa: BLE001
                         log.error("TLS reload failed: %s", exc)
         return self._ctx
@@ -208,10 +184,8 @@ class TLSManager:
         try:
             with open(self.paths[0], "r", encoding="utf-8") as fh:
                 pem = fh.read()
-            der = ssl.PEM_cert_to_DER_cert(pem.split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----\n")
-            info = pve.describe_certificate(der)
-            info["fingerprint"] = pve.fingerprint_of(der)
-            return info
+            end = "-----END CERTIFICATE-----"  # the first one is the server certificate
+            return pve.describe_certificate(ssl.PEM_cert_to_DER_cert(pem.split(end)[0] + end + "\n"))
         except (OSError, ValueError) as exc:
             return {"error": str(exc)}
 
@@ -226,24 +200,14 @@ class LoginLimiter:
         self.lock = threading.Lock()
         self.fails = {}
 
-    def _queue(self, ip):
-        q = self.fails.get(ip)
-        if q is None:
-            return None
-        now = time.monotonic()
-        while q and now - q[0] > self.window:
-            q.popleft()
-        if not q:
-            del self.fails[ip]
-            return None
-        return q
-
     def blocked(self, ip):
-        if self.max <= 0:
-            return False
         with self.lock:
-            q = self._queue(ip)
-            return q is not None and len(q) >= self.max
+            fails = self.fails.get(ip)
+            while fails and time.monotonic() - fails[0] > self.window:
+                fails.popleft()
+            if not fails:
+                self.fails.pop(ip, None)
+            return self.max > 0 and bool(fails) and len(fails) >= self.max
 
     def failure(self, ip):
         with self.lock:
@@ -315,7 +279,6 @@ SSH_KEY_RE = re.compile(
 
 class KeyStore:
     def __init__(self, state_dir):
-        from common import JsonFile  # pylint: disable=import-outside-toplevel
         self.file = JsonFile(os.path.join(state_dir, "ssh-keys.json"), {})
 
     @staticmethod
@@ -345,7 +308,7 @@ class KeyStore:
             if any(k["name"] == name for k in keys):
                 raise ApiError(409, "Ein Schlüssel mit diesem Namen existiert bereits")
             entry = {"name": name, "type": m.group(1), "publickey": pubkey, "fingerprint": self.fingerprint(pubkey),
-                     "created": int(time.time())}
+                     "created": now()}
             keys.append(entry)
             self.file.save(data)
             return entry
@@ -396,11 +359,8 @@ def tunnel(a, b):
                 if not data:
                     other = peer[s]
                     if pending[other]:
-                        try:
-                            other.settimeout(5)
-                            other.sendall(bytes(pending[other]))
-                        except OSError:
-                            pass
+                        other.settimeout(5)
+                        other.sendall(bytes(pending[other]))
                     return
                 pending[peer[s]] += data
             for s in socks:
@@ -412,8 +372,19 @@ def tunnel(a, b):
                     del buf[:n]
                 except want_errors:
                     pass
-    except (OSError, ssl.SSLError, ValueError):
+    except (OSError, ValueError):
         return
+
+
+def ident(match):
+    """First URL segment of a matched route, decoded."""
+    return urllib.parse.unquote(match.group(1))
+
+
+def as_list(val):
+    """List of strings from a JSON list or a comma separated string."""
+    items = val if isinstance(val, list) else str(val or "").split(",")
+    return [x for x in (str(i).strip() for i in items) if x]
 
 
 def qs_get(query, key, default=None):
@@ -435,10 +406,9 @@ class Handler(BaseHTTPRequestHandler):
     cap_cache = {}
     cap_lock = threading.Lock()
     tenant_admin_lock = threading.Lock()
-    maintenance_lock = threading.RLock()
     maintenance_jobs = set()
     folder_file = None
-    ROUTES = []
+    ROUTES = ()
 
     # -- connection setup ---------------------------------------------------
     def setup(self):
@@ -448,17 +418,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             first = sock.recv(1, socket.MSG_PEEK)
         except OSError:
-            raise QuietAbort()
-        if not first:
-            raise QuietAbort()
+            raise QuietAbort() from None
         if first != b"\x16":
-            self._plain_redirect(sock)
+            if first:
+                self._plain_redirect(sock)
             raise QuietAbort()
         try:
             self.request = self.tls.context().wrap_socket(sock, server_side=True)
             self._tls_gen = self.tls.generation
-        except (ssl.SSLError, OSError):
-            raise QuietAbort()
+        except OSError:
+            raise QuietAbort() from None
         super().setup()
 
     def parse_request(self):
@@ -466,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
         # certificate. Close them without an answer instead of serving: the browser retries on
         # a new connection, sees the new certificate and asks the user, instead of silently
         # failing script requests on new connections.
-        if getattr(self, "_tls_gen", None) is not None and self._tls_gen != self.tls.generation:
+        if self._tls_gen != self.tls.generation:
             self.close_connection = True
             return False
         return super().parse_request()
@@ -498,21 +467,12 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def finish(self):
-        try:
+        with contextlib.suppress(OSError):
             super().finish()
-        except OSError:
-            pass
-        finally:
-            for conn, _ep in list(self._ups.values()):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            self._ups = {}
-            try:
-                self.connection.close()
-            except OSError:
-                pass
+        for cid in list(self._ups):
+            self._close_up(cid)
+        with contextlib.suppress(OSError):
+            self.connection.close()
 
     def log_message(self, fmt, *args):
         if CFG.get("debug"):
@@ -540,14 +500,14 @@ class Handler(BaseHTTPRequestHandler):
                 "img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; "
                 "frame-ancestors 'self'; form-action 'self'; base-uri 'none'; object-src 'none'")
 
-    def send_bytes(self, code, body, ctype, reason=None, extra=()):
+    def send_bytes(self, code, body, ctype, reason=None, extra=(), cache="no-store", html=False):
         self.send_response(code, reason)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         for k, v in extra:
             self.send_header(k, v)
-        self.security_headers()
+        self.security_headers(html)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -557,19 +517,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(code, body, "application/json;charset=UTF-8", latin1(reason) if reason else None, extra)
 
     def send_error_json(self, code, message, errors=None):
+        code = code if code < 600 else 502
         obj = {"data": None, "message": message + "\n"}
         if errors:
             obj["errors"] = errors
         self.send_json(code, obj, reason=message)
 
-    def read_exact(self, length):
-        buf = bytearray()
-        while len(buf) < length:
-            chunk = self.rfile.read(min(CHUNK, length - len(buf)))
+    def send_text(self, code, text):
+        self.send_bytes(code, (text + "\n").encode("utf-8"), "text/plain; charset=utf-8")
+
+    def read_body(self, length):
+        """The next `length` bytes of the request body in chunks."""
+        while length > 0:
+            chunk = self.rfile.read(min(CHUNK, length))
             if not chunk:
                 raise QuietAbort()
-            buf += chunk
-        return bytes(buf)
+            length -= len(chunk)
+            self._unread -= len(chunk)
+            yield chunk
+
+    def read_exact(self, length):
+        return b"".join(self.read_body(length))
 
     def request_length(self):
         te = self.headers.get("Transfer-Encoding", "").lower()
@@ -606,27 +574,40 @@ class Handler(BaseHTTPRequestHandler):
     def priv(self, user, privilege, path="/"):
         return self.sso.has(user, privilege, path)
 
-    def need(self, user, privilege):
-        if not self.priv(user, privilege):
-            raise ApiError(403, "Keine Berechtigung (%s auf „/“ in der Appliance erforderlich)" % privilege)
+    def need(self, user, *privileges):
+        """One of the privileges on the whole inventory, else 403."""
+        if not any(self.priv(user, p) for p in privileges):
+            raise ApiError(403, "Keine Berechtigung (%s auf „/“ in der Appliance erforderlich)" % " oder ".join(privileges))
+
+    def need_password(self, user, body, key="password", message="Das Passwort ist falsch"):
+        """Confirms a sensitive action with the user's own password."""
+        if not self.sso.authenticate(user, str(body.get(key) or "")):
+            raise ApiError(403, message, {key: "falsch"})
 
     def user_call(self, cid, user, method, path, params=None, timeout=60, node=None):
+        """API call on a connection with the user's own token (renewed if the host rejects it)."""
         conn = self.inv.connection(cid)
-        token = self.inv.user_token(cid, user)
+
+        def call(force):
+            return conn.call(method, path, params, token=self.inv.user_token(cid, user, force=force),
+                             timeout=timeout, node=node, client_ip=self.client_ip())
         try:
-            return conn.call(method, path, params, token=token, timeout=timeout, node=node, client_ip=self.client_ip())
+            return call(False)
         except PveError as exc:
             if exc.status != 401:
                 raise
-            token = self.inv.user_token(cid, user, force=True)
-            return conn.call(method, path, params, token=token, timeout=timeout, node=node, client_ip=self.client_ip())
+            return call(True)
+
+    @classmethod
+    def clear_caps(cls, *_args):
+        with cls.cap_lock:
+            cls.cap_cache.clear()
 
     def compute_cap(self, user, fresh=False):
-        key = user
-        now = time.monotonic()
+        t = time.monotonic()
         with self.cap_lock:
-            hit = self.cap_cache.get(key)
-            if hit and not fresh and now - hit[1] < 30:
+            hit = self.cap_cache.get(user)
+            if hit and not fresh and t - hit[1] < 30:
                 return hit[0]
         cap = {g: {} for g in list(CAP_GROUPS) + ["access"]}
 
@@ -634,22 +615,16 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return self.user_call(cid, user, "GET", "/access/permissions", timeout=20) or {}
             except (PveError, ApiError) as exc:
-                log.debug("permissions of %s on %s: %s", user, cid, getattr(exc, "message", exc))
+                log.debug("permissions of %s on %s: %s", user, cid, exc.message)
                 return {}
 
         for perms in self.pool.map(fetch, sorted(self.inv.connections())):
-            for path, privs in (perms or {}).items():
-                for priv, val in (privs or {}).items():
-                    if not val:
+            for path, privs in perms.items():
+                for group, rx in CAP_GROUPS.items():
+                    if (group == "dc" and path not in ("/", "/sdn")
+                            or group == "nodes" and path != "/" and not path.startswith("/nodes")):
                         continue
-                    for group, rx in CAP_GROUPS.items():
-                        if not rx.match(priv):
-                            continue
-                        if group == "dc" and path not in ("/", "/sdn"):
-                            continue
-                        if group == "nodes" and not (path == "/" or path.startswith("/nodes")):
-                            continue
-                        cap[group][priv] = 1
+                    cap[group].update({p: 1 for p, val in (privs or {}).items() if val and rx.match(p)})
         if self.priv(user, "Permissions.Modify"):
             cap["access"] = {"User.Modify": 1, "Group.Allocate": 1, "Permissions.Modify": 1, "Realm.Allocate": 1, "Sys.Audit": 1}
         elif self.tenant_admin_groups(user):
@@ -658,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
         with self.cap_lock:
             if len(self.cap_cache) > 2000:
                 self.cap_cache.clear()
-            self.cap_cache[key] = (cap, now)
+            self.cap_cache[user] = (cap, t)
         return cap
 
     def session_info(self, user, fresh=False):
@@ -670,9 +645,11 @@ class Handler(BaseHTTPRequestHandler):
             "connections": len(self.inv.specs()), "pveuser": sso_mod.pve_user(user),
         }
 
+    def groups_of(self, user):
+        return set((self.sso.user(user) or {}).get("groups", []))
+
     def tenant_admin_groups(self, user):
-        u = self.sso.user(user) or {}
-        groups = set(u.get("groups", []))
+        groups = self.groups_of(user)
         out = set()
         for tid in self.tenants.all():
             if tenancy.group_id(tid, "admin") in groups:
@@ -682,15 +659,21 @@ class Handler(BaseHTTPRequestHandler):
     def can_manage(self, user, groups):
         if self.priv(user, "Permissions.Modify"):
             return True
-        allowed = self.tenant_admin_groups(user)
-        groups = set(groups or [])
-        return bool(allowed) and bool(groups) and groups <= allowed
+        return bool(groups) and set(groups) <= self.tenant_admin_groups(user)
 
     # -- dispatch ---------------------------------------------------------------
     def do_GET(self):
+        length = self.request_length()
+        self._unread = length or 0  # body bytes still to be read from the connection
         try:
             self.dispatch()
-        except (QuietAbort, ConnectionError, TimeoutError, socket.timeout, ssl.SSLError):
+            # An early answer (401, 403, 404, ...) leaves the body unread; the next request on
+            # this connection would start in the middle of it.
+            if length is None or self._unread > BUFFER_LIMIT:
+                self.close_connection = True
+            elif self._unread:
+                self.read_exact(self._unread)
+        except (QuietAbort, OSError):
             self.close_connection = True
 
     do_HEAD = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_PATCH = do_GET
@@ -698,30 +681,26 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         if not self.path.startswith("/"):
             return self.send_error_json(400, "Bad Request")
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         try:
             if path.startswith("/api2/"):
                 return self.gateway(self.path)
+            if path.startswith("/cloud/"):
+                return self.cloud_api(path, query)
+            if self.command not in ("GET", "HEAD"):
+                return self.send_error_json(405, "Method Not Allowed")
             if path.startswith(STATIC_PROXY) or path in STATIC_PROXY_FILES:
-                if self.command not in ("GET", "HEAD"):
-                    return self.send_error_json(405, "Method Not Allowed")
                 return self.static_proxy()
             if path == "/console":
-                return self.console()
-            if path.startswith("/cloud/"):
-                return self.cloud_api(path)
-        except ApiError as exc:
+                return self.console(query)
+        except (ApiError, PveError) as exc:
             return self.send_error_json(exc.status, exc.message, exc.errors)
-        except PveError as exc:
-            return self.send_error_json(exc.status if exc.status < 600 else 502, exc.message, exc.errors)
-        if self.command in ("GET", "HEAD"):
-            return self.static(path)
-        return self.send_error_json(405, "Method Not Allowed")
+        return self.static(path)
 
     def static(self, path):
         full = self.files.resolve(path)
         if full is None:
-            return self.send_bytes(404, b"Not Found\n", "text/plain; charset=utf-8")
+            return self.send_text(404, "Not Found")
         ent = self.files.get(full)
         html = ent["ctype"].startswith("text/html")
         inm = self.headers.get("If-None-Match")
@@ -733,25 +712,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return None
         use_gz = ent["gz"] is not None and "gzip" in self.headers.get("Accept-Encoding", "")
-        body = ent["gz"] if use_gz else ent["data"]
-        self.send_response(200)
-        self.send_header("Content-Type", ent["ctype"])
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", ent["etag"])
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Vary", "Accept-Encoding")
-        if use_gz:
-            self.send_header("Content-Encoding", "gzip")
-        self.security_headers(html)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-        return None
+        extra = [("ETag", ent["etag"]), ("Vary", "Accept-Encoding")] + [("Content-Encoding", "gzip")] * use_gz
+        return self.send_bytes(200, ent["gz"] if use_gz else ent["data"], ent["ctype"], extra=extra, cache="no-cache", html=html)
 
     # ===================================================================
     # /cloud/* API
     # ===================================================================
-    def json_body(self, limit=262144):
+    def json_body(self, limit):
         length = self.request_length()
         if length is None or length > limit:
             raise ApiError(400, "Ungültiger Anfrageinhalt")
@@ -770,15 +737,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Ungültiger Anfrageinhalt")
         return data
 
-    def cloud_api(self, path):
-        query = self.path.split("?", 1)[1] if "?" in self.path else ""
-        allowed = []
-        for method, rx, name, auth in self.ROUTES:
+    def cloud_api(self, path, query):
+        """Calls the handler of the route; its result is sent as {data}, None = already answered."""
+        method = self.method = "GET" if self.command == "HEAD" else self.command
+        known = False
+        for want, rx, name, auth in self.ROUTES:
             m = rx.match(path)
-            if not m:
-                continue
-            allowed.append(method)
-            if self.command != method and not (method == "GET" and self.command == "HEAD"):
+            known = known or bool(m)
+            if not m or method != want:
                 continue
             user = None
             if auth:
@@ -789,27 +755,28 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_error_json(403, "Ungültiges CSRF-Token – bitte die Seite neu laden")
             elif method != "GET" and (not self.same_origin() or self.headers.get("X-Requested-With") != "pve-cloud"):
                 return self.send_error_json(403, "CSRF-Prüfung fehlgeschlagen")
-            body = self.json_body() if method in ("POST", "PUT", "DELETE") else {}
+            body = {} if method == "GET" else self.json_body(8 * BUFFER_LIMIT if name == "h_setup_restore" else BUFFER_LIMIT)
             try:
                 result = getattr(self, name)(user, m, body, query)
-            except ApiError as exc:
-                return self.send_error_json(exc.status, exc.message, exc.errors)
-            except tenancy.QuotaError as exc:
-                return self.send_error_json(exc.status, exc.message)
+            except ApiError:
+                raise
+            except PveError as exc:
+                # 401/403 of a host must not look like the end of the appliance session
+                return self.send_error_json(409 if exc.status in (401, 403) else exc.status, exc.message, exc.errors)
             except ValueError as exc:
                 return self.send_error_json(400, str(exc))
-            except PveError as exc:
-                status = 409 if exc.status in (401, 403) else (exc.status if exc.status < 600 else 502)
-                return self.send_error_json(status, exc.message, exc.errors)
             except OSError as exc:
-                log.error("%s %s: %s", self.command, path, exc)
+                log.error("%s %s: %s", method, path, exc)
                 return self.send_error_json(500, "Speicherfehler der Appliance: %s" % exc)
-            if result is None:
-                return None
-            return self.send_json(200, {"data": result})
-        if allowed:
-            return self.send_error_json(405, "Method Not Allowed")
-        return self.send_error_json(404, "Not Found")
+            except Exception:  # noqa: BLE001 - answer even if the input was malformed in an unexpected way
+                log.exception("%s %s failed", method, path)
+                return self.send_error_json(500, "Interner Fehler der Appliance")
+            return None if result is None else self.send_json(200, {"data": result})
+        return self.send_error_json(*((405, "Method Not Allowed") if known else (404, "Not Found")))
+
+    def done(self):
+        """Successful answer without content."""
+        self.send_json(200, {"data": None})
 
     # -- public ------------------------------------------------------------------
     @staticmethod
@@ -849,10 +816,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _drop_setup_code():
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(CFG["setup_code_file"])
-        except OSError:
-            pass
 
     def h_setup(self, _user, _m, body, _q):
         """Step 1 of the first-start setup: setup code + first administrator."""
@@ -863,8 +828,8 @@ class Handler(BaseHTTPRequestHandler):
         if profile:
             try:
                 self.sso.update_user(name, profile)
-            except (ApiError, ValueError) as exc:
-                log.warning("setup: profile of %s not saved: %s", name, getattr(exc, "message", exc))
+            except ApiError as exc:
+                log.warning("setup: profile of %s not saved: %s", name, exc.message)
         self._drop_setup_code()
         self.inv.sync_all()  # mirror the first administrator before the first API call
         log.info("appliance set up by %s, first administrator %s", ip, name)
@@ -899,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
         self._apply_settings(body)
         cert = body.get("certificate") if isinstance(body.get("certificate"), dict) else None
         if cert:
-            self._apply_certificate(cert, reload_later=True)
+            self._apply_certificate(cert)
         self.settings.complete_setup(user)
         log.info("first-start setup completed by %s", user)
         return {"completed": True, "certificate_changed": bool(cert)}
@@ -908,9 +873,7 @@ class Handler(BaseHTTPRequestHandler):
         ticket, _csrf = self.sso.issue_ticket(name)
         self.sso.record_login(name)
         self.limiter.success(self.client_ip())
-        info = self.session_info(name, fresh=True)
-        self.send_json(200, {"data": info}, extra=[self.session_cookie(ticket)])
-        return None
+        self.send_json(200, {"data": self.session_info(name, fresh=True)}, extra=[self.session_cookie(ticket)])
 
     def h_login(self, _user, _m, body, _q):
         ip = self.client_ip()
@@ -963,15 +926,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.sso.update_user(user, fields)
 
     def h_account_password(self, user, _m, body, _q):
-        if not self.sso.authenticate(user, str(body.get("current") or "")):
-            raise ApiError(403, "Das aktuelle Passwort ist falsch")
+        self.need_password(user, body, "current", "Das aktuelle Passwort ist falsch")
         self.sso.set_password(user, str(body.get("password") or ""))
         log.info("password of %s changed", user)
         return self.h_renew(user, None, None, None)
 
     def h_totp_begin(self, user, _m, body, _q):
-        if not self.sso.authenticate(user, str(body.get("password") or "")):
-            raise ApiError(403, "Das Passwort ist falsch")
+        self.need_password(user, body)
         return self.sso.totp_begin(user)
 
     def h_totp_enable(self, user, _m, body, _q):
@@ -980,11 +941,10 @@ class Handler(BaseHTTPRequestHandler):
         return {"recovery": codes}
 
     def h_totp_disable(self, user, _m, body, _q):
-        if not self.sso.authenticate(user, str(body.get("password") or "")):
-            raise ApiError(403, "Das Passwort ist falsch")
+        self.need_password(user, body)
         self.sso.totp_disable(user)
         log.info("TOTP disabled for %s", user)
-        self.send_json(200, {"data": None})
+        self.done()
 
     # -- SSH keys -------------------------------------------------------------------
     def h_keys(self, user, _m, _body, _q):
@@ -994,9 +954,9 @@ class Handler(BaseHTTPRequestHandler):
         return self.keys.add(user, str(body.get("name", "")), str(body.get("publickey", "")))
 
     def h_keys_del(self, user, m, _body, _q):
-        if not self.keys.delete(user, urllib.parse.unquote(m.group(1))):
+        if not self.keys.delete(user, ident(m)):
             raise ApiError(404, "Schlüssel nicht gefunden")
-        self.send_json(200, {"data": None})
+        self.done()
 
     # -- SSO directory --------------------------------------------------------------
     def h_sso_users(self, user, _m, _body, _q):
@@ -1009,9 +969,7 @@ class Handler(BaseHTTPRequestHandler):
         return [u for u in users if u["groups"] and set(u["groups"]) <= allowed]
 
     def h_sso_user_create(self, user, _m, body, _q):
-        groups = body.get("groups") or []
-        if isinstance(groups, str):
-            groups = [g for g in groups.split(",") if g]
+        groups = as_list(body.get("groups"))
         if not self.can_manage(user, groups):
             raise ApiError(403, "Sie dürfen Benutzer nur in den Gruppen Ihres Mandanten anlegen")
         password = body.get("password")
@@ -1019,49 +977,48 @@ class Handler(BaseHTTPRequestHandler):
         log.info("user %s created by %s", res["userid"], user)
         return res
 
-    def _target_user(self, user, name, new_groups=None):
-        u = self.sso.user(name)
-        if not u:
+    def _target_user(self, user, m, new_groups=None):
+        """Name of the user in the URL if `user` may manage them, else 403."""
+        name = ident(m)
+        data = self.sso.data()
+        target = data["users"].get(name)
+        if not target:
             raise ApiError(404, "Benutzer „%s“ nicht gefunden" % name)
-        if not self.can_manage(user, u.get("groups")) or (new_groups is not None and not self.can_manage(user, new_groups)):
+        if not self.priv(user, "Permissions.Modify") and (
+                not self.can_manage(user, target.get("groups"))
+                or new_groups is not None and not self.can_manage(user, new_groups)
+                # own permissions go beyond the tenant: taking over such an account would too
+                or any(e["ugid"] == "user:" + name for e in data["acl"])):
             raise ApiError(403, "Keine Berechtigung für diesen Benutzer")
-        return u
+        return name
 
     def h_sso_user_update(self, user, m, body, _q):
-        name = urllib.parse.unquote(m.group(1))
-        groups = body.get("groups")
-        if isinstance(groups, str):
-            groups = [g for g in groups.split(",") if g]
-        if groups is not None:
-            body = dict(body, groups=groups)
-        self._target_user(user, name, groups)
-        if name == user and str(body.get("enable", "1")) in ("0", "false"):
+        groups = None if body.get("groups") is None else as_list(body["groups"])
+        name = self._target_user(user, m, groups)
+        if name == user and body.get("enable") is not None and not truthy(body["enable"]):
             raise ApiError(400, "Sie können sich nicht selbst sperren")
-        return self.sso.update_user(name, body)
+        return self.sso.update_user(name, dict(body, groups=groups))
 
     def h_sso_user_delete(self, user, m, _body, _q):
-        name = urllib.parse.unquote(m.group(1))
-        self._target_user(user, name)
+        name = self._target_user(user, m)
         if name == user:
             raise ApiError(400, "Sie können sich nicht selbst löschen")
         self.sso.delete_user(name)
         self.keys.drop_user(name)
         log.info("user %s deleted by %s", name, user)
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_sso_user_password(self, user, m, body, _q):
-        name = urllib.parse.unquote(m.group(1))
-        self._target_user(user, name)
+        name = self._target_user(user, m)
         self.sso.set_password(name, str(body.get("password") or ""))
         log.info("password of %s set by %s", name, user)
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_sso_user_totp(self, user, m, _body, _q):
-        name = urllib.parse.unquote(m.group(1))
-        self._target_user(user, name)
+        name = self._target_user(user, m)
         self.sso.totp_disable(name)
         log.info("TOTP of %s reset by %s", name, user)
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_sso_groups(self, user, _m, _body, _q):
         groups = self.sso.list_groups()
@@ -1075,24 +1032,22 @@ class Handler(BaseHTTPRequestHandler):
     def h_sso_group_create(self, user, _m, body, _q):
         self.need(user, "Permissions.Modify")
         self.sso.create_group(str(body.get("groupid") or ""), body.get("comment", ""))
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_sso_group_update(self, user, m, body, _q):
         self.need(user, "Permissions.Modify")
         members = body.get("members")
-        if isinstance(members, str):
-            members = [x for x in members.split(",") if x]
-        self.sso.update_group(urllib.parse.unquote(m.group(1)), body.get("comment"), members)
-        self.send_json(200, {"data": None})
+        self.sso.update_group(ident(m), body.get("comment"), None if members is None else as_list(members))
+        self.done()
 
     def h_sso_group_delete(self, user, m, _body, _q):
         self.need(user, "Permissions.Modify")
-        gid = urllib.parse.unquote(m.group(1))
+        gid = ident(m)
         g = self.sso.data()["groups"].get(gid) or {}
         if g.get("tenant") and g["tenant"] in self.tenants.all():
             raise ApiError(409, "Die Gruppe gehört zum Mandanten „%s“ und wird mit ihm gelöscht" % g["tenant"])
         self.sso.delete_group(gid)
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_sso_roles(self, _user, _m, _body, _q):
         return self.sso.list_roles()
@@ -1103,17 +1058,17 @@ class Handler(BaseHTTPRequestHandler):
     def h_sso_role_create(self, user, _m, body, _q):
         self.need(user, "Permissions.Modify")
         self.sso.save_role(str(body.get("roleid") or ""), body.get("privs") or [], body.get("comment", ""), create=True)
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_sso_role_update(self, user, m, body, _q):
         self.need(user, "Permissions.Modify")
-        self.sso.save_role(urllib.parse.unquote(m.group(1)), body.get("privs") or [], body.get("comment", ""))
-        self.send_json(200, {"data": None})
+        self.sso.save_role(ident(m), body.get("privs") or [], body.get("comment", ""))
+        self.done()
 
     def h_sso_role_delete(self, user, m, _body, _q):
         self.need(user, "Permissions.Modify")
-        self.sso.delete_role(urllib.parse.unquote(m.group(1)))
-        self.send_json(200, {"data": None})
+        self.sso.delete_role(ident(m))
+        self.done()
 
     def h_sso_acl(self, user, _m, _body, _q):
         self.need(user, "Permissions.Modify")
@@ -1121,170 +1076,155 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_sso_acl_put(self, user, _m, body, _q):
         self.need(user, "Permissions.Modify")
-        ugids = ["user:" + u for u in self._list(body.get("users"))] + ["group:" + g for g in self._list(body.get("groups"))]
+        ugids = ["user:" + u for u in as_list(body.get("users"))] + ["group:" + g for g in as_list(body.get("groups"))]
         if not ugids:
             raise ApiError(400, "Benutzer oder Gruppe angeben")
-        for role in self._list(body.get("roles")):
-            self.sso.set_acl(str(body.get("path") or ""), ugids, role, propagate=str(body.get("propagate", 1)) not in ("0", "false"),
-                             delete=str(body.get("delete", 0)) in ("1", "true"))
+        for role in as_list(body.get("roles")):
+            self.sso.set_acl(str(body.get("path") or ""), ugids, role, propagate=truthy(body.get("propagate", 1)),
+                             delete=truthy(body.get("delete")))
         log.info("permissions on %s changed by %s", body.get("path"), user)
-        self.send_json(200, {"data": None})
-
-    @staticmethod
-    def _list(val):
-        if isinstance(val, list):
-            return [str(x) for x in val if str(x)]
-        return [x.strip() for x in str(val or "").split(",") if x.strip()]
+        self.done()
 
     def h_sso_objects(self, user, _m, _body, _q):
         """Inventory objects for the permission editor."""
         self.need(user, "Permissions.Modify")
         out = [{"path": "/", "type": "root", "label": "Rechenzentrum (alle Verbindungen)"}]
-        pools = set()
-        for t in self.tenants.all().values():
-            pools.add(t["id"])
-        for r in self.inv.resources("pool"):
-            pools.add(r.get("pool"))
-        for p in sorted(x for x in pools if x):
+        for p in sorted(set(self.tenants.all()) | {r["pool"] for r in self.inv.resources("pool") if r.get("pool")}):
             out.append({"path": "/pool/" + p, "type": "pool", "label": "Pool / Mandant %s (alle Verbindungen)" % p})
+        resources = sorted(self.inv.resources(), key=lambda x: (x.get("type", ""), str(x.get("id"))))
         for cid, conn in sorted(self.inv.connections().items()):
-            out.append({"path": "/c/" + cid, "type": "connection", "label": conn.name, "connection": cid})
-            for r in sorted(self.inv.resources(), key=lambda x: (x.get("type", ""), str(x.get("id")))):
+            found = {"/c/" + cid: ("connection", conn.name)}
+            for r in resources:
+                t = r.get("type")
                 if r["connection"] != cid:
                     continue
-                t = r.get("type")
-                if t == "node":
-                    out.append({"path": "/c/%s/nodes/%s" % (cid, r["node"]), "type": "node", "label": r["node"], "connection": cid})
-                elif t in ("qemu", "lxc"):
-                    out.append({"path": "/c/%s/vms/%s" % (cid, r["vmid"]), "type": t, "connection": cid,
-                                "label": "%s (%s)" % (r.get("name") or r["vmid"], r["vmid"])})
-                elif t == "storage" and r.get("storage"):
-                    path = "/c/%s/storage/%s" % (cid, r["storage"])
-                    if not any(o["path"] == path for o in out):
-                        out.append({"path": path, "type": "storage", "label": r["storage"], "connection": cid})
-                elif t == "pool":
-                    out.append({"path": "/c/%s/pool/%s" % (cid, r["pool"]), "type": "pool", "label": r["pool"], "connection": cid})
+                if inventory_mod.is_guest(r):
+                    found["/c/%s/vms/%s" % (cid, r["vmid"])] = (t, "%s (%s)" % (r.get("name") or r["vmid"], r["vmid"]))
+                elif t in ("node", "storage", "pool") and r.get(t):  # shared storages appear once per node
+                    found["/c/%s/%s/%s" % (cid, "nodes" if t == "node" else t, r[t])] = (t, r[t])
+            out += [{"path": path, "type": t, "label": label, "connection": cid} for path, (t, label) in found.items()]
         return out
 
     # -- connections ------------------------------------------------------------------
     def h_conns(self, user, _m, _body, _q):
+        status = self.inv.status()
         if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
-            return [{"id": c["id"], "name": c["name"], "kind": c["kind"], "nodes": c["nodes"], "ok": c["ok"]}
-                    for c in self.inv.status()]
-        return self.inv.status()
+            return [{k: c[k] for k in ("id", "name", "kind", "nodes", "ok")} for c in status]
+        return status
+
+    # -- Proxmox Backup Server ----------------------------------------------------------
+    def _pbs_entry(self, m):
+        entry = self.inv.secrets.load().get("pbs", {}).get(m.group(1))
+        if not entry:
+            raise ApiError(404, "Backup Server nicht gefunden")
+        return entry
 
     @staticmethod
-    def _pbs_stores(entry):
-        auth = "PBSAPIToken=%s:%s" % (entry["token"], entry["secret"])
-        rows = pve.request(entry["host"], entry["port"], entry["fingerprint"], "GET",
-                           "/admin/datastore", auth=auth, timeout=12)
+    def _pbs_call(entry, method, path, params=None, timeout=30):
+        return pve.request(entry["host"], entry["port"], entry["fingerprint"], method, path, params,
+                           auth="PBSAPIToken=%s:%s" % (entry["token"], entry["secret"]), timeout=timeout)
+
+    def _pbs_stores(self, entry):
+        rows = self._pbs_call(entry, "GET", "/admin/datastore", timeout=12)
         if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("store"), str) for r in rows):
             raise ApiError(502, "Keine gültige Datastore-Liste vom Backup Server erhalten")
         return sorted(r["store"] for r in rows)
 
-    def h_pbs_admin(self, user, m, body, query):
-        # The stored token can see backups outside a tenant's PVE scope.
+    def h_pbs(self, user, _m, _body, _q):
+        self.need(user, "Sys.Audit", "Sys.Modify")
+        return [dict({k: row[k] for k in ("name", "host", "port", "stores", "checked")}, id=key)
+                for key, row in self.inv.secrets.load().get("pbs", {}).items()]
+
+    def h_pbs_add(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
-        key, action = m.groups()
-        entry = self.inv.secrets.load().get("pbs", {}).get(key)
-        if not entry:
-            raise ApiError(404, "Backup Server nicht gefunden")
-        auth = "PBSAPIToken=%s:%s" % (entry["token"], entry["secret"])
-
-        def call(method, path, params):
-            return pve.request(entry["host"], entry["port"], entry["fingerprint"], method,
-                               path, params, auth=auth, timeout=30)
-
-        if action == "tasks":
-            tasks = call("GET", "/nodes/localhost/tasks", {"limit": 25})
-            return [{k: t.get(k) for k in ("worker-type", "worker-id", "starttime", "endtime", "status")}
-                    for t in tasks or []]
-        write = self.command == "POST"
-        store = body.get("store") if write else qs_get(query, "store")
-        if store not in entry["stores"] or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", store):
-            raise ApiError(400, "Unbekannter Datastore. Bitte die Verbindung aktualisieren.")
-        base = "/admin/datastore/%s/" % store
-        ns = body.get("ns") if write else qs_get(query, "ns")
-        params = {"ns": ns} if ns else {}
-        if action == "status":
-            return call("GET", base + "status", {})
-        if action == "snapshots":
-            rows = call("GET", base + "snapshots", params)
-            fields = ("backup-type", "backup-id", "backup-time", "size", "comment", "protected", "verification")
-            return [{k: row.get(k) for k in fields} for row in rows or []]
-        if action == "verify":
-            params["ignore-verified"] = 0
-            if "snapshot" in body:
-                snap = body["snapshot"]
-                fields = ("backup-type", "backup-id", "backup-time")
-                if not isinstance(snap, dict) or not all(snap.get(k) for k in fields):
-                    raise ApiError(400, "Unvollständige Snapshot-Angabe")
-                params.update({k: snap[k] for k in fields})
-        elif action == "gc":
-            params = {}
-        else:
-            raise ApiError(400, "Unbekannte PBS-Aktion")
-        return {"upid": call("POST", base + action, params)}
-
-    def h_pbs(self, user, m, body, _q):
+        host = str(body.get("host") or "").strip().lower()
+        port = int(body.get("port") or 8007)
+        name = str(body.get("name") or "").strip() or host
+        token = str(body.get("token") or "").strip()
+        secret = str(body.get("secret") or "").strip()
+        if not re.fullmatch(r"[a-z0-9.-]{1,253}|[0-9a-f:]{2,39}", host) or not 1 <= port <= 65535 or len(name) > 80:
+            raise ApiError(400, "Ungültige Adresse, Port oder Anzeigename")
+        if not re.fullmatch(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+", token) or not re.fullmatch(r"[!-~]{1,512}", secret):
+            raise ApiError(400, "Bitte eine vollständige PBS-Token-ID und das zugehörige Secret eingeben")
+        entry = {"name": name, "host": host, "port": port, "token": token, "secret": secret,
+                 "fingerprint": pve.normalize_fingerprint(body.get("fingerprint")), "checked": now()}
+        entry["stores"] = self._pbs_stores(entry)
         vault = self.inv.secrets
-        if self.command in ("GET", "HEAD"):
-            if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
-                raise ApiError(403, "Keine Berechtigung")
-            return [dict(id=key, **{k: row[k] for k in ("name", "host", "port", "stores", "checked")})
-                    for key, row in vault.load().get("pbs", {}).items()]
-        self.need(user, "Sys.Modify")
-        if not m.groups():
-            host = str(body.get("host") or "").strip().lower()
-            port = int(body.get("port") or 8007)
-            name = str(body.get("name") or "").strip() or host
-            token = str(body.get("token") or "").strip()
-            secret = str(body.get("secret") or "").strip()
-            if not re.fullmatch(r"[a-z0-9.-]{1,253}|[0-9a-f:]{2,39}", host) or not 1 <= port <= 65535 or len(name) > 80:
-                raise ApiError(400, "Ungültige Adresse, Port oder Anzeigename")
-            if not re.fullmatch(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+", token) or not re.fullmatch(r"[!-~]{1,512}", secret):
-                raise ApiError(400, "Bitte eine vollständige PBS-Token-ID und das zugehörige Secret eingeben")
-            entry = dict(name=name, host=host, port=port, token=token, secret=secret,
-                         fingerprint=pve.normalize_fingerprint(body.get("fingerprint")))
-            entry.update(stores=self._pbs_stores(entry), checked=int(time.time()))
-            with vault.lock:
-                data = vault.load()
-                servers = data.setdefault("pbs", {})
-                if any((v["host"], v["port"]) == (host, port) for v in servers.values()):
-                    raise ApiError(409, "Dieser Backup Server ist bereits eingetragen")
-                servers[secrets.token_hex(12)] = entry
-                vault.save(data)
-            return {"added": True}
-
-        key = m.group(1)
-        entry = vault.load().get("pbs", {}).get(key)
-        if not entry:
-            raise ApiError(404, "Backup Server nicht gefunden")
-        if self.command == "DELETE":
-            with vault.lock:
-                data = vault.load()
-                data.get("pbs", {}).pop(key, None)
-                vault.save(data)
-            return {"removed": True}
-        stores = self._pbs_stores(entry)
         with vault.lock:
             data = vault.load()
-            if key not in data.get("pbs", {}):
+            servers = data.setdefault("pbs", {})
+            if any((v["host"], v["port"]) == (host, port) for v in servers.values()):
+                raise ApiError(409, "Dieser Backup Server ist bereits eingetragen")
+            servers[secrets.token_hex(12)] = entry
+            vault.save(data)
+        return {"added": True}
+
+    def h_pbs_delete(self, user, m, _body, _q):
+        self.need(user, "Sys.Modify")
+        self._pbs_entry(m)
+        vault = self.inv.secrets
+        with vault.lock:
+            data = vault.load()
+            data["pbs"].pop(m.group(1), None)
+            vault.save(data)
+        return {"removed": True}
+
+    def h_pbs_refresh(self, user, m, body, _q):
+        """Reads the datastores again; "attach" also adds one as a storage of a connection."""
+        self.need(user, "Sys.Modify")
+        entry = self._pbs_entry(m)
+        stores = self._pbs_stores(entry)
+        vault = self.inv.secrets
+        with vault.lock:
+            data = vault.load()
+            if m.group(1) not in data["pbs"]:
                 raise ApiError(404, "Backup Server wurde entfernt")
-            data["pbs"][key].update(stores=stores, checked=int(time.time()))
+            data["pbs"][m.group(1)].update(stores=stores, checked=now())
             vault.save(data)
         if m.group(2) == "attach":
             cid, store = str(body.get("connection") or ""), body.get("datastore")
             storage = str(body.get("storage") or "").strip()
             if cid not in self.inv.specs() or store not in stores or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", storage):
                 raise ApiError(400, "Verbindung, Datastore und Speicher-ID prüfen")
-            params = dict(type="pbs", content="backup", storage=storage, datastore=store,
-                          server=entry["host"], port=entry["port"], fingerprint=entry["fingerprint"],
-                          username=entry["token"], password=entry["secret"])
-            if body.get("namespace"):
-                params["namespace"] = str(body["namespace"]).strip()
-            self.user_call(cid, user, "POST", "/storage", params)
+            self.user_call(cid, user, "POST", "/storage", {
+                "type": "pbs", "content": "backup", "storage": storage, "datastore": store,
+                "server": entry["host"], "port": entry["port"], "fingerprint": entry["fingerprint"],
+                "username": entry["token"], "password": entry["secret"],
+                "namespace": str(body.get("namespace") or "").strip() or None})
         return {"stores": stores}
+
+    def h_pbs_admin(self, user, m, body, query):
+        # The stored token can see backups outside a tenant's PVE scope.
+        self.need(user, "Sys.Modify")
+        entry, action = self._pbs_entry(m), m.group(2)
+        if action == "tasks":
+            fields = ("worker-type", "worker-id", "starttime", "endtime", "status")
+            rows = self._pbs_call(entry, "GET", "/nodes/localhost/tasks", {"limit": 25})
+            return [{k: row.get(k) for k in fields} for row in rows or []]
+
+        def arg(key):
+            return body.get(key) if self.method == "POST" else qs_get(query, key)
+
+        store = arg("store")
+        if store not in entry["stores"] or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", store):
+            raise ApiError(400, "Unbekannter Datastore. Bitte die Verbindung aktualisieren.")
+        path = "/admin/datastore/%s/%s" % (store, action)
+        params = {"ns": arg("ns") or None}
+        if action == "status":
+            return self._pbs_call(entry, "GET", path)
+        if action == "snapshots":
+            fields = ("backup-type", "backup-id", "backup-time", "size", "comment", "protected", "verification")
+            return [{k: row.get(k) for k in fields} for row in self._pbs_call(entry, "GET", path, params) or []]
+        if action == "gc":
+            params = {}
+        else:  # verify
+            params["ignore-verified"] = 0
+            if "snapshot" in body:
+                snap, fields = body["snapshot"], ("backup-type", "backup-id", "backup-time")
+                if not isinstance(snap, dict) or not all(snap.get(k) for k in fields):
+                    raise ApiError(400, "Unvollständige Snapshot-Angabe")
+                params.update({k: snap[k] for k in fields})
+        return {"upid": self._pbs_call(entry, "POST", path, params)}
 
     def h_conn_probe(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
@@ -1294,20 +1234,18 @@ class Handler(BaseHTTPRequestHandler):
         self.need(user, "Sys.Modify")
         auth = body.get("auth") if isinstance(body.get("auth"), dict) else {}
         res = self.inv.add(body.get("host"), body.get("port"), body.get("fingerprint"), auth, user, body.get("name"))
-        with self.cap_lock:
-            self.cap_cache.clear()
+        self.clear_caps()
         return res
 
     def h_conn_update(self, user, m, body, _q):
         self.need(user, "Sys.Modify")
         self.inv.rename(m.group(1), body.get("name"))
-        self.send_json(200, {"data": None})
+        self.done()
 
     def h_conn_delete(self, user, m, _body, query):
         self.need(user, "Sys.Modify")
         out = self.inv.remove(m.group(1), cleanup=qs_get(query, "cleanup", "1") == "1")
-        with self.cap_lock:
-            self.cap_cache.clear()
+        self.clear_caps()
         return {"log": out}
 
     def h_conn_sync(self, user, m, _body, _q):
@@ -1315,23 +1253,18 @@ class Handler(BaseHTTPRequestHandler):
         self.inv.connection(m.group(1))
         self.inv.refresh(m.group(1))
         state = self.inv.sync_connection(m.group(1))
-        with self.cap_lock:
-            self.cap_cache.clear()
-        return state
+        self.clear_caps()
+        return state or {}
 
     # -- placement / migration ------------------------------------------------------
     def allowed_connections(self, user):
         """Connections the user may place guests on (tenant scope), None = all."""
         if self.priv(user, "Permissions.Modify"):
             return None
-        snap_groups = set((self.sso.user(user) or {}).get("groups", []))
-        scopes = []
-        for tid, spec in self.tenants.all().items():
-            if any(tenancy.group_id(tid, r) in snap_groups for r in tenancy.ROLE_ORDER):
-                scopes.append(set(spec.get("connections") or []))
-        if not scopes or any(not s for s in scopes):
-            return None
-        return set().union(*scopes)
+        groups = self.groups_of(user)
+        scopes = [set(spec.get("connections") or []) for tid, spec in self.tenants.all().items()
+                  if any(tenancy.group_id(tid, r) in groups for r in tenancy.ROLE_ORDER)]
+        return set().union(*scopes) if scopes and all(scopes) else None
 
     def h_placement(self, user, _m, _body, query):
         def num(key, default):
@@ -1340,7 +1273,7 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 return default
         allowed = self.allowed_connections(user)
-        excluded = set((self.settings.load().get("maintenance") or {}).keys())
+        excluded = self.settings.load()["maintenance"]
         nodes = {r["node"] for r in self.inv.resources("node")
                  if r["node"] not in excluded and (allowed is None or r["connection"] in allowed)}
         return self.inv.placement(
@@ -1359,47 +1292,34 @@ class Handler(BaseHTTPRequestHandler):
         src, dst = self.inv.node_owner(node), self.inv.node_owner(target)
         if not src or not dst:
             raise ApiError(404, "Host nicht im Inventar")
-        if target in (self.settings.load().get("maintenance") or {}):
+        if target in self.settings.load()["maintenance"]:
             raise ApiError(409, "Der Zielhost befindet sich im Wartungsmodus")
         guest = next((g for g in self.inv.guests() if g["connection"] == src and int(g["vmid"]) == vmid), {})
-        running = guest.get("status") == "running"
-        online = str(body.get("online", 1)) not in ("0", "false") and running
-        base = "/nodes/%s/%s/%d" % (urllib.parse.quote(node, safe=""), gtype, vmid)
-        if src == dst:
-            params = {"target": target}
-            if gtype == "qemu":
-                if online:
-                    params["online"] = 1
-                if body.get("with_local_disks", 1):
-                    params["with-local-disks"] = 1
-                if body.get("target_storage"):
-                    params["targetstorage"] = body["target_storage"]
-            else:
-                if online:
-                    params["restart"] = 1
-                if body.get("target_storage"):
-                    params["targetstorage"] = body["target_storage"]
-            upid = self.user_call(src, user, "POST", base + "/migrate", params)
-            return {"upid": upid, "kind": "cluster"}
-        # between connections: remote migration
+        online = truthy(body.get("online", 1)) and guest.get("status") == "running"
+        base = "/nodes/%s/%s/%d" % (q(node), gtype, vmid)
+        params = {("online" if gtype == "qemu" else "restart"): 1} if online else {}
         target_storage = str(body.get("target_storage") or "").strip()
+        if src == dst:
+            params["target"] = target
+            if gtype == "qemu" and truthy(body.get("with_local_disks", 1)):
+                params["with-local-disks"] = 1
+            if target_storage:  # the two APIs spell this parameter differently
+                params["targetstorage" if gtype == "qemu" else "target-storage"] = target_storage
+            return {"upid": self.user_call(src, user, "POST", base + "/migrate", params), "kind": "cluster"}
+        # between connections: remote migration
         if not target_storage:
             raise ApiError(400, "Für eine Migration zwischen Verbindungen muss ein Ziel-Speicher ausgewählt werden")
         pool = guest.get("pool")
-        tid = None
-        for t in self.tenants.all():
-            if pool and (pool == t or pool.startswith(t + "/")):
-                tid = t
-        if tid:
-            scope = self.tenants.get(tid).get("connections") or []
-            if scope and dst not in scope:
-                raise ApiError(403, "Der Mandant darf auf dieser Verbindung keine Instanzen betreiben")
+        tid = self.guard.snapshot().tenant_of_pool(pool)
+        scope = self.tenants.get(tid).get("connections") if tid else None
+        if scope and dst not in scope:
+            raise ApiError(403, "Der Mandant darf auf dieser Verbindung keine Instanzen betreiben")
         check_path = ("/pool/" + pool) if pool else "/vms/%d" % vmid
         perms = self.user_call(dst, user, "GET", "/access/permissions", {"path": check_path}) or {}
         if not (perms.get(check_path) or {}).get("VM.Allocate"):
             raise ApiError(403, "Sie dürfen auf „%s“ keine Instanzen anlegen (VM.Allocate auf %s)"
                            % (self.inv.connection(dst).name, check_path))
-        if vmid in {int(g["vmid"]) for g in self.inv.guests() if g["connection"] == dst}:
+        if dst in self.inv.vmid_owners(vmid):
             raise ApiError(409, "Die ID %d ist auf dem Ziel bereits vergeben" % vmid)
         dconn = self.inv.connection(dst)
         ep = dconn.ordered_endpoints(target)[0]
@@ -1407,246 +1327,195 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(503, "Ziel ohne Dienstkonto oder Fingerabdruck")
         endpoint = "apitoken=PVEAPIToken=%s=%s,host=%s,port=%d,fingerprint=%s" % (
             dconn.service_token[0], dconn.service_token[1], ep.host, ep.port, ep.fingerprint)
-        params = {"target-endpoint": endpoint, "target-vmid": vmid, "delete": 1,
-                  "target-storage": target_storage,
-                  "target-bridge": str(body.get("target_bridge") or "1")}
-        if gtype == "qemu" and online:
-            params["online"] = 1
-        if gtype == "lxc" and online:
-            params["restart"] = 1
+        params.update({"target-endpoint": endpoint, "target-vmid": vmid, "delete": 1, "target-storage": target_storage,
+                       "target-bridge": str(body.get("target_bridge") or "1")})
         upid = self.user_call(src, user, "POST", base + "/remote_migrate", params)
         log.info("remote migration of %d from %s to %s (%s) by %s", vmid, src, dst, ep.node, user)
         threading.Thread(target=self._after_remote_migration,
                          args=(src, node, upid, dst, pool, vmid, gtype), daemon=True).start()
         return {"upid": upid, "kind": "remote", "target_node": ep.node}
 
+    def _wait_task(self, cid, node, upid, hours=4):
+        """Exit status of a task on a host, None if it does not end in time."""
+        path = "/nodes/%s/tasks/%s/status" % (q(node), q(upid))
+        deadline = time.monotonic() + hours * 3600
+        while time.monotonic() < deadline:
+            with contextlib.suppress(PveError, ApiError):  # the host may be unreachable for a while
+                status = self.inv.connection(cid).call("GET", path, node=node, timeout=15) or {}
+                if status.get("status") == "stopped":
+                    return str(status.get("exitstatus") or "")
+            time.sleep(TASK_POLL)
+        return None
+
+    def _maintenance_record(self, node):
+        """State of a host; a drain that a restart interrupted is reported as an error."""
+        with self.settings.file.lock:
+            data = self.settings.load()
+            record = data["maintenance"].get(node)
+            if record and record.get("state") == "draining" and record.get("job") not in self.maintenance_jobs:
+                record.update(state="error", error="Wartungsmigration wurde durch einen Neustart unterbrochen")
+                self.settings.file.save(data)
+            return record
+
     def h_maintenance(self, user, m, body, _q):
-        node = urllib.parse.unquote(m.group(1))
+        node = ident(m)
         cid = self.inv.node_owner(node)
         if not cid:
             raise ApiError(404, "Host nicht im Inventar")
         path = "/c/%s/nodes/%s" % (cid, node)
-        method = self.command
-        records = self.settings.load().get("maintenance") or {}
-        record = records.get(node)
-        if method == "GET":
-            if not self.priv(user, "Sys.Audit", path) and not self.priv(user, "Sys.Modify", path):
+        may_write = self.priv(user, "Sys.Modify", path)
+        if self.method == "GET":
+            if not may_write and not self.priv(user, "Sys.Audit", path):
                 raise ApiError(403, "Keine Berechtigung")
-            if record and record.get("state") == "draining" and record.get("job") not in self.maintenance_jobs:
-                with self.maintenance_lock, self.settings.file.lock:
-                    data = self.settings.load()
-                    record = (data.get("maintenance") or {}).get(node) or record
-                    if record.get("state") == "draining" and record.get("job") not in self.maintenance_jobs:
-                        record.update({"state": "error", "error": "Wartungsmigration wurde durch einen Neustart unterbrochen"})
-                        self.settings.file.save(data)
-            return record or {"state": "normal"}
-        if not self.priv(user, "Sys.Modify", path):
+            return self._maintenance_record(node) or {"state": "normal"}
+        if not may_write:
             raise ApiError(403, "Keine Berechtigung (Sys.Modify auf Host „%s“ erforderlich)" % node)
-        if method == "DELETE":
-            with self.maintenance_lock:
-                record = (self.settings.load().get("maintenance") or {}).get(node)
-                if record and record.get("state") == "draining":
+        if self.method == "DELETE":
+            with self.settings.file.lock:
+                if (self._maintenance_record(node) or {}).get("state") == "draining":
                     raise ApiError(409, "Die Migrationen laufen noch")
-                with self.settings.file.lock:
-                    data = self.settings.load()
-                    data.setdefault("maintenance", {}).pop(node, None)
-                    self.settings.file.save(data)
+                data = self.settings.load()
+                data["maintenance"].pop(node, None)
+                self.settings.file.save(data)
             log.info("host %s left maintenance mode by %s", node, user)
             return {"state": "normal"}
-        if method != "POST":
-            raise ApiError(405, "Method Not Allowed")
         target = str(body.get("target") or "").strip()
         if not target or target == node:
             raise ApiError(400, "Einen anderen Zielhost auswählen")
-        if not self.inv.node_owner(target):
+        dst = self.inv.node_owner(target)
+        if not dst:
             raise ApiError(404, "Zielhost nicht im Inventar")
-        nodes = {r["node"]: r for r in self.inv.resources("node")}
-        if nodes.get(node, {}).get("status") != "online":
+        online = {r["node"] for r in self.inv.resources("node") if r.get("status") == "online"}
+        if node not in online:
             raise ApiError(409, "Der Quellhost ist nicht online und kann nicht drainiert werden")
-        if nodes.get(target, {}).get("status") != "online":
+        if target not in online:
             raise ApiError(409, "Der Zielhost ist nicht online")
-        maintenance = self.settings.load().get("maintenance") or {}
-        if target in maintenance:
-            raise ApiError(409, "Der Zielhost befindet sich im Wartungsmodus")
-        src, dst = self.inv.node_owner(node), self.inv.node_owner(target)
-        target_storage = str(body.get("target_storage") or "").strip()
-        if src != dst and not target_storage:
+        options = {k: str(body.get(k) or "").strip() or None for k in ("target_storage", "target_bridge")}
+        if cid != dst and not options["target_storage"]:
             raise ApiError(400, "Für eine Migration zwischen Verbindungen muss ein Ziel-Speicher ausgewählt werden")
-        target_bridge = str(body.get("target_bridge") or "").strip()
-        with self.maintenance_lock:
-            if node in (self.settings.load().get("maintenance") or {}):
+        with self.settings.file.lock:
+            data = self.settings.load()
+            if target in data["maintenance"]:
+                raise ApiError(409, "Der Zielhost befindet sich im Wartungsmodus")
+            if node in data["maintenance"]:
                 raise ApiError(409, "Für diesen Host läuft bereits eine Wartungsmigration")
             guests = [g for g in self.inv.guests() if g.get("node") == node]
             job = secrets.token_hex(12)
-            record = {"state": "draining", "job": job, "target": target,
-                      "completed": 0, "total": len(guests), "errors": [], "started": int(time.time())}
-            with self.settings.file.lock:
-                data = self.settings.load()
-                data.setdefault("maintenance", {})[node] = record
-                self.settings.file.save(data)
+            record = data["maintenance"][node] = {
+                "state": "draining", "job": job, "target": target,
+                "completed": 0, "total": len(guests), "errors": [], "started": now()}
             self.maintenance_jobs.add(job)
-        threading.Thread(target=self._maintenance_worker,
-                         args=(node, target, target_storage, target_bridge, user, job, guests),
+            self.settings.file.save(data)
+        threading.Thread(target=self._maintenance_worker, args=(node, dict(options, target=target), user, job, guests),
                          name="maintenance-" + node, daemon=True).start()
         log.info("host %s entered maintenance drain toward %s by %s", node, target, user)
         return record
 
-    def _maintenance_worker(self, node, target, target_storage, target_bridge, user, job, guests):
+    def _maintenance_worker(self, node, options, user, job, guests):
+        """Migrates the guests of a host one after the other and records the progress."""
         errors, done = [], 0
+
         def save(**updates):
             with self.settings.file.lock:
                 data = self.settings.load()
-                item = (data.get("maintenance") or {}).get(node)
-                if not item or item.get("job") != job:
-                    return
-                item.update(updates)
-                self.settings.file.save(data)
+                item = data["maintenance"].get(node)
+                if item and item.get("job") == job:
+                    item.update(updates, completed=done, errors=errors)
+                    self.settings.file.save(data)
         try:
             for guest in guests:
                 try:
-                    result = self.h_migrate(user, None, {
-                        "node": guest["node"], "target": target, "type": guest["type"],
-                        "vmid": guest["vmid"], "target_storage": target_storage or None,
-                        "target_bridge": target_bridge or None, "online": 1, "with_local_disks": 1,
-                    }, None)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append({"vmid": guest.get("vmid"), "name": guest.get("name"),
-                                   "message": getattr(exc, "message", str(exc))})
-                    save(completed=done, errors=errors)
-                    continue
-                deadline = time.monotonic() + 4 * 3600
-                finished = False
-                while time.monotonic() < deadline:
-                    try:
-                        conn = self.inv.connection(self.inv.node_owner(guest["node"]))
-                        status = conn.call("GET", "/nodes/%s/tasks/%s/status" % (q(guest["node"]), q(result["upid"])),
-                                           node=guest["node"], timeout=15) or {}
-                    except (PveError, ApiError, OSError, TimeoutError):
-                        time.sleep(3)
-                        continue
-                    if status.get("status") == "stopped":
-                        if str(status.get("exitstatus", "")).startswith(("OK", "WARNINGS")):
-                            done += 1
-                        else:
-                            errors.append({"vmid": guest.get("vmid"), "name": guest.get("name"),
-                                           "message": str(status.get("exitstatus") or "Migration fehlgeschlagen")})
-                        finished = True
-                        break
-                    time.sleep(3)
-                if not finished:
-                    errors.append({"vmid": guest.get("vmid"), "name": guest.get("name"),
-                                   "message": "Zeitüberschreitung beim Warten auf Migration"})
-                save(completed=done, errors=errors)
-            state = "error" if errors else "maintenance"
-            save(state=state, completed=done, errors=errors, finished=int(time.time()))
+                    result = self.h_migrate(user, None, dict(options, node=node, type=guest["type"], vmid=guest["vmid"]), None)
+                    status = self._wait_task(guest["connection"], node, result["upid"])
+                    if status is None:
+                        error = "Zeitüberschreitung beim Warten auf Migration"
+                    else:
+                        error = None if status.startswith(TASK_OK) else status or "Migration fehlgeschlagen"
+                except (ApiError, PveError, OSError) as exc:
+                    error = getattr(exc, "message", str(exc))
+                if error:
+                    errors.append({"vmid": guest["vmid"], "name": guest.get("name"), "message": error})
+                else:
+                    done += 1
+                save()
+            save(state="error" if errors else "maintenance", finished=now())
         except Exception as exc:  # noqa: BLE001
             log.exception("maintenance drain of %s failed", node)
-            save(state="error", errors=errors + [{"message": str(exc)}], finished=int(time.time()))
+            errors.append({"message": str(exc)})
+            save(state="error", finished=now())
         finally:
             self.maintenance_jobs.discard(job)
 
     def h_instance_folders(self, user, _m, body, _q):
-        key = str(user)
         store = self.folder_file
         with store.lock:
             data = store.load()
-            users = data.setdefault("users", {})
-            current = users.get(key) or {"folders": [], "assignments": {}}
-            if self.command == "GET":
-                return current
-            if self.command != "PUT":
-                raise ApiError(405, "Method Not Allowed")
-            folders = body.get("folders")
-            assignments = body.get("assignments")
+            if self.method == "GET":
+                return data["users"].get(user) or {"folders": [], "assignments": {}}
+            folders, assignments = body.get("folders"), body.get("assignments")
             if not isinstance(folders, list) or not isinstance(assignments, dict):
                 raise ApiError(400, "Ordner und Zuordnungen fehlen")
-            clean = []
-            for path in folders:
-                path = str(path).strip()
-                parts = path.split("/")
-                if len(parts) > 8 or any(not p or len(p) > 64 or not re.fullmatch(r"[\w .()-]+", p, re.UNICODE) for p in parts):
-                    raise ApiError(400, "Ungültiger Ordnername")
-                if path not in clean:
-                    clean.append(path)
-            if len(clean) > 200 or len(assignments) > 5000:
+            valid = {str(path).strip() for path in folders}
+            if len(valid) > 200 or len(assignments) > 5000:
                 raise ApiError(400, "Zu viele Ordner oder Instanzen")
-            valid = set(clean)
-            for path in clean:
-                parent = path.rsplit("/", 1)[0] if "/" in path else ""
-                if parent and parent not in valid:
-                    raise ApiError(400, "Übergeordneter Ordner „%s“ fehlt" % parent)
-            out = {}
-            for ident, path in assignments.items():
-                ident, path = str(ident), str(path or "")
-                if not re.fullmatch(r"[\w.-]{1,80}:(qemu|lxc)/\d+", ident):
-                    raise ApiError(400, "Ungültige Instanzzuordnung")
-                if path and path not in valid:
-                    raise ApiError(400, "Der zugewiesene Ordner existiert nicht")
-                if path:
-                    out[ident] = path
-            users[key] = {"folders": sorted(clean, key=str.casefold), "assignments": out}
+            for path in valid:
+                parts = path.split("/")
+                if len(parts) > 8 or not all(re.fullmatch(r"[\w .()-]{1,64}", p) for p in parts):
+                    raise ApiError(400, "Ungültiger Ordnername")
+                if len(parts) > 1 and "/".join(parts[:-1]) not in valid:
+                    raise ApiError(400, "Übergeordneter Ordner „%s“ fehlt" % "/".join(parts[:-1]))
+            assignments = {guest: path for guest, path in assignments.items() if path}
+            if not all(re.fullmatch(r"[\w.-]{1,80}:(qemu|lxc)/\d+", guest) for guest in assignments):
+                raise ApiError(400, "Ungültige Instanzzuordnung")
+            if not all(isinstance(path, str) and path in valid for path in assignments.values()):
+                raise ApiError(400, "Der zugewiesene Ordner existiert nicht")
+            data["users"][user] = {"folders": sorted(valid, key=str.casefold), "assignments": assignments}
             store.save(data)
-            return users[key]
+            return data["users"][user]
 
     def _after_remote_migration(self, src, node, upid, dst, pool, vmid, gtype):
         """Restores guest pool and folder placement after remote_migrate completes."""
-        conn = self.inv.connection(src)
-        for _ in range(4 * 3600 // 5):
+        if not (self._wait_task(src, node, upid) or "").startswith(TASK_OK):
+            return
+        if pool:
             try:
-                st = conn.call("GET", "/nodes/%s/tasks/%s/status" % (urllib.parse.quote(node, safe=""),
-                                                                      urllib.parse.quote(upid, safe="")), node=node)
-            except (PveError, ApiError):
-                st = {}
-            if st.get("status") == "stopped":
-                if str(st.get("exitstatus", "")).startswith(("OK", "WARNINGS")):
-                    if pool:
-                        try:
-                            dconn = self.inv.connection(dst)
-                            pools = {p.get("poolid") for p in dconn.call("GET", "/pools") or []}
-                            if pool not in pools:
-                                dconn.call("POST", "/pools", {"poolid": pool})
-                            dconn.call("PUT", "/pools", {"poolid": pool, "vms": vmid, "allow-move": 1})
-                            log.info("migrated guest %d added to pool %s on %s", vmid, pool, dst)
-                        except (PveError, ApiError) as exc:
-                            log.error("pool assignment after migration of %d failed: %s", vmid, getattr(exc, "message", exc))
-                    try:
-                        old_key = "%s:%s/%d" % (src, gtype, vmid)
-                        new_key = "%s:%s/%d" % (dst, gtype, vmid)
-                        with self.folder_file.lock:
-                            data = self.folder_file.load()
-                            changed = False
-                            for prefs in (data.get("users") or {}).values():
-                                assignments = prefs.get("assignments") or {}
-                                if old_key in assignments:
-                                    assignments[new_key] = assignments.pop(old_key)
-                                    changed = True
-                            if changed:
-                                self.folder_file.save(data)
-                    except (OSError, ValueError, AttributeError) as exc:
-                        log.error("folder assignment after migration of %d failed: %s", vmid, exc)
-                return
-            time.sleep(5)
+                call = self.inv.connection(dst).call
+                if pool not in {p.get("poolid") for p in call("GET", "/pools") or []}:
+                    call("POST", "/pools", {"poolid": pool})
+                call("PUT", "/pools", {"poolid": pool, "vms": vmid, "allow-move": 1})
+                log.info("migrated guest %d added to pool %s on %s", vmid, pool, dst)
+            except (PveError, ApiError) as exc:
+                log.error("pool assignment after migration of %d failed: %s", vmid, exc.message)
+        old_key, new_key = ("%s:%s/%d" % (cid, gtype, vmid) for cid in (src, dst))
+        try:
+            with self.folder_file.lock:
+                data = self.folder_file.load()
+                moved = [p["assignments"] for p in data["users"].values() if old_key in p["assignments"]]
+                for assignments in moved:
+                    assignments[new_key] = assignments.pop(old_key)
+                if moved:
+                    self.folder_file.save(data)
+        except (OSError, ValueError) as exc:
+            log.error("folder assignment after migration of %d failed: %s", vmid, exc)
 
     # -- appliance ----------------------------------------------------------------------
     STARTED = time.time()
 
     def h_appliance(self, user, _m, _body, _q):
-        if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
-            raise ApiError(403, "Keine Berechtigung")
+        self.need(user, "Sys.Audit", "Sys.Modify")
         st = self.settings.load()
         return {
             "version": VERSION, "runtime": appliance_mod.runtime(), "hostname": socket.gethostname(),
             "uptime": int(time.time() - self.STARTED), "state_dir": CFG["state_dir"],
-            "brand": self.brand(), "names": st.get("names") or [], "setup": st.get("setup") or {},
+            "brand": self.brand(), "names": st["names"], "setup": st["setup"],
             "certificate": self.tls.info(), "ports": {"https": CFG["port"], "http": CFG["http_port"]},
             "connections": len(self.inv.specs()), "users": len(self.sso.data()["users"]),
             "python": sys.version.split()[0],
         }
 
     def h_network_labels(self, user, _m, body, _q):
-        if self.command == "GET":
-            if not (self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")):
-                raise ApiError(403, "Keine Berechtigung")
+        if self.method == "GET":
+            self.need(user, "Sys.Audit", "Sys.Modify")
             return self.settings.load().get("network_labels") or {}
         self.need(user, "Sys.Modify")
         labels = body.get("labels") or {}
@@ -1672,8 +1541,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(brand) > 40:
                 raise ApiError(400, "Der Name darf höchstens 40 Zeichen haben", {"brand": "höchstens 40 Zeichen"})
             self.settings.update(brand=brand)
+            self.sso.issuer = self.brand()
 
-    def _apply_certificate(self, cert, reload_later=False):
+    def _apply_certificate(self, cert):
         mode = cert.get("mode")
         if mode == "self-signed":
             names = appliance_mod.parse_names(cert.get("names"))
@@ -1683,10 +1553,7 @@ class Handler(BaseHTTPRequestHandler):
             appliance_mod.custom_certificate(CFG["cert"], CFG["key"], cert.get("cert"), cert.get("key"))
         else:
             raise ApiError(400, "Unbekannte Zertifikatsart", {"mode": "self-signed oder custom"})
-        if reload_later:  # answer over the current connection first
-            threading.Timer(1.0, lambda: Handler.tls.reload(force=True)).start()
-        else:
-            Handler.tls.reload(force=True)
+        threading.Timer(1.0, self.tls.reload).start()  # answer over the current connection first
 
     def h_appliance_settings(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
@@ -1695,13 +1562,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_appliance_certificate(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
-        self._apply_certificate(body, reload_later=True)
+        self._apply_certificate(body)
         return {"changed": True}
 
     def h_appliance_export(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
-        if not self.sso.authenticate(user, str(body.get("password") or "")):
-            raise ApiError(403, "Ihr Kennwort ist falsch", {"password": "falsch"})
+        self.need_password(user, body, message="Ihr Kennwort ist falsch")
         blob = appliance_mod.export_backup(CFG["state_dir"], str(body.get("passphrase") or ""), VERSION)
         log.info("configuration backup exported by %s", user)
         name = "pve-cloud-%s-%s.pvecbak" % (re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname()) or "appliance",
@@ -1721,30 +1587,23 @@ class Handler(BaseHTTPRequestHandler):
         with self.tenant_admin_lock:
             all_tenants = self.tenants.all()
             existing = all_tenants.get(tid) if tid else None
-            try:
-                if self.command == "POST" and not tid:
-                    spec = tenancy.normalize_spec(body, None, all_tenants, known_cids=cids)
-                    if spec["id"] in all_tenants:
-                        raise ApiError(409, "Ein Mandant mit der ID „%s“ existiert bereits" % spec["id"])
-                    if spec["id"] + "-admins" in self.sso.data()["groups"]:
-                        raise ApiError(409, "Es gibt bereits SSO-Gruppen mit diesem Namen")
-                    action = "created"
-                elif existing is None:
-                    raise ApiError(404, "Mandant nicht gefunden")
-                elif self.command == "POST" and repair:
-                    spec, action = existing, "repaired"
-                elif self.command == "PUT" and not repair:
-                    spec = tenancy.normalize_spec(body, tid, all_tenants, existing, known_cids=cids)
-                    action = "updated"
-                elif self.command == "DELETE" and not repair:
-                    prov.remove(existing, delete_users=qs_get(query, "users") == "1")
-                    self.tenants.delete(tid)
-                    log.info("tenant %s deleted by %s (%s)", tid, user, "; ".join(prov.log) or "-")
-                    return {"log": prov.log}
-                else:
-                    raise ApiError(405, "Method Not Allowed")
-            except ValueError as exc:
-                raise ApiError(400, str(exc)) from exc
+            if tid and existing is None:
+                raise ApiError(404, "Mandant nicht gefunden")
+            if self.method == "DELETE":
+                prov.remove(existing, delete_users=qs_get(query, "users") == "1")
+                self.tenants.delete(tid)
+                log.info("tenant %s deleted by %s (%s)", tid, user, "; ".join(prov.log) or "-")
+                return {"log": prov.log}
+            if repair:
+                spec, action = existing, "repaired"
+            else:
+                spec = tenancy.normalize_spec(body, tid, all_tenants, existing, known_cids=cids)
+                action = "updated" if tid else "created"
+            if not tid:
+                if spec["id"] in all_tenants:
+                    raise ApiError(409, "Ein Mandant mit der ID „%s“ existiert bereits" % spec["id"])
+                if spec["id"] + "-admins" in self.sso.data()["groups"]:
+                    raise ApiError(409, "Es gibt bereits SSO-Gruppen mit diesem Namen")
             self.tenants.put(spec)
             try:
                 prov.apply(spec)
@@ -1754,21 +1613,25 @@ class Handler(BaseHTTPRequestHandler):
             if repair:
                 self.inv.request_sync("repair")
             log.info("tenant %s %s by %s (%s)", spec["id"], action, user, "; ".join(prov.log) or "-")
-            with self.cap_lock:
-                self.cap_cache.clear()
+            self.clear_caps()
             return {"tenant": spec, "log": prov.log}
 
     # ===================================================================
     # Gateway /api2/json/*
     # ===================================================================
+    @staticmethod
+    def canonical(path):
+        """The path as Proxmox VE sees it (decoded, no empty segments): all checks use this form."""
+        return re.sub(r"/+", "/", urllib.parse.unquote(path or "/"))
+
     def route(self, apipath, query, body):
+        """(connection, node or None) that answers a request."""
         m = NODE_PATH_RE.match(apipath)
         if m:
-            node = urllib.parse.unquote(m.group(1))
-            cid = self.inv.node_owner(node)
+            cid = self.inv.node_owner(m.group(1))
             if not cid:
-                raise ApiError(404, "Host „%s“ ist nicht im Inventar" % node)
-            return cid, node
+                raise ApiError(404, "Host „%s“ ist nicht im Inventar" % m.group(1))
+            return cid, m.group(1)
         conns = self.inv.connections()
         if not conns:
             raise ApiError(503, "Es ist noch kein Host verbunden – unter „Hosts & Cluster“ einen Host hinzufügen")
@@ -1778,13 +1641,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "Unbekannte Verbindung „%s“" % hdr)
             return hdr, None
         if apipath.rstrip("/") == "/pools":
-            vms = qs_get(query, "vms")
-            if vms is None and body:
-                vms = qs_get(body.decode("utf-8", "replace"), "vms")
-            owners = set()
-            for v in re.split(r"[,;\s]+", vms or ""):
-                if v.isdigit():
-                    owners.update(self.inv.vmid_owners(int(v)))
+            vms = qs_get(query, "vms") or qs_get((body or b"").decode("utf-8", "replace"), "vms") or ""
+            owners = {cid for v in re.split(r"[,;\s]+", vms) if v.isdigit() for cid in self.inv.vmid_owners(int(v))}
             if len(owners) == 1:
                 return owners.pop(), None
         if len(conns) == 1:
@@ -1798,15 +1656,14 @@ class Handler(BaseHTTPRequestHandler):
         m = API_PATH_RE.match(target)
         if not m:
             return self.send_error_json(400, "Bad Request")
-        apipath, query = m.group(2) or "/", m.group(3) or ""
-        is_ws = self.headers.get("Upgrade", "").lower() == "websocket"
+        apipath, query = self.canonical(m.group(2)), m.group(3) or ""
+        key = apipath.rstrip("/") or "/"
         if self.command not in ("GET", "HEAD") and not self.csrf_ok(user):
             return self.send_error_json(401, "Permission check failed (invalid CSRF token)")
-        if apipath.startswith("/access") and not (self.command == "GET" and apipath.rstrip("/") == "/access/permissions"):
+        if apipath.startswith("/access") and not (self.command == "GET" and key == "/access/permissions"):
             return self.send_error_json(403, "Benutzer und Rechte werden in der Appliance verwaltet (Zugriff → SSO)")
-        if is_ws:
+        if self.headers.get("Upgrade", "").lower() == "websocket":
             return self.gateway_ws(user, apipath, target)
-        key = apipath.rstrip("/") or "/"
         if self.command == "GET" and key in AGGREGATES and not (key == "/pools" and self.headers.get("X-PVE-Connection")):
             return self.aggregate(user, key, query)
         length = self.request_length()
@@ -1814,46 +1671,42 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error_json(411, "Length Required")
         body = self.read_exact(length) if length <= BUFFER_LIMIT else None
         cid, node = self.route(apipath, query, body)
-        conn = self.inv.connection(cid)
-
-        create = tenancy.CREATE_RE.match(apipath)
-        if self.command == "POST" and create:
-            target_node = urllib.parse.unquote(create.group(1))
-            if target_node in (self.settings.load().get("maintenance") or {}):
-                return self.send_error_json(409, "Der Host befindet sich im Wartungsmodus und nimmt keine neuen Instanzen an")
 
         gate = None
-        if self.command in ("POST", "PUT") and (tenancy.CREATE_RE.match(apipath) or tenancy.GUEST_OP_RE.match(apipath)):
+        create, guest_op = tenancy.CREATE_RE.match(apipath), tenancy.GUEST_OP_RE.match(apipath)
+        if self.command in ("POST", "PUT") and (create or guest_op):
             if body is None:
                 return self.send_error_json(413, "Request Entity Too Large")
+            ctype = self.headers.get("Content-Type", "")
+            if self.command == "POST" and (create or guest_op.group(4) == "clone"):
+                place = None if create else tenancy.parse_params(query, body, ctype).get("target")
+                if (place or node) in self.settings.load()["maintenance"]:
+                    raise ApiError(409, "Der Host befindet sich im Wartungsmodus und nimmt keine neuen Instanzen an")
             try:
-                gate = self.guard.check(user, cid, self.command, apipath, query, body, self.headers.get("Content-Type", ""),
+                gate = self.guard.check(user, cid, self.command, apipath, query, body, ctype,
                                         lambda meth, p, params=None: self.user_call(cid, user, meth, p, params, node=node))
             except tenancy.QuotaError as exc:
                 log.info("tenant limit: %s %s by %s: %s", self.command, apipath, user, exc.message)
-                return self.send_error_json(exc.status, exc.message)
+                raise
             if gate is not None and gate.body is not None:
                 body = gate.body
                 length = len(body)
 
+        conn = self.inv.connection(cid)
         resp = None
         try:
-            token = self.inv.user_token(cid, user)
-            resp = self._forward(conn, node, target, body, length, token)
-            if resp is not None and resp.status == 401 and body is not None:
+            resp = self._forward(conn, node, target, body, length, self.inv.user_token(cid, user))
+            if resp.status == 401 and body is not None:
                 resp.read()
-                token = self.inv.user_token(cid, user, force=True)
-                resp = self._forward(conn, node, target, body, length, token)
+                resp = self._forward(conn, node, target, body, length, self.inv.user_token(cid, user, force=True))
         finally:
             if gate is not None:
                 gate.finish(resp is not None and 200 <= resp.status < 300)
-        if resp is None:
-            return None
         try:
             self._relay(resp)
         except (OSError, http.client.HTTPException):
             self._close_up(cid)
-            raise QuietAbort()
+            raise QuietAbort() from None
         if resp.will_close:
             self._close_up(cid)
         return None
@@ -1861,12 +1714,11 @@ class Handler(BaseHTTPRequestHandler):
     def _close_up(self, cid):
         item = self._ups.pop(cid, None)
         if item:
-            try:
+            with contextlib.suppress(OSError):
                 item[0].close()
-            except OSError:
-                pass
 
     def _forward(self, conn, node, target, body, length, token):
+        """Sends the request to the connection; body None = stream it from the client."""
         headers = [(k, v) for k, v in self.headers.items() if k.lower() not in DROP_HEADERS]
         headers += [("Authorization", pve.token_header(*token)), ("X-Forwarded-For", self.client_ip()),
                     ("X-Forwarded-Proto", "https")]
@@ -1876,7 +1728,6 @@ class Handler(BaseHTTPRequestHandler):
             cached = self._ups.get(conn.id)
             reused = (attempt == 1 and cached is not None and body is not None
                       and (node is None or cached[1].node == node or len(conn.endpoints) == 1))
-            ep = None
             try:
                 if reused:
                     up, ep = cached
@@ -1889,32 +1740,19 @@ class Handler(BaseHTTPRequestHandler):
                 for k, v in headers:
                     up.putheader(k, v)
                 up.endheaders()
-                if body is not None:
-                    if body:
-                        up.send(body)
-                else:
-                    remaining = length
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(CHUNK, remaining))
-                        if not chunk:
-                            raise QuietAbort()
-                        up.send(chunk)
-                        remaining -= len(chunk)
+                for chunk in self.read_body(length) if body is None else [body] if body else []:
+                    up.send(chunk)
                 return up.getresponse()
-            except QuietAbort:
-                raise
-            except PveError as exc:
-                self.send_error_json(exc.status if exc.status < 600 else 502, exc.message)
-                return None
             except (OSError, http.client.HTTPException) as exc:
                 self._close_up(conn.id)
-                if attempt == 1 and body is not None:
-                    if not reused and ep is not None:
+                # A kept connection may have been closed by the host. After a failure on a fresh
+                # one only reads are repeated: the host may already be executing a write.
+                if attempt == 1 and body is not None and (reused or self.command in ("GET", "HEAD")):
+                    if not reused:
                         conn.mark(ep, False)  # try the next endpoint
                     continue
                 log.error("upstream error %s %s via %s: %s", self.command, target.split("?")[0], conn.name, exc)
-                self.send_error_json(502, "„%s“ nicht erreichbar (%s)" % (conn.name, exc))
-                return None
+                raise PveError(502, "„%s“ nicht erreichbar (%s)" % (conn.name, exc)) from exc
         return None
 
     def _relay(self, resp):
@@ -1925,41 +1763,26 @@ class Handler(BaseHTTPRequestHandler):
             if lk in HOP_HEADERS or lk in ("content-length", "server", "date", "set-cookie"):
                 continue
             self.send_header(k, v)
-        no_body = self.command == "HEAD" or resp.status in (204, 304) or resp.status < 200
-        if no_body:
-            if length is not None:
-                self.send_header("Content-Length", length)
-            self.end_headers()
-            resp.read()
-            return
         if length is not None:
             self.send_header("Content-Length", length)
-            self.end_headers()
-            remaining = int(length)
-            while remaining > 0:
-                chunk = resp.read(min(CHUNK, remaining))
-                if not chunk:
-                    raise ConnectionError("upstream closed early")
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
-            return
-        if self.request_version == "HTTP/1.1":
+        no_body = self.command == "HEAD" or resp.status in (204, 304) or resp.status < 200
+        chunked = length is None and not no_body and self.request_version == "HTTP/1.1"
+        if chunked:
             self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            while True:
-                chunk = resp.read1(CHUNK)
-                if not chunk:
-                    break
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-            self.wfile.write(b"0\r\n\r\n")
-        else:
+        elif length is None and not no_body:
             self.close_connection = True
-            self.end_headers()
-            while True:
-                chunk = resp.read1(CHUNK)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+        self.end_headers()
+        if no_body:
+            resp.read()
+            return
+        sent = 0
+        while chunk := resp.read1(CHUNK):
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk) if chunked else chunk)
+            sent += len(chunk)
+        if chunked:
+            self.wfile.write(b"0\r\n\r\n")
+        elif length is not None and sent != int(length):
+            raise ConnectionError("upstream closed early")
 
     # -- aggregation over all connections -------------------------------------------
     def _each(self, user, path, params):
@@ -1969,7 +1792,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 return cid, self.user_call(cid, user, "GET", path, params, timeout=30), None
             except (PveError, ApiError) as exc:
-                return cid, None, getattr(exc, "message", str(exc))
+                return cid, None, exc.message
 
         return list(self.pool.map(one, sorted(conns)))
 
@@ -1977,32 +1800,23 @@ class Handler(BaseHTTPRequestHandler):
         params = {k: v[0] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
         if key == "/cluster/nextid":
             node = params.get("node")
-            if node:
-                cid = self.inv.node_owner(node)
-                if not cid:
-                    return self.send_error_json(404, "Host nicht gefunden: %s" % node)
-            else:
-                cid = self.headers.get("X-PVE-Connection")
-                if not cid:
-                    conns = self.inv.connections()
-                    if len(conns) != 1:
-                        return self.send_error_json(400, "Bitte einen Zielhost für die VMID-Prüfung wählen")
-                    cid = next(iter(conns))
-            return self.next_id(user, cid, params.get("vmid"))
+            conns = self.inv.connections()
+            cid = self.inv.node_owner(node) if node else self.headers.get("X-PVE-Connection")
+            if node and not cid:
+                raise ApiError(404, "Host nicht gefunden: %s" % node)
+            if not cid and len(conns) != 1:
+                raise ApiError(400, "Bitte einen Zielhost für die VMID-Prüfung wählen")
+            return self.next_id(user, cid or next(iter(conns)), params.get("vmid"))
         results = self._each(user, key, params)
         failed = [cid for cid, _d, err in results if err]
-        if failed and len(failed) == len(results) and results:
-            err = results[0][2]
-            return self.send_error_json(502, "Keine Verbindung erreichbar: %s" % err)
+        if failed and len(failed) == len(results):
+            raise ApiError(502, "Keine Verbindung erreichbar: %s" % results[0][2])
         out = []
         if key == "/pools":
             merged = {}
             for cid, data, _err in results:
                 for p in data or []:
-                    e = merged.get(p.get("poolid"))
-                    if e is None:
-                        e = merged[p.get("poolid")] = {k: v for k, v in p.items() if k != "members"}
-                        e["connections"] = []
+                    e = merged.setdefault(p.get("poolid"), dict({k: v for k, v in p.items() if k != "members"}, connections=[]))
                     e["connections"].append(cid)
                     if p.get("members") is not None:
                         e["members"] = e.get("members", []) + [dict(x, connection=cid) for x in p["members"]]
@@ -2012,7 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
                 for item in data or []:
                     if isinstance(item, dict):
                         item = dict(item, connection=cid)
-                        if key == "/cluster/resources" and item.get("type") in ("qemu", "lxc"):
+                        if key == "/cluster/resources" and inventory_mod.is_guest(item):
                             item["id"] = "%s:%s" % (cid, item.get("id", "%s/%s" % (item.get("type"), item.get("vmid"))))
                     out.append(item)
             if key == "/cluster/tasks":
@@ -2021,37 +1835,29 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, {"data": out}, extra=extra)
 
     def next_id(self, user, cid, wanted):
-        params = {"vmid": wanted} if wanted else {}
+        """Next free VMID of a connection, or whether `wanted` is free there."""
+        if wanted and not wanted.isdigit():
+            raise ApiError(400, "Parameter verification failed.", {"vmid": "ungültig"})
         try:
-            data = self.user_call(cid, user, "GET", "/cluster/nextid", params)
+            data = self.user_call(cid, user, "GET", "/cluster/nextid", {"vmid": wanted or None})
         except PveError as err:
-            if wanted:
-                return self.send_error_json(400, "VM %s ist auf dieser Verbindung bereits vergeben" % wanted,
-                                            {"vmid": "VM %s ist bereits vergeben" % wanted})
-            return self.send_error_json(err.status, str(err))
-        if wanted:
-            try:
-                vmid = int(wanted)
-            except ValueError:
-                return self.send_error_json(400, "Parameter verification failed.", {"vmid": "ungültig"})
-            return self.send_json(200, {"data": str(vmid)})
+            if wanted and err.status == 400:
+                raise ApiError(400, "VM %s ist auf dieser Verbindung bereits vergeben" % wanted,
+                               {"vmid": "VM %s ist bereits vergeben" % wanted}) from err
+            raise
         return self.send_json(200, {"data": str(data)})
 
     # -- websockets, console, static assets of the hosts -----------------------------------
     def gateway_ws(self, user, apipath, target):
         m = NODE_PATH_RE.match(apipath)
         if not m:
-            return self.send_error_json(400, "WebSocket nur für Knoten-Pfade")
-        node = urllib.parse.unquote(m.group(1))
+            raise ApiError(400, "WebSocket nur für Knoten-Pfade")
+        node = m.group(1)
         cid = self.inv.node_owner(node)
         if not cid:
-            return self.send_error_json(404, "Host nicht im Inventar")
-        conn = self.inv.connection(cid)
+            raise ApiError(404, "Host nicht im Inventar")
         token = self.inv.user_token(cid, user)
-        try:
-            up, ep = conn.open_socket(node)
-        except PveError as exc:
-            return self.send_error_json(502, exc.message)
+        up, ep = self.inv.connection(cid).open_socket(node)
         lines = ["%s %s HTTP/1.1" % (self.command, target), "Host: %s" % ep.address()]
         for k, v in self.headers.items():
             if k.lower() in ("host", "cookie", "authorization", "x-pve-connection", "x-forwarded-for", "forwarded", "origin"):
@@ -2066,71 +1872,65 @@ class Handler(BaseHTTPRequestHandler):
             up.settimeout(None)
             tunnel(self.connection, up)
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 up.close()
-            except OSError:
-                pass
-        return None
 
-    def console(self):
-        if self.command not in ("GET", "HEAD"):
-            return self.send_error_json(405, "Method Not Allowed")
+    def console(self, query):
         user = self.session_user()
         if not user:
-            return self.send_bytes(401, "Nicht angemeldet\n".encode(), "text/plain; charset=utf-8")
-        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            return self.send_text(401, "Nicht angemeldet")
         ctype = qs_get(query, "console", "")
         if ctype not in CONSOLE_TYPES or not (qs_get(query, "novnc") or qs_get(query, "xtermjs")):
-            return self.send_bytes(400, b"invalid console parameters\n", "text/plain; charset=utf-8")
+            return self.send_text(400, "invalid console parameters")
         node = qs_get(query, "node")
         cid = self.inv.node_owner(node) if node else next(iter(sorted(self.inv.connections())), None)
         if not cid:
-            return self.send_bytes(404, b"unknown node\n", "text/plain; charset=utf-8")
-        conn = self.inv.connection(cid)
-        up, ep = conn.open_http(node, timeout=30)
+            return self.send_text(404, "unknown node")
+        up, ep = self.inv.connection(cid).open_http(node, timeout=30)
         try:
             up.request("GET", "/?" + query, headers={"Host": ep.address(), "Accept-Encoding": "identity"})
             resp = up.getresponse()
             html = resp.read().decode("utf-8", "replace")
+        except (OSError, http.client.HTTPException) as exc:
+            log.warning("console page of %s: %s", ep.address(), exc)
+            return self.send_text(502, "console page not available")
         finally:
             up.close()
         if resp.status != 200:
-            return self.send_bytes(502, b"console page not available\n", "text/plain; charset=utf-8")
+            return self.send_text(502, "console page not available")
         tokenid = "%s!%s" % (sso_mod.pve_user(user), sso_mod.USER_TOKEN)
         csrf = self.sso.csrf_token(user)
         if not re.fullmatch(r"[A-Za-z0-9@.!_-]+", tokenid) or not re.fullmatch(r"[A-Za-z0-9:_-]+", csrf):
-            return self.send_bytes(500, b"invalid session\n", "text/plain; charset=utf-8")
+            return self.send_text(500, "invalid session")
         html = re.sub(r"PVE\.UserName = '[^']*';", "PVE.UserName = '%s';" % tokenid, html, count=1)
         html = re.sub(r"PVE\.CSRFPreventionToken = '[^']*';", "PVE.CSRFPreventionToken = '%s';" % csrf, html, count=1)
         return self.send_bytes(200, html.encode("utf-8"), "text/html; charset=utf-8")
 
     def static_proxy(self):
+        """Files of the console pages (noVNC, xterm.js) from any reachable host."""
         conns = self.inv.connections()
-        if not conns:
-            return self.send_bytes(404, b"Not Found\n", "text/plain; charset=utf-8")
-        ordered = sorted(conns.values(), key=lambda c: (not self.inv.entry(c.id).get("ok"), c.id))
-        for conn in ordered:
+        for conn in sorted(conns.values(), key=lambda c: (not self.inv.entry(c.id).get("ok"), c.id)):
             try:
                 up, ep = conn.open_http(timeout=30)
             except PveError:
                 continue
             try:
-                up.request(self.command, self.path, headers={"Host": ep.address(),
-                                                              "Accept-Encoding": self.headers.get("Accept-Encoding", "identity")})
+                up.request(self.command, self.path, headers={
+                    "Host": ep.address(), "Accept-Encoding": self.headers.get("Accept-Encoding", "identity")})
                 resp = up.getresponse()
-                self._relay(resp)
+            except (OSError, http.client.HTTPException):
+                up.close()
+                continue
+            try:
+                return self._relay(resp)
             finally:
                 up.close()
-            return None
-        return self.send_bytes(502, b"no host reachable\n", "text/plain; charset=utf-8")
-
-
-def add_route(method, pattern, name, auth=True):
-    Handler.ROUTES.append((method, re.compile("^" + pattern + "$"), name, auth))
+        return self.send_text(502, "no host reachable") if conns else self.send_text(404, "Not Found")
 
 
 SEG = r"([^/]+)"
-for _r in [
+NODE = r"([A-Za-z0-9._-]+)"
+Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), name, auth) for method, pattern, name, auth in [
     ("GET", "/cloud/config\\.json", "h_config", False),
     ("GET", "/cloud/setup", "h_setup_get", False),
     ("POST", "/cloud/setup", "h_setup", False),
@@ -2170,9 +1970,9 @@ for _r in [
     ("GET", "/cloud/pbs/" + SEG + "/(snapshots|status|tasks)", "h_pbs_admin", True),
     ("POST", "/cloud/pbs/" + SEG + "/(verify|gc)", "h_pbs_admin", True),
     ("GET", "/cloud/pbs", "h_pbs", True),
-    ("POST", "/cloud/pbs", "h_pbs", True),
-    ("POST", "/cloud/pbs/" + SEG + "/(refresh|attach)", "h_pbs", True),
-    ("DELETE", "/cloud/pbs/" + SEG, "h_pbs", True),
+    ("POST", "/cloud/pbs", "h_pbs_add", True),
+    ("POST", "/cloud/pbs/" + SEG + "/(refresh|attach)", "h_pbs_refresh", True),
+    ("DELETE", "/cloud/pbs/" + SEG, "h_pbs_delete", True),
     ("GET", "/cloud/connections", "h_conns", True),
     ("POST", "/cloud/connections/probe", "h_conn_probe", True),
     ("POST", "/cloud/connections", "h_conn_add", True),
@@ -2181,9 +1981,9 @@ for _r in [
     ("POST", "/cloud/connections/" + SEG + "/sync", "h_conn_sync", True),
     ("GET", "/cloud/placement", "h_placement", True),
     ("POST", "/cloud/migrate", "h_migrate", True),
-    ("GET", "/cloud/maintenance/([A-Za-z0-9._-]+)", "h_maintenance", True),
-    ("POST", "/cloud/maintenance/([A-Za-z0-9._-]+)", "h_maintenance", True),
-    ("DELETE", "/cloud/maintenance/([A-Za-z0-9._-]+)", "h_maintenance", True),
+    ("GET", "/cloud/maintenance/" + NODE, "h_maintenance", True),
+    ("POST", "/cloud/maintenance/" + NODE, "h_maintenance", True),
+    ("DELETE", "/cloud/maintenance/" + NODE, "h_maintenance", True),
     ("GET", "/cloud/instance-folders", "h_instance_folders", True),
     ("PUT", "/cloud/instance-folders", "h_instance_folders", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
@@ -2194,11 +1994,10 @@ for _r in [
     ("POST", "/cloud/appliance/export", "h_appliance_export", True),
     ("GET", "/cloud/tenants", "h_tenants", True),
     ("POST", "/cloud/tenants()()", "h_tenant_write", True),
-    ("POST", "/cloud/tenants/([a-z0-9-]+)(/repair)?", "h_tenant_write", True),
+    ("POST", "/cloud/tenants/([a-z0-9-]+)(/repair)", "h_tenant_write", True),
     ("PUT", "/cloud/tenants/([a-z0-9-]+)()", "h_tenant_write", True),
     ("DELETE", "/cloud/tenants/([a-z0-9-]+)()", "h_tenant_write", True),
-]:
-    add_route(*_r)
+]]
 
 
 class Server(ThreadingHTTPServer):
@@ -2208,20 +2007,14 @@ class Server(ThreadingHTTPServer):
 
     def server_bind(self):
         if self.address_family == socket.AF_INET6:
-            try:
+            with contextlib.suppress(OSError):
                 self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            except OSError:
-                pass
-        socketserver.TCPServer.server_bind(self)
-        host, port = self.server_address[:2]
-        self.server_name = host
-        self.server_port = port
+        socketserver.TCPServer.server_bind(self)  # without the reverse lookup of HTTPServer
+        self.server_name, self.server_port = self.server_address[:2]
 
     def handle_error(self, request, client_address):
-        exc = sys.exc_info()[1]
-        if isinstance(exc, (QuietAbort, ConnectionError, TimeoutError, socket.timeout, ssl.SSLError, OSError)):
-            return
-        log.exception("unhandled error for %s", client_address)
+        if not isinstance(sys.exc_info()[1], (QuietAbort, OSError)):
+            log.exception("unhandled error for %s", client_address)
 
 
 def build(state_dir=None):
@@ -2235,14 +2028,10 @@ def build(state_dir=None):
     sso = sso_mod.Sso(os.path.join(state, "sso.json"), key, issuer=Handler.settings.load().get("brand") or CFG["brand"])
     inv = inventory_mod.Inventory(state, sso)
     sso.on_change = inv.request_sync
-
-    def synced(_cid):
-        with Handler.cap_lock:
-            Handler.cap_cache.clear()
-    inv.on_synced = synced
-    tenants = tenancy.TenantStore(state)
-    Handler.sso, Handler.inv, Handler.tenants = sso, inv, tenants
-    Handler.guard = tenancy.Guard(tenants, inv, sso)
+    inv.on_synced = Handler.clear_caps
+    Handler.sso, Handler.inv = sso, inv
+    Handler.tenants = tenancy.TenantStore(state)
+    Handler.guard = tenancy.Guard(Handler.tenants, inv, sso)
     Handler.keys = KeyStore(state)
     Handler.limiter = LoginLimiter(CFG["login_max_failures"], CFG["login_window"])
     Handler.files = StaticFiles(CFG["webroot"])
@@ -2256,12 +2045,7 @@ def ensure_setup_code(sso):
         return
     path = CFG["setup_code_file"]
     if not os.path.isfile(path):
-        import secrets  # pylint: disable=import-outside-toplevel
-        code = "-".join(secrets.token_hex(2).upper() for _ in range(4))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(code + "\n")
+        write_file(path, ("-".join(secrets.token_hex(2).upper() for _ in range(4)) + "\n").encode())
     with open(path, "r", encoding="utf-8") as fh:
         code = fh.read().strip()
     bar = "=" * 64
@@ -2302,14 +2086,15 @@ class RedirectHandler(BaseHTTPRequestHandler):
 
 
 def make_server(listen, port, handler):
-    Server.address_family = socket.AF_INET6 if ":" in listen else socket.AF_INET
+    def bind(address, family):
+        return type("S", (Server,), {"address_family": family})((address, port), handler)
     try:
-        return type("S", (Server,), {"address_family": Server.address_family})((listen, port), handler)
+        return bind(listen, socket.AF_INET6 if ":" in listen else socket.AF_INET)
     except OSError as exc:
-        if ":" in listen and listen == "::":
-            log.warning("IPv6 not available (%s), falling back to 0.0.0.0", exc)
-            return type("S", (Server,), {"address_family": socket.AF_INET})(("0.0.0.0", port), handler)
-        raise
+        if listen != "::":
+            raise
+        log.warning("IPv6 not available (%s), falling back to 0.0.0.0", exc)
+        return bind("0.0.0.0", socket.AF_INET)
 
 
 def main():
@@ -2340,7 +2125,6 @@ def main():
              ", http port %d (redirect)" % int(CFG["http_port"]) if redirect else "", len(inv.specs()))
     srv.serve_forever(poll_interval=1.0)
     srv.server_close()
-    return None
 
 
 if __name__ == "__main__":
