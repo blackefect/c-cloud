@@ -312,6 +312,7 @@ class FakePbs(FakePve):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     host = None
 
     def log_message(self, *_args):

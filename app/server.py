@@ -400,6 +400,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "pve-cloud/" + VERSION
     sys_version = ""
     timeout = 120
+    disable_nagle_algorithm = True  # header and body are sent separately; otherwise 40 ms pause per answer
 
     tls = files = limiter = keys = sso = inv = tenants = guard = settings = None
     pool = None
