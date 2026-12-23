@@ -6,6 +6,8 @@ import { enc, fmtBytes, fmtDate, fmtUptime, guestName, guestUrl, osLabel, parseP
 import { guestBase, guestMenuItems, powerMenuItems, powerAction, consoleFrame, openConsoleWindow, cloneGuest } from './guest-actions.js';
 import { hardwareTab, cloudInitTab } from './instance-hw.js';
 import { snapshotsTab, backupsTab, optionsTab } from './instance-tabs.js';
+import { canAudit, firewallKinds } from '../firewalls/client.js';
+import { externalFirewallTab } from '../firewalls/instance.js';
 import { firewallPanel } from './firewall.js';
 import { taskTable } from './tasks.js';
 
@@ -109,7 +111,7 @@ export default async function instance(ctx) {
   renderHeader();
   mount(tabsHost, tabsNav([
     ['overview', 'Übersicht'], !config.template && ['console', 'Konsole'], ['hardware', 'Ressourcen'], type === 'qemu' && ['cloudinit', 'Cloud-Init'],
-    ['snapshots', 'Snapshots'], ['backups', 'Backups'], ['firewall', 'Firewall'], ['options', 'Optionen'], ['tasks', 'Aufgaben'],
+    ['snapshots', 'Snapshots'], ['backups', 'Backups'], ['firewall', 'Firewall'], canAudit() && firewallKinds().length > 0 && ['external', 'Externe Firewall'], ['options', 'Optionen'], ['tasks', 'Aufgaben'],
   ].map((t) => t && { id: t[0], label: t[1], href: guestUrl(g(), t[0]) }), tab));
 
   switch (tab) {
@@ -120,6 +122,7 @@ export default async function instance(ctx) {
     case 'snapshots': tabApi = await snapshotsTab(body, inst); break;
     case 'backups': tabApi = await backupsTab(body, inst); break;
     case 'firewall': mount(body, firewallPanel({ base: `${base}/firewall`, scope: 'guest', node })); break;
+    case 'external': await externalFirewallTab(body, inst); break;
     case 'options': tabApi = await optionsTab(body, inst); break;
     case 'tasks': { const t = taskTable({ node, vmid }); mount(body, card({ body: t.el, flush: true })); ctx.onCleanup(t.destroy); break; }
     default: mount(body, emptyState({ icon: 'alert', title: 'Unbekannter Bereich' }));

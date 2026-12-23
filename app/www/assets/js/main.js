@@ -3,6 +3,7 @@
 import { h, mount, icon, btn, showMenu, showFloating, closeFloating, closeAllModals, loading, errorBox, emptyState, isDark, setTheme, themeIcon } from './ui.js';
 import { session, restoreSession, logout, logoutMessage, onAuthLost, can, context, setContext, onContext } from './api.js';
 import { hostView, appConfig, loadAppConfig, resources, onTasks, guestIps, setTaskLogOpener, tenancy, loadTenancy, myTenant, TENANT_ROLES, loadConnections, inventory } from './store.js';
+import { extensions, loadPlugins } from './plugins.js';
 import { renderLogin } from './views/login.js';
 import { renderSetupWizard } from './views/setup.js';
 import { taskRows } from './views/common.js';
@@ -21,8 +22,8 @@ const toggleTheme = () => setTheme(isDark() ? 'light' : 'dark');
 setTaskLogOpener(async (upid) => (await import('./views/tasks.js')).openTaskLog(upid));
 
 /* ---------------- routes ---------------- */
-// path → module in views/; ":x" is a parameter, ":x?" an optional one
-const ROUTES = Object.entries({
+// path → module in views/ (plugins: function that loads one); ":x" is a parameter, ":x?" an optional one
+const ROUTES = {
   '/dashboard': 'dashboard',
   '/instances': 'instances',
   '/instances/new': 'create',
@@ -31,7 +32,6 @@ const ROUTES = Object.entries({
   '/keys': 'keys',
   '/storage': 'storage',
   '/storage/:node/:storage': 'storage',
-  '/pbs': 'pbs',
   '/backups': 'backups',
   '/networks': 'network',
   '/firewall': 'firewall',
@@ -46,8 +46,19 @@ const ROUTES = Object.entries({
   '/account': 'account',
   '/connections': 'connections',
   '/connection/:id': 'connections',
+  '/plugins': 'plugins',
   '/appliance/:tab?': 'appliance',
-}).map(([path, view]) => [new RegExp(`^${path.replace(/\/:(\w+)\?/g, '(?:/(?<$1>[^/]+))?').replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), view]);
+};
+const pathRe = (path) => new RegExp(`^${path.replace(/\/:(\w+)\?/g, '(?:/(?<$1>[^/]+))?').replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`);
+
+/** The parameters of the path and a function that loads its page; null if there is no such page. */
+function findRoute(path) {
+  for (const [pattern, view] of [ROUTES, ...extensions('routes')].flatMap(Object.entries)) {
+    const m = pathRe(pattern).exec(path);
+    if (m) return { params: m.groups || {}, load: typeof view === 'string' ? () => import(`./views/${view}.js`) : view };
+  }
+  return null;
+}
 
 // Tenant members (customers) see only what concerns their own resources
 const isTenantUser = () => !tenancy.operator && tenancy.membership.length > 0;
@@ -82,7 +93,6 @@ const NAV = [
     items: [
       { path: '/connections', label: 'Hosts & Cluster', icon: 'globe', detail: '/connection/', visible: () => can('appliance', 'Sys.Audit') },
       { path: '/nodes', label: 'Hosts', icon: 'cpu', detail: '/node/', visible: () => can('nodes', 'Sys.Audit') },
-      { path: '/pbs', label: 'Backup Server', icon: 'archive', visible: () => can('appliance', 'Sys.Modify') },
       { path: '/tasks', label: 'Aufgaben', icon: 'activity' },
     ],
   },
@@ -93,6 +103,7 @@ const NAV = [
       { path: '/tenant/', label: 'Mein Mandant', icon: 'building', visible: () => !!myTenant() },
       { path: '/pools', label: 'Projekte', icon: 'folder', detail: '/pool/', visible: () => !isTenantUser() },
       { path: '/iam', label: 'Zugriff (SSO)', icon: 'users', visible: () => can('access', 'Permissions.Modify') },
+      { path: '/plugins', label: 'Plugins', icon: 'package', visible: () => can('appliance', 'Sys.Audit') },
       { path: '/appliance', label: 'Appliance', icon: 'settings', visible: () => can('appliance', 'Sys.Audit') },
       { path: '/account', label: 'Mein Konto', icon: 'user' },
     ],
@@ -102,7 +113,9 @@ const NAV = [
 const tenantUrl = () => `#/tenant/${enc(myTenant().tenant.id)}`;
 const navHref = (it) => (it.path === '/tenant/' ? tenantUrl() : `#${it.path}`);
 const isVisible = (it) => !it.visible || it.visible();
-const PAGES = () => NAV.flatMap((s) => s.items).concat([
+/** Entries of a section, each followed by those of the plugins that belong behind it. */
+const navItems = (section) => section.items.flatMap((it) => [it, ...extensions('nav').filter((x) => x.after === it.path)]).filter(isVisible);
+const PAGES = () => NAV.flatMap(navItems).concat([
   { path: '/instances/new', label: 'Instanz erstellen', icon: 'plus' },
   { path: '/iam/users', label: 'Benutzer (SSO)', icon: 'user', visible: () => can('access', 'Permissions.Modify') },
   { path: '/iam/groups', label: 'Gruppen (SSO)', icon: 'users', visible: () => can('access', 'Permissions.Modify') },
@@ -176,16 +189,15 @@ async function renderRoute() {
   const ctx = makeCtx(el, params, query, path);
   current = ctx;
   ctx.setTitle('');
-  const route = ROUTES.find(([re]) => re.test(path));
+  const route = findRoute(path);
   if (!route) {
     mount(el, emptyState({ icon: 'alert', title: 'Seite nicht gefunden', text: `Die Adresse „${path}“ existiert nicht.`, action: btn('Zur Übersicht', { kind: 'primary', href: '#/dashboard' }) }));
     return;
   }
-  const [re, view] = route;
   el.append(loading());
   try {
-    for (const [k, v] of Object.entries(re.exec(path).groups || {})) if (v) params[k] = decodeURIComponent(v);
-    const mod = await import(`./views/${view}.js`);
+    for (const [k, v] of Object.entries(route.params)) if (v) params[k] = decodeURIComponent(v);
+    const mod = await route.load();
     if (!ctx.alive) return;
     el.replaceChildren();
     await mod.default(ctx);
@@ -246,7 +258,7 @@ document.addEventListener('keydown', (e) => {
 function buildSidebar() {
   navEl = h('nav', { 'aria-label': 'Hauptnavigation' });
   for (const sec of NAV) {
-    const items = sec.items.filter(isVisible);
+    const items = navItems(sec);
     if (!items.length) continue;
     if (sec.section) navEl.append(h('div', { class: 'nav-section' }, sec.section));
     for (const it of items) {
@@ -422,7 +434,7 @@ onContext(renderRoute);
 
 /* ---------------- auth flow ---------------- */
 async function startApp(opts = {}) {
-  await Promise.all([loadTenancy(), loadConnections()]);
+  await Promise.all([loadTenancy(), loadConnections(), loadPlugins()]);
   if (!session.username) return;
   // first start: the setup wizard runs once, before the console is shown
   if (appConfig.setup === 'pending' && can('appliance', 'Sys.Modify')) {

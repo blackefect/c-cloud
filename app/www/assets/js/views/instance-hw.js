@@ -2,8 +2,10 @@
 
 import { h, mount, btn, card, cell2, createTable, menuButton, moreMenu, refreshBtn, formDialog, confirmAction, toastOk, alertBox, badge, icon, emptyState, createForm, infoDialog } from '../ui.js';
 import { api, errorText } from '../api.js';
-import { trackTask, myTenant } from '../store.js';
-import { buildPropString, buildQemuNet, CPU_TYPES, decodeSshKeys, encodeSshKeys, fmtBytes, guestUrl, parsePropString, parseQemuNet, parseSize, parseSshKeys, updateParams, validSshKey, volName } from '../util.js';
+import { trackTask, myTenant, fetchNicIps } from '../store.js';
+import { canModify, loadFirewalls } from '../firewalls/client.js';
+import { guestActions } from '../firewalls/instance.js';
+import { buildPropString, buildQemuNet, CPU_TYPES, decodeSshKeys, encodeSshKeys, fmtBytes, guestUrl, isIp4, parsePropString, parseQemuNet, parseSize, parseSshKeys, updateParams, validSshKey, volName } from '../util.js';
 import {
   bridgeOptions, storageOptions, isoOptions, sshKeysControl, splitNetChoice, netChoice, isFixedVlan, ipFields, ipConfig,
 } from './common.js';
@@ -43,6 +45,7 @@ export async function hardwareTab(el, inst) {
   const volumeKey = vm ? 'file' : 'volume';
   let entries = new Map();
   const alertHost = h('div');
+  const firewalls = canModify() ? await loadFirewalls() : [];
 
   const isPending = (...keys) => (keys.some((k) => entries.get(k)?.pending !== undefined) ? 'Änderung' : null);
   /** Effective value of an option as string (Proxmox VE sends numbers for numeric options). */
@@ -254,6 +257,15 @@ export async function hardwareTab(el, inst) {
     });
   };
 
+  /** What a firewall needs to know about the instance behind a network card. */
+  const nicGuest = async (key) => {
+    const net = vm ? parseQemuNet(eff(key)) : props(key);
+    const mac = net.macaddr || net.hwaddr || '';
+    const fixed = vm ? parsePropString(eff(key.replace('net', 'ipconfig'))).ip : net.ip;
+    const ips = mac && inst.status.status === 'running' ? await fetchNicIps(inst.g(), mac) : [];
+    return { ...inst.g(), mac, ip: [...ips, String(fixed || '').split('/')[0]].find(isIp4) };
+  };
+
   /* ---------- dialogs: lxc ---------- */
   const editLxcMemory = () => formDialog({
     title: 'Arbeitsspeicher', icon: 'memory', done: 'Arbeitsspeicher geändert',
@@ -347,7 +359,8 @@ export async function hardwareTab(el, inst) {
       { label: 'Auf anderen Speicher verschieben', icon: 'migrate', onClick: () => moveDisk(key) },
     ];
     const nicRow = (key, fmt) => ({
-      ...view(key, fmt), label: 'Netzwerkkarte', sub: key, icon: 'network', actions: [...edit(() => nicDialog(key)), removeAction(key, `Netzwerkkarte ${key}`)],
+      ...view(key, fmt), label: 'Netzwerkkarte', sub: key, icon: 'network',
+      actions: [...edit(() => nicDialog(key)), ...(firewalls.length ? ['sep', ...guestActions(firewalls, () => nicGuest(key)), 'sep'] : []), removeAction(key, `Netzwerkkarte ${key}`)],
     });
 
     const rows = vm ? qemuRows() : lxcRows();

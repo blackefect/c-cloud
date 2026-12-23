@@ -1,8 +1,10 @@
-import { h, mount, btn, card, formDialog, confirmAction, toastOk, icon, menuButton, errorBox, pageHeader, createTable, loading, alertBox, emptyState } from '../ui.js';
-import { cloud, api, connectionName, context } from '../api.js';
-import { resources } from '../store.js';
-import { restoreBackup } from './instance-tabs.js';
-import { enc, fmtDate, fmtBytes } from '../util.js';
+// Proxmox Backup Server: registered servers, their datastores, backups and tasks
+
+import { h, mount, btn, card, formDialog, confirmAction, toastOk, icon, menuButton, errorBox, pageHeader, createTable, loading, alertBox, emptyState } from '/assets/js/ui.js';
+import { api, can, cloud, connectionName, context } from '/assets/js/api.js';
+import { resources } from '/assets/js/store.js';
+import { restoreBackup } from '/assets/js/views/instance-tabs.js';
+import { enc, fmtDate, fmtBytes } from '/assets/js/util.js';
 
 export async function addPbs(done) {
   const address = await formDialog({
@@ -32,12 +34,12 @@ export async function addPbs(done) {
   })) done();
 }
 
-async function attach(server, connections) {
+async function attach(server) {
   if (await formDialog({
     title: 'Als Backup-Speicher einbinden', done: 'Backup-Speicher eingebunden', icon: 'archive', submitText: 'Einbinden',
     intro: `Der Manager überträgt den gespeicherten PBS-Token von „${server.name}“ an die gewählte Proxmox-VE-Verbindung. Der Speicher gilt für alle Hosts dieser Verbindung.`,
     fields: [
-      { name: 'connection', label: 'Proxmox VE', type: 'select', empty: 'Verbindung wählen', required: true, options: connections.map((c) => [c.id, c.name]) },
+      { name: 'connection', label: 'Proxmox VE', type: 'select', empty: 'Verbindung wählen', required: true, options: context.list.map((c) => [c.id, c.name]) },
       { name: 'storage', label: 'Speicher-ID in Proxmox VE', required: true, placeholder: 'pbs-berlin' },
       { name: 'datastore', label: 'Datastore', type: 'select', required: true, options: server.stores },
       { name: 'namespace', label: 'Namespace', optional: true },
@@ -46,8 +48,10 @@ async function attach(server, connections) {
   })) resources.touch();
 }
 
-export async function renderPbs(el, connections, modify) {
-  const reload = () => renderPbs(el, connections, modify);
+/** Card with the registered servers for the pages with the hosts. */
+export async function renderPbs(el) {
+  const modify = can('appliance', 'Sys.Modify');
+  const reload = () => renderPbs(el);
   try {
     const servers = await cloud.get('/cloud/pbs');
     const rows = servers.map((s) => {
@@ -63,7 +67,7 @@ export async function renderPbs(el, connections, modify) {
           { label: 'Verbindung prüfen', icon: 'refresh', onClick: async () => {
             await cloud.post(path + '/refresh'); toastOk('Verbindung erfolgreich'); await reload();
           } },
-          { label: 'Als Backup-Speicher einbinden', icon: 'database', disabled: !connections.length || !s.stores.length, onClick: () => attach(s, connections) },
+          { label: 'Als Backup-Speicher einbinden', icon: 'database', disabled: !context.list.length || !s.stores.length, onClick: () => attach(s) },
           'sep',
           { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: async () => {
             if (await confirmAction({ title: s.name + ' entfernen?', message: 'Der Manager entfernt den Eintrag und den gespeicherten Token. Bereits eingerichtete VE-Speicher und Backups bleiben erhalten.', confirmText: 'Entfernen' },
@@ -130,7 +134,7 @@ export default async function pbsPage(ctx) {
   mount(ctx.el, pageHeader({ title: 'Backup Server', actions: [
     btn('PBS hinzufügen', { icon: 'plus', onClick: () => addPbs(reload) }),
     server ? btn('Speicher einbinden', { icon: 'database', disabled: !server.stores.length || !context.list.length,
-      onClick: () => attach(server, context.list) }) : null,
+      onClick: () => attach(server) }) : null,
   ] }), body);
   if (!server) { mount(body, emptyState({ icon: 'archive', title: 'Noch kein Backup Server verbunden' })); return; }
   const base = '/cloud/pbs/' + server.id;

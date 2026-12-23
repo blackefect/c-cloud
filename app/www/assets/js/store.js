@@ -157,10 +157,11 @@ function extractIps(ifaces) {
   return [...new Set(ips)].sort((a, b) => a.includes(':') - b.includes(':'));
 }
 
-function staticIps(cfg) {
+/** Fixed addresses in the configuration of a guest (Cloud-Init or network cards of a container). */
+export function staticIps(cfg) {
   const out = [];
   for (const [k, v] of Object.entries(cfg || {})) {
-    if (!/^ipconfig\d+$/.test(k)) continue;
+    if (!/^(ipconfig|net)\d+$/.test(k)) continue;
     for (const part of String(v).split(',')) {
       const [pk, pv] = part.split('=');
       if ((pk === 'ip' || pk === 'ip6') && pv && !['dhcp', 'auto', 'manual'].includes(pv)) out.push(pv.split('/')[0]);
@@ -169,22 +170,29 @@ function staticIps(cfg) {
   return out;
 }
 
+const guestPath = (g) => `/nodes/${enc(g.node)}/${g.type}/${g.vmid}`;
+
+async function fetchGuestNics(g) {
+  if (g.type === 'lxc') return api.get(`${guestPath(g)}/interfaces`, null, { noAuthHandler: true });
+  return (await api.get(`${guestPath(g)}/agent/network-get-interfaces`, null, { noAuthHandler: true }))?.result;
+}
+
 export async function fetchGuestIps(g) {
-  const base = `/nodes/${enc(g.node)}/${g.type}/${g.vmid}`;
-  if (g.type === 'qemu') {
-    try {
-      const r = await api.get(`${base}/agent/network-get-interfaces`, null, { noAuthHandler: true });
-      return extractIps(r && r.result);
-    } catch (e) {
-      // No guest agent: fall back to static cloud-init addresses
-      const cfg = await api.get(`${base}/config`, null, { noAuthHandler: true }).catch(() => null);
-      const ips = staticIps(cfg);
-      if (ips.length) return ips;
-      throw e;
-    }
+  try {
+    return extractIps(await fetchGuestNics(g));
+  } catch (e) {
+    if (g.type === 'lxc') throw e;
+    // No guest agent: fall back to static cloud-init addresses
+    const ips = staticIps(await api.get(`${guestPath(g)}/config`, null, { noAuthHandler: true }).catch(() => null));
+    if (ips.length) return ips;
+    throw e;
   }
-  const r = await api.get(`${base}/interfaces`, null, { noAuthHandler: true });
-  return extractIps(r);
+}
+
+/** Addresses of one network card, [] if they are unknown. */
+export async function fetchNicIps(g, mac) {
+  const nics = await fetchGuestNics(g).catch(() => null);
+  return extractIps((nics || []).filter((nic) => String(nic['hardware-address'] || nic.hwaddr).toLowerCase() === mac.toLowerCase()));
 }
 
 function pumpIps() {
@@ -219,6 +227,17 @@ export function requestIps(guests) {
 export function onIpUpdate(fn) {
   ipListeners.add(fn);
   return () => ipListeners.delete(fn);
+}
+
+/** Resolves as soon as all requested addresses are known, at the latest after `ms`. */
+export function ipsSettled(ms) {
+  const busy = () => ipActive > 0 || ipQueue.length > 0;
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); off(); resolve(); };
+    const timer = setTimeout(done, ms);
+    const off = onIpUpdate(() => { if (!busy()) done(); });
+    if (!busy()) done();
+  });
 }
 
 /* ------------------------------------------------------------------------

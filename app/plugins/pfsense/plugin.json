@@ -1,0 +1,9 @@
+{
+  "id": "pfsense",
+  "name": "pfSense",
+  "version": "1.0.0",
+  "requires": "2.5.0",
+  "icon": "shieldcheck",
+  "data": "pfsense",
+  "description": "Alle Regeln einer pfSense auf einen Blick, direkt mit Instanzen verknüpft. Dazu Portweiterleitungen, Aliase, DHCP, DNS, Schnittstellen und Dienste. Benötigt auf der pfSense das Paket pfSense-pkg-RESTAPI."
+}

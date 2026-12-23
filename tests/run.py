@@ -14,6 +14,7 @@ import sso as S  # noqa: E402
 import tenancy as T  # noqa: E402
 import appliance as A  # noqa: E402
 import integration  # noqa: E402
+import test_plugins  # noqa: E402
 from common import ApiError  # noqa: E402
 
 FAILED = []
@@ -234,6 +235,9 @@ with tempfile.TemporaryDirectory() as td:
         A.restore_backup(td2, files)
         check("restore", open(os.path.join(td2, "instance.key")).read() == "abcdef"
               and not os.path.exists(os.path.join(td2, "tenants.json")))
+
+# ---- plugin store
+test_plugins.store(check)
 
 # ---- the whole appliance against simulated hosts
 integration.run(check)

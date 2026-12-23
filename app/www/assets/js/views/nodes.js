@@ -5,11 +5,11 @@ import {
   tabsNav, meter, statusEl, kv, segmented, stat, nodeStatus, loading, infoDialog,
 } from '../ui.js';
 import { api, cloud, can, context } from '../api.js';
+import { hostExtras } from '../plugins.js';
 import { connectionOfNode, hostView, resources, trackTask } from '../store.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
 import { enc, fmtBytes, fmtPct, fmtUptime, sortBy, sumBy, uniq, updateParams } from '../util.js';
 import { consoleFrame, consoleUrl, migrationDialog, openConsoleWindow } from './guest-actions.js';
-import { addPbs, renderPbs } from './pbs.js';
 import { firewallPanel } from './firewall.js';
 import { taskTable } from './tasks.js';
 
@@ -32,8 +32,7 @@ const powerItems = (node) => [
 async function listPage(ctx) {
   ctx.setTitle('Hosts');
   const info = h('div', { class: 'grid grid-4 mb-16' });
-  const backups = h('div', { class: 'mt-16' });
-  const refreshBackups = () => renderPbs(backups, context.list, can('appliance', 'Sys.Modify'));
+  const extras = hostExtras();
   const table = createTable({
     rowKey: (n) => n.node, defaultSort: { key: 'node', dir: 'asc' },
     onRowClick: (n) => { location.hash = nodeUrl(n.node); },
@@ -58,11 +57,11 @@ async function listPage(ctx) {
   const ipOf = new Map(cluster.filter((x) => x.type === 'node').map((x) => [x.name, x.ip]));
   mount(ctx.el,
     pageHeader({ title: 'Hosts',
-      actions: can('appliance', 'Sys.Modify') ? [btn('PBS hinzufügen', { icon: 'archive', onClick: () => addPbs(refreshBackups) })] : null,
+      actions: extras.actions,
       subtitle: !hostView.node && context.list.length > 1 ? 'Alle Verbindungen' : clusterEntry ? `Cluster „${clusterEntry.name}“ · ${clusterEntry.quorate ? 'Quorum vorhanden' : 'KEIN Quorum'}` : 'Einzelner Host (kein Cluster)' }),
     info,
-    card({ body: table.el, flush: true }), backups);
-  if (!hostView.node && (can('appliance', 'Sys.Audit') || can('appliance', 'Sys.Modify'))) refreshBackups();
+    card({ body: table.el, flush: true }), extras.el);
+  if (!hostView.node) extras.load();
   ctx.onCleanup(resources.subscribe((raw) => {
     const d = hostView.rows(raw);
     const nodes = resources.nodes(d).map((n) => ({ ...n, ip: ipOf.get(n.node) }));

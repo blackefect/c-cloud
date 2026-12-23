@@ -15,6 +15,8 @@ os.environ.update(PVE_CLOUD_CONFIG=os.path.join(STATE, "none.json"), PVE_CLOUD_S
                   PVE_CLOUD_CERT=os.path.join(STATE, "tls", "cert.pem"), PVE_CLOUD_KEY=os.path.join(STATE, "tls", "key.pem"))
 
 import fakepve  # noqa: E402
+import test_firewalls  # noqa: E402
+import test_plugins  # noqa: E402
 import pve  # noqa: E402
 import server  # noqa: E402
 
@@ -236,6 +238,7 @@ def run(check):
 
     # ---- Proxmox Backup Server
     snap = {"backup-type": "vm", "backup-id": "100", "backup-time": 1700000000, "size": 5}
+    check("backup server is a plugin", admin("GET", "/cloud/pbs")[0] == 404 and admin("POST", "/cloud/plugins/pbs")[0] == 200)
     pbs = fakepve.FakePbs({"main": [dict(snap, owner="hidden")]})
     form = {"host": "127.0.0.1", "port": pbs.port, "token": "backup@pbs!cloud", "secret": "pbs-secret", "fingerprint": pbs.fingerprint}
     check("pbs wrong secret", admin("POST", "/cloud/pbs", dict(form, secret="nope"))[0] == 409)
@@ -255,6 +258,13 @@ def run(check):
     check("pbs only for administrators", eva("GET", "/cloud/pbs")[0] == 403)
     check("pbs removed", admin("DELETE", base)[0] == 200 and admin("GET", "/cloud/pbs")[1] == [])
 
+    # ---- firewalls
+    check("pfsense is a plugin", admin("GET", "/cloud/pfsense")[0] == 404 and admin("POST", "/cloud/plugins/pfsense")[0] == 200)
+    test_firewalls.pfsense(check, admin, eva)
+    check("opnsense is a plugin", admin("POST", "/cloud/plugins/opnsense")[0] == 200)
+    test_firewalls.opnsense(check, admin, eva)
+    test_plugins.api(check, admin, eva)
+
     # ---- lost answers are not repeated on another endpoint
     status = None
     try:
@@ -266,7 +276,7 @@ def run(check):
     # ---- backup of the configuration, removal of a host
     status, data = admin("POST", "/cloud/appliance/export", {"password": "Admin-Pass-1", "passphrase": "geheimes-kennwort"})
     files = server.appliance_mod.read_backup(server.base64.b64decode(data["data"]), "geheimes-kennwort")[1] if status == 200 else {}
-    check("backup is complete", set(files) >= {"instance.key", "secrets.json", "connections.json", "tenants.json", "instance-folders.json"})
+    check("backup is complete", set(files) >= {"instance.key", "secrets.json", "connections.json", "tenants.json", "instance-folders.json", "plugins.json"})
     check("export needs the password", admin("POST", "/cloud/appliance/export", {"password": "x", "passphrase": "geheimes-kennwort"})[0] == 403)
     log = admin("DELETE", "/cloud/connections/beta")[1]["log"]
     check("host removed cleanly", log[-1] == "Dienstkonto appliance@pvecloud entfernt" and set(px2.users) == {"root@pam"}

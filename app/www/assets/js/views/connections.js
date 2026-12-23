@@ -3,8 +3,8 @@
 // appliance creates its own service account and token there; the credentials are not stored.
 
 import { h, mount, btn, card, faint, pageHeader, moreMenu, confirmAction, toast, toastOk, alertBox, badge, emptyState, statusEl, kv, openModal, formDialog, createForm, loading, icon, errorBox, createTable } from '../ui.js';
-import { addPbs, renderPbs } from './pbs.js';
 import { cloud, can, errorText } from '../api.js';
+import { hostExtras } from '../plugins.js';
 import { loadConnections, resources } from '../store.js';
 import { enc, fmtDate, fmtRelative, sumBy } from '../util.js';
 import { certName } from './common.js';
@@ -201,20 +201,20 @@ function connectionMenu(c, reload, removed = reload) {
 async function listPage(ctx) {
   ctx.setTitle('Hosts & Cluster');
   const body = h('div', { class: 'flex-col gap-16' }, loading());
-  const pbs = h('div', { class: 'mt-16' });
+  const extras = hostExtras();
   mount(ctx.el,
     pageHeader({
       title: 'Hosts & Cluster', icon: 'globe',
-      subtitle: 'Proxmox VE und Proxmox Backup Server',
-      actions: canModify() ? [btn('PBS hinzufügen', { icon: 'archive', onClick: () => addPbs(load) }), btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(load) })] : null,
+      subtitle: 'Verbundene Proxmox-VE-Hosts und -Cluster',
+      actions: canModify() ? [...extras.actions, btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(load) })] : null,
     }),
-    body, pbs);
+    body, extras.el);
 
   async function load() {
     let list;
     try { list = (await cloud.get('/cloud/connections')) || []; } catch (e) { mount(body, errorBox(e, load)); return; }
     if (!ctx.alive) return;
-    renderPbs(pbs, list, canModify());
+    extras.load();
     if (!list.length) {
       mount(body, card({
         body: emptyState({

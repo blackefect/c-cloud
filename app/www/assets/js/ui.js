@@ -589,21 +589,27 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
       case 'multiselect': {
         const box = h('div', { class: 'picker-list', style: { maxHeight: f.height || '200px' } });
         let selected = new Set((Array.isArray(init) ? init : String(init || '').split(/[,;\s]+/)).filter(Boolean).map(String));
-        const fill = (opts) => {
-          box.replaceChildren(...normOptions(opts).map((o) => {
+        let options = null; // still loading
+        const filter = f.search ? h('input', { class: 'input', id, type: 'search', placeholder: 'Filtern …' }) : null;
+        const show = () => {
+          if (!options) return;
+          const terms = (filter?.value || '').toLowerCase().split(/\s+/);
+          box.replaceChildren(...options.filter((o) => terms.every((t) => String(o.label).toLowerCase().includes(t))).map((o) => {
             const cb = h('input', { type: 'checkbox', checked: selected.has(o.value) });
             cb.addEventListener('change', () => { if (cb.checked) selected.add(o.value); else selected.delete(o.value); changed(name); });
             return h('label', { class: 'check', style: { padding: '7px 12px', display: 'flex', borderBottom: '1px solid var(--border)' } }, cb, h('span', null, o.label));
           }));
-          if (!box.childNodes.length) box.append(h('div', { class: 'muted small', style: { padding: '10px 12px' } }, f.emptyText || 'Keine Einträge'));
+          if (!box.childNodes.length) box.append(h('div', { class: 'muted small', style: { padding: '10px 12px' } }, options.length ? 'Keine Treffer' : f.emptyText || 'Keine Einträge'));
         };
+        const fill = (opts) => { options = normOptions(opts); show(); };
         if (typeof f.options === 'function') {
           box.append(loading());
           Promise.resolve(f.options()).then(fill).catch((e) => box.replaceChildren(h('div', { class: 'text-danger small', style: { padding: '10px' } }, e.message)));
         } else fill(f.options);
-        control = box;
+        filter?.addEventListener('input', show);
+        control = filter ? h('div', null, filter, box) : box;
         entry.get = () => [...selected];
-        entry.set = (v) => { selected = new Set((v || []).map(String)); };
+        entry.set = (v) => { selected = new Set((v || []).map(String)); show(); };
         break;
       }
       case 'segmented': {
@@ -637,7 +643,7 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
         const input = h('input', {
           class: 'input', id, type, placeholder: f.placeholder, disabled: f.disabled, readOnly: f.readonly,
           min: f.min, max: f.max, step: f.step, autocomplete: f.autocomplete || (type === 'password' ? 'new-password' : 'off'),
-          spellcheck: 'false', inputmode: f.inputmode,
+          spellcheck: 'false', inputmode: f.inputmode, list: f.suggest && `${id}-list`,
         });
         input.value = String(init ?? '');
         input.addEventListener('input', () => changed(name));
@@ -669,6 +675,7 @@ export function createForm(fields, initial = {}, { onChange } = {}) {
         f.label, f.required ? h('span', { class: 'req', 'aria-hidden': 'true' }, '*') : null,
         f.optional ? h('span', { class: 'opt' }, '(optional)') : null) : null,
       control,
+      f.suggest ? h('datalist', { id: `${id}-list` }, f.suggest.map(([value, label]) => h('option', { value }, label))) : null,
       f.help ? h('div', { class: ['field-help', isCheck && 'check-help'] }, f.help) : null,
       entry.errEl);
     add(entry);
@@ -761,7 +768,9 @@ export function formDialog({ title, fields, values = {}, submitText = 'Speichern
     };
     submitBtn.addEventListener('click', submit);
     form.el.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox') { e.preventDefault(); submit(); }
+      if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
+      e.preventDefault();
+      if (e.target.type !== 'search') submit();
     });
     const m = openModal({
       title, body, size, icon: ic,
@@ -788,13 +797,14 @@ function cmp(a, b) {
  * Sortable, searchable table. Columns: key, title, render(row), sort (true or value of a row),
  * search(row), align, width, className; empty entries are skipped.
  * `rowActions(row)` returns the buttons at the end of a row, `rowMenu(row)` the items of its context menu,
- * `bulkActions(rows)` the buttons for selected rows.
+ * `bulkActions(rows)` the buttons for selected rows. `groups(rows)` divides the table into sections
+ * [{ key, head }]: `head` is the content of a line above the rows whose `groupOf(row)` is `key`.
  */
 export function createTable(opts) {
   const {
     rowKey = (r) => r.id, selectable = false, onRowClick, rowActions, rowMenu, empty = 'Keine Einträge vorhanden.',
     search = false, searchPlaceholder = 'Filtern …', toolbar, defaultSort, rowClass, footer = true, compact,
-    bulkActions, maxRows = 2000, searchExtra, filter = null,
+    bulkActions, maxRows = 2000, searchExtra, filter = null, groups, groupOf,
   } = opts;
   const columns = opts.columns.concat(rowActions && {
     key: 'actions', className: 'col-actions', render: (r) => h('div', { class: 'row-actions' }, rowActions(r)),
@@ -891,44 +901,58 @@ export function createTable(opts) {
     ] : null);
   }
 
+  function renderRow(r) {
+    const key = rowKey(r);
+    const tr = h('tr', { class: [onRowClick && 'clickable', selected.has(key) && 'selected', rowClass && rowClass(r)] });
+    if (selectable) {
+      const cb = h('input', { type: 'checkbox', class: 'cb', checked: selected.has(key), 'aria-label': 'Zeile auswählen' });
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(key); else selected.delete(key);
+        tr.classList.toggle('selected', cb.checked);
+        renderHead();
+        updateBulk();
+        updateFooter();
+      });
+      tr.append(h('td', { class: 'col-check' }, cb));
+    }
+    for (const col of columns) {
+      const v = col.render ? col.render(r) : r[col.key];
+      tr.append(h('td', { class: [col.align === 'right' && 'num', col.className] }, v === undefined || v === null || v === '' ? '–' : v));
+    }
+    if (onRowClick) {
+      tr.addEventListener('click', (e) => {
+        if (e.target.closest('a,button,input,select,textarea,label,.no-row-click')) return;
+        if (String(window.getSelection())) return;
+        onRowClick(r);
+      });
+    }
+    if (rowMenu) tr.addEventListener('contextmenu', (e) => showContextMenu(e, rowMenu(r)));
+    return tr;
+  }
+
+  /** The visible rows by section; sections without rows are only of interest while nothing is searched. */
+  function sections() {
+    const visible = filtered.slice(0, maxRows);
+    if (!groups || !rows || (error && !rows.length)) return [{ rows: visible }];
+    return groups(rows).map((g) => ({ ...g, rows: visible.filter((r) => groupOf(r) === g.key) })).filter((g) => g.rows.length || !filterText);
+  }
+
   function render() {
     compute();
     renderHead();
-    if (!filtered.length) {
+    const parts = sections();
+    const width = columns.length + (selectable ? 1 : 0);
+    if (!filtered.length && !parts.some((g) => g.head)) {
       const [content, attrs] = error && !(rows || []).length ? [errorBox(error), { style: { padding: '16px' } }]
         : !rows ? [loading()]
           : [rows.length ? 'Keine Treffer für den aktuellen Filter.' : (typeof empty === 'function' ? empty() : empty), { class: 'table-empty' }];
-      mount(tbody, h('tr', null, h('td', { colspan: columns.length + (selectable ? 1 : 0), ...attrs }, content)));
+      mount(tbody, h('tr', null, h('td', { colspan: width, ...attrs }, content)));
     } else {
       const frag = document.createDocumentFragment();
-      for (const r of filtered.slice(0, maxRows)) {
-        const key = rowKey(r);
-        const tr = h('tr', { class: [onRowClick && 'clickable', selected.has(key) && 'selected', rowClass && rowClass(r)] });
-        if (selectable) {
-          const cb = h('input', { type: 'checkbox', class: 'cb', checked: selected.has(key), 'aria-label': 'Zeile auswählen' });
-          cb.addEventListener('click', (e) => e.stopPropagation());
-          cb.addEventListener('change', () => {
-            if (cb.checked) selected.add(key); else selected.delete(key);
-            tr.classList.toggle('selected', cb.checked);
-            renderHead();
-            updateBulk();
-            updateFooter();
-          });
-          tr.append(h('td', { class: 'col-check' }, cb));
-        }
-        for (const col of columns) {
-          const v = col.render ? col.render(r) : r[col.key];
-          tr.append(h('td', { class: [col.align === 'right' && 'num', col.className] }, v === undefined || v === null || v === '' ? '–' : v));
-        }
-        if (onRowClick) {
-          tr.addEventListener('click', (e) => {
-            if (e.target.closest('a,button,input,select,textarea,label,.no-row-click')) return;
-            if (String(window.getSelection())) return;
-            onRowClick(r);
-          });
-        }
-        if (rowMenu) tr.addEventListener('contextmenu', (e) => showContextMenu(e, rowMenu(r)));
-        frag.append(tr);
+      for (const { head, rows: list } of parts) {
+        if (head) frag.append(h('tr', { class: 'group' }, h('td', { colspan: width }, head)));
+        frag.append(...list.map(renderRow));
       }
       tbody.replaceChildren(frag);
     }

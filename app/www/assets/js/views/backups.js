@@ -2,6 +2,7 @@
 
 import { h, mount, btn, card, cell2, pageHeader, createTable, moreMenu, refreshBtn, formDialog, confirmAction, toast, emptyState, tabsNav, switchToggle, stat } from '../ui.js';
 import { api, can, context } from '../api.js';
+import { extensions } from '../plugins.js';
 import { resources, onlineNodes, trackTask } from '../store.js';
 import { buildPropString, enc, fmtBytes, fmtDate, fmtRelative, groupBy, guestName, guestUrl, parsePropString, sortBy, sumBy, uniq, updateParams } from '../util.js';
 import { storageList, storageOptions, poolOptions } from './common.js';
@@ -182,7 +183,7 @@ export default async function backupsPage(ctx) {
   mount(ctx.el,
     pageHeader({
       title: 'Backups', subtitle: 'Sicherungen, Wiederherstellung und automatische Backup-Jobs',
-      actions: [can('appliance', 'Sys.Modify') ? btn('Backup Server', { icon: 'database', href: '#/pbs' }) : null, nowBtn()],
+      actions: [...extensions('backupActions'), nowBtn()],
     }),
     canJobs ? tabsNav([
       { id: 'list', label: 'Alle Backups', href: '#/backups' },

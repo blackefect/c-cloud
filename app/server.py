@@ -38,13 +38,14 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.3.1"
+VERSION = "2.5.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
 # pylint: disable=wrong-import-position
 import appliance as appliance_mod  # noqa: E402
 import inventory as inventory_mod  # noqa: E402
+import pluginstore  # noqa: E402
 import pve  # noqa: E402
 import sso as sso_mod  # noqa: E402
 import tenancy  # noqa: E402
@@ -70,6 +71,8 @@ DEFAULT_CONFIG = {
     "http_port": 0,
     "public_port": 443,
     "webroot": os.path.join(APP_DIR, "www"),
+    "plugin_dir": os.path.join(APP_DIR, "plugins"),
+    "plugin_catalog": "https://codeload.github.com/blackefect/c-cloud/tar.gz/refs/heads/main",  # "": no online catalogue
     "state_dir": os.environ.get("STATE_DIRECTORY", "/var/lib/pve-cloud"),
     "setup_code_file": "",
     "brand": "PVE Cloud",
@@ -239,14 +242,16 @@ class StaticFiles:
         self.cache = {}
         self.lock = threading.Lock()
 
-    def resolve(self, urlpath):
+    def resolve(self, urlpath, root=None):
+        """File of a URL path below the web root (or another folder)."""
+        root = os.path.realpath(root) if root else self.root
         path = urllib.parse.unquote(urlpath)
         if "\x00" in path:
             return None
         if path.endswith("/"):
             path += "index.html"
-        full = os.path.realpath(os.path.join(self.root, path.lstrip("/")))
-        if full != self.root and not full.startswith(self.root + os.sep):
+        full = os.path.realpath(os.path.join(root, path.lstrip("/")))
+        if full != root and not full.startswith(root + os.sep):
             return None
         return full if os.path.isfile(full) else None
 
@@ -402,14 +407,14 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 120
     disable_nagle_algorithm = True  # header and body are sent separately; otherwise 40 ms pause per answer
 
-    tls = files = limiter = keys = sso = inv = tenants = guard = settings = None
+    tls = files = limiter = keys = sso = inv = tenants = guard = settings = plugins = None
     pool = None
     cap_cache = {}
     cap_lock = threading.Lock()
     tenant_admin_lock = threading.Lock()
     maintenance_jobs = set()
     folder_file = None
-    ROUTES = ()
+    ROUTES = []
 
     # -- connection setup ---------------------------------------------------
     def setup(self):
@@ -699,7 +704,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.static(path)
 
     def static(self, path):
-        full = self.files.resolve(path)
+        if path.startswith("/plugins/"):
+            pid, _, rest = path[len("/plugins/"):].partition("/")
+            root = self.plugins.www(pid)
+            full = self.files.resolve(rest, root) if root else None
+        else:
+            full = self.files.resolve(path)
         if full is None:
             return self.send_text(404, "Not Found")
         ent = self.files.get(full)
@@ -742,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
         """Calls the handler of the route; its result is sent as {data}, None = already answered."""
         method = self.method = "GET" if self.command == "HEAD" else self.command
         known = False
-        for want, rx, name, auth in self.ROUTES:
+        for want, rx, target, auth in self.ROUTES + self.plugins.routes:
             m = rx.match(path)
             known = known or bool(m)
             if not m or method != want:
@@ -756,9 +766,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_error_json(403, "Ungültiges CSRF-Token – bitte die Seite neu laden")
             elif method != "GET" and (not self.same_origin() or self.headers.get("X-Requested-With") != "pve-cloud"):
                 return self.send_error_json(403, "CSRF-Prüfung fehlgeschlagen")
-            body = {} if method == "GET" else self.json_body(8 * BUFFER_LIMIT if name == "h_setup_restore" else BUFFER_LIMIT)
+            body = {} if method == "GET" else self.json_body(8 * BUFFER_LIMIT if target is Handler.h_setup_restore else BUFFER_LIMIT)
             try:
-                result = getattr(self, name)(user, m, body, query)
+                result = target(self, user, m, body, query)
             except ApiError:
                 raise
             except PveError as exc:
@@ -1113,120 +1123,6 @@ class Handler(BaseHTTPRequestHandler):
             return [{k: c[k] for k in ("id", "name", "kind", "nodes", "ok")} for c in status]
         return status
 
-    # -- Proxmox Backup Server ----------------------------------------------------------
-    def _pbs_entry(self, m):
-        entry = self.inv.secrets.load().get("pbs", {}).get(m.group(1))
-        if not entry:
-            raise ApiError(404, "Backup Server nicht gefunden")
-        return entry
-
-    @staticmethod
-    def _pbs_call(entry, method, path, params=None, timeout=30):
-        return pve.request(entry["host"], entry["port"], entry["fingerprint"], method, path, params,
-                           auth="PBSAPIToken=%s:%s" % (entry["token"], entry["secret"]), timeout=timeout)
-
-    def _pbs_stores(self, entry):
-        rows = self._pbs_call(entry, "GET", "/admin/datastore", timeout=12)
-        if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("store"), str) for r in rows):
-            raise ApiError(502, "Keine gültige Datastore-Liste vom Backup Server erhalten")
-        return sorted(r["store"] for r in rows)
-
-    def h_pbs(self, user, _m, _body, _q):
-        self.need(user, "Sys.Audit", "Sys.Modify")
-        return [dict({k: row[k] for k in ("name", "host", "port", "stores", "checked")}, id=key)
-                for key, row in self.inv.secrets.load().get("pbs", {}).items()]
-
-    def h_pbs_add(self, user, _m, body, _q):
-        self.need(user, "Sys.Modify")
-        host = str(body.get("host") or "").strip().lower()
-        port = int(body.get("port") or 8007)
-        name = str(body.get("name") or "").strip() or host
-        token = str(body.get("token") or "").strip()
-        secret = str(body.get("secret") or "").strip()
-        if not re.fullmatch(r"[a-z0-9.-]{1,253}|[0-9a-f:]{2,39}", host) or not 1 <= port <= 65535 or len(name) > 80:
-            raise ApiError(400, "Ungültige Adresse, Port oder Anzeigename")
-        if not re.fullmatch(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+", token) or not re.fullmatch(r"[!-~]{1,512}", secret):
-            raise ApiError(400, "Bitte eine vollständige PBS-Token-ID und das zugehörige Secret eingeben")
-        entry = {"name": name, "host": host, "port": port, "token": token, "secret": secret,
-                 "fingerprint": pve.normalize_fingerprint(body.get("fingerprint")), "checked": now()}
-        entry["stores"] = self._pbs_stores(entry)
-        vault = self.inv.secrets
-        with vault.lock:
-            data = vault.load()
-            servers = data.setdefault("pbs", {})
-            if any((v["host"], v["port"]) == (host, port) for v in servers.values()):
-                raise ApiError(409, "Dieser Backup Server ist bereits eingetragen")
-            servers[secrets.token_hex(12)] = entry
-            vault.save(data)
-        return {"added": True}
-
-    def h_pbs_delete(self, user, m, _body, _q):
-        self.need(user, "Sys.Modify")
-        self._pbs_entry(m)
-        vault = self.inv.secrets
-        with vault.lock:
-            data = vault.load()
-            data["pbs"].pop(m.group(1), None)
-            vault.save(data)
-        return {"removed": True}
-
-    def h_pbs_refresh(self, user, m, body, _q):
-        """Reads the datastores again; "attach" also adds one as a storage of a connection."""
-        self.need(user, "Sys.Modify")
-        entry = self._pbs_entry(m)
-        stores = self._pbs_stores(entry)
-        vault = self.inv.secrets
-        with vault.lock:
-            data = vault.load()
-            if m.group(1) not in data["pbs"]:
-                raise ApiError(404, "Backup Server wurde entfernt")
-            data["pbs"][m.group(1)].update(stores=stores, checked=now())
-            vault.save(data)
-        if m.group(2) == "attach":
-            cid, store = str(body.get("connection") or ""), body.get("datastore")
-            storage = str(body.get("storage") or "").strip()
-            if cid not in self.inv.specs() or store not in stores or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", storage):
-                raise ApiError(400, "Verbindung, Datastore und Speicher-ID prüfen")
-            self.user_call(cid, user, "POST", "/storage", {
-                "type": "pbs", "content": "backup", "storage": storage, "datastore": store,
-                "server": entry["host"], "port": entry["port"], "fingerprint": entry["fingerprint"],
-                "username": entry["token"], "password": entry["secret"],
-                "namespace": str(body.get("namespace") or "").strip() or None})
-        return {"stores": stores}
-
-    def h_pbs_admin(self, user, m, body, query):
-        # The stored token can see backups outside a tenant's PVE scope.
-        self.need(user, "Sys.Modify")
-        entry, action = self._pbs_entry(m), m.group(2)
-        if action == "tasks":
-            fields = ("worker-type", "worker-id", "starttime", "endtime", "status")
-            rows = self._pbs_call(entry, "GET", "/nodes/localhost/tasks", {"limit": 25})
-            return [{k: row.get(k) for k in fields} for row in rows or []]
-
-        def arg(key):
-            return body.get(key) if self.method == "POST" else qs_get(query, key)
-
-        store = arg("store")
-        if store not in entry["stores"] or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", store):
-            raise ApiError(400, "Unbekannter Datastore. Bitte die Verbindung aktualisieren.")
-        path = "/admin/datastore/%s/%s" % (store, action)
-        params = {"ns": arg("ns") or None}
-        if action == "status":
-            return self._pbs_call(entry, "GET", path)
-        if action == "snapshots":
-            fields = ("backup-type", "backup-id", "backup-time", "size", "comment", "protected", "verification")
-            return [{k: row.get(k) for k in fields} for row in self._pbs_call(entry, "GET", path, params) or []]
-        if action == "gc":
-            params = {}
-        else:  # verify
-            params["ignore-verified"] = 0
-            if "snapshot" in body:
-                snap, fields = body["snapshot"], ("backup-type", "backup-id", "backup-time")
-                if not isinstance(snap, dict) or not all(snap.get(k) for k in fields):
-                    raise ApiError(400, "Unvollständige Snapshot-Angabe")
-                params.update({k: snap[k] for k in fields})
-        return {"upid": self._pbs_call(entry, "POST", path, params)}
-
     def h_conn_probe(self, user, _m, body, _q):
         self.need(user, "Sys.Modify")
         return self.inv.probe(body.get("host"), body.get("port") or pve.DEFAULT_PORT)
@@ -1513,6 +1409,30 @@ class Handler(BaseHTTPRequestHandler):
             "connections": len(self.inv.specs()), "users": len(self.sso.data()["users"]),
             "python": sys.version.split()[0],
         }
+
+    # -- plugins --------------------------------------------------------------------------
+    def h_plugins(self, user, _m, _body, query):
+        """What the page has to load; with ?all=1 the whole store. Plugins extend the administration only."""
+        audit = self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")
+        if qs_get(query, "all") != "1":
+            return self.plugins.installed() if audit else []
+        self.need(user, "Sys.Audit", "Sys.Modify")
+        return self.plugins.list()
+
+    def h_plugins_refresh(self, user, _m, _body, _q):
+        self.need(user, "Sys.Modify")
+        self.plugins.refresh()
+        return self.plugins.list()
+
+    def h_plugin_install(self, user, m, _body, _q):
+        self.need(user, "Sys.Modify")
+        self.plugins.install(m.group(1), user)
+        return self.plugins.list()
+
+    def h_plugin_remove(self, user, m, _body, query):
+        self.need(user, "Sys.Modify")
+        self.plugins.remove(m.group(1), qs_get(query, "data") == "1", user)
+        return self.plugins.list()
 
     def h_network_labels(self, user, _m, body, _q):
         if self.method == "GET":
@@ -1931,7 +1851,7 @@ class Handler(BaseHTTPRequestHandler):
 
 SEG = r"([^/]+)"
 NODE = r"([A-Za-z0-9._-]+)"
-Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), name, auth) for method, pattern, name, auth in [
+Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), getattr(Handler, name), auth) for method, pattern, name, auth in [
     ("GET", "/cloud/config\\.json", "h_config", False),
     ("GET", "/cloud/setup", "h_setup_get", False),
     ("POST", "/cloud/setup", "h_setup", False),
@@ -1968,12 +1888,6 @@ Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), name, auth) for meth
     ("GET", "/cloud/sso/acl", "h_sso_acl", True),
     ("PUT", "/cloud/sso/acl", "h_sso_acl_put", True),
     ("GET", "/cloud/sso/objects", "h_sso_objects", True),
-    ("GET", "/cloud/pbs/" + SEG + "/(snapshots|status|tasks)", "h_pbs_admin", True),
-    ("POST", "/cloud/pbs/" + SEG + "/(verify|gc)", "h_pbs_admin", True),
-    ("GET", "/cloud/pbs", "h_pbs", True),
-    ("POST", "/cloud/pbs", "h_pbs_add", True),
-    ("POST", "/cloud/pbs/" + SEG + "/(refresh|attach)", "h_pbs_refresh", True),
-    ("DELETE", "/cloud/pbs/" + SEG, "h_pbs_delete", True),
     ("GET", "/cloud/connections", "h_conns", True),
     ("POST", "/cloud/connections/probe", "h_conn_probe", True),
     ("POST", "/cloud/connections", "h_conn_add", True),
@@ -1987,6 +1901,10 @@ Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), name, auth) for meth
     ("DELETE", "/cloud/maintenance/" + NODE, "h_maintenance", True),
     ("GET", "/cloud/instance-folders", "h_instance_folders", True),
     ("PUT", "/cloud/instance-folders", "h_instance_folders", True),
+    ("GET", "/cloud/plugins", "h_plugins", True),
+    ("POST", "/cloud/plugins", "h_plugins_refresh", True),
+    ("POST", "/cloud/plugins/(" + pluginstore.ID + ")", "h_plugin_install", True),
+    ("DELETE", "/cloud/plugins/(" + pluginstore.ID + ")", "h_plugin_remove", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
     ("GET", "/cloud/network-labels", "h_network_labels", True),
     ("PUT", "/cloud/network-labels", "h_network_labels", True),
@@ -2036,6 +1954,7 @@ def build(state_dir=None):
     Handler.keys = KeyStore(state)
     Handler.limiter = LoginLimiter(CFG["login_max_failures"], CFG["login_window"])
     Handler.files = StaticFiles(CFG["webroot"])
+    Handler.plugins = pluginstore.PluginStore(Handler, CFG["plugin_dir"], state, VERSION, CFG["plugin_catalog"])
     Handler.pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="gw")
     return sso, inv
 

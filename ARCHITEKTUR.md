@@ -121,13 +121,75 @@ sich die Limits nicht mehr über Port 8006 umgehen.
 * **Netzwerknamen** (`/cloud/network-labels`) sind Anzeigenamen je Host und Schnittstelle, z. B.
   „Office-LAN“ für `vmbr0`.
 
-## Proxmox Backup Server
+## Plugins
+
+Ein Plugin ist ein Ordner `<id>/` und erweitert die laufende Appliance um API-Routen und Seiten:
+
+| Datei | Inhalt |
+|---|---|
+| `plugin.json` | `id`, `name`, `version`, `description`, `icon`, `requires` (kleinste Version der Appliance), `data` (Abschnitt der `secrets.json`, der dem Plugin gehört) |
+| `backend.py` | Klasse `Plugin(app)` mit `routes`: Methode, Pfadmuster, Name der aufgerufenen Funktion |
+| `www/main.js` | Menüeinträge, Seiten und Erweiterungen vorhandener Seiten; ausgeliefert unter `/plugins/<id>/` |
+
+`pluginstore.py` kennt zwei Quellen: die mitgelieferten Pakete (`app/plugins`) und den Online-Katalog,
+das Archiv des GitHub-Repositorys (`plugin_catalog`, leer = aus). Der Katalog wird nur auf Anforderung
+eines Administrators geladen; ausgepackt werden ausschließlich Paketdateien, mit Obergrenzen für Größe
+und Umfang. Von zwei Paketen mit derselben `id` gilt das mit der höheren Version, das zur Appliance
+passt. Installierte Pakete aus dem Katalog liegen in `/data/plugins`.
+
+| Route | |
+|---|---|
+| `GET /cloud/plugins` | was die Oberfläche beim Start laden muss; mit `?all=1` der ganze Store |
+| `POST /cloud/plugins` | Online-Katalog laden |
+| `POST /cloud/plugins/<id>` | installieren oder aktualisieren |
+| `DELETE /cloud/plugins/<id>[?data=1]` | entfernen, auf Wunsch samt gespeicherter Daten |
+
+* Plugin-Code läuft im Prozess der Appliance und hat deren Rechte. Installieren und Entfernen
+  erfordern `Sys.Modify` auf `/`; ein Plugin prüft in seinen Funktionen selbst (`req.need(...)`).
+* Ein fehlerhaftes Plugin hält die Appliance nicht auf: Der Fehler steht im Store. Lässt sich eine neue
+  Version nicht laden, bleibt die mitgelieferte in Betrieb.
+* Beim ersten Start mit Plugin-Store (`plugins.json` fehlt) wird installiert, wofür schon Daten
+  vorliegen. Das gilt auch nach der Wiederherstellung einer älteren Sicherung.
+
+### Proxmox Backup Server
 
 Ein PBS wird mit Adresse, bestätigtem Zertifikats-Fingerabdruck und API-Token eingetragen
-(`/cloud/pbs`). Die Appliance zeigt Datastores, Sicherungen und Aufgaben, startet Prüfung und
+(`/cloud/pbs`). Das Plugin zeigt Datastores, Sicherungen und Aufgaben, startet Prüfung und
 Speicherbereinigung und trägt einen Datastore als Speicher auf den verbundenen Hosts ein. Darüber
 lassen sich Sicherungen auch auf einem anderen Cluster wiederherstellen. Das Token bleibt in
 `secrets.json` und wird nie an den Browser gegeben.
+
+### Firewalls (pfSense, OPNsense)
+
+`firewalls.py` und `www/assets/js/firewalls/` enthalten alles, was beide Plugins gemeinsam haben. Ein
+Plugin übersetzt nur noch zwischen den gemeinsamen Zeilen und der API seiner Firewall: pfSense über die
+REST-API des Pakets pfSense-pkg-RESTAPI, OPNsense über die eingebaute API. Adresse, Fingerabdruck,
+Schlüssel und Verknüpfungen stehen in `secrets.json` (und damit in der Konfigurationssicherung); der
+Schlüssel wird nie an den Browser gegeben.
+
+| Route (`<art>` = `pfsense` oder `opnsense`) | |
+|---|---|
+| `GET, POST /cloud/<art>`, `PUT, DELETE …/<id>` | Firewalls auflisten, eintragen, ändern, entfernen |
+| `GET …/<id>/overview`, `…/pending`, `…/features` | Zustand; Bereiche mit nicht angewendeten Änderungen; was diese Firewall kann |
+| `GET, POST, PUT, DELETE …/<id>/<objekt>` | `rules`, `forwards`, `aliases`, `interfaces`, `vlans`, `dhcp`, `mappings`, `hosts` |
+| `POST …/<id>/apply`, `POST …/<id>/services` | Änderungen anwenden; Dienst starten, stoppen, neu starten |
+
+* **Verknüpfungen mit Instanzen** gehören der Appliance. Jede Regel hat einen Schlüssel, der Änderungen
+  und Verschieben übersteht (`tracker` der pfSense, UUID der OPNsense); darunter merkt sich die Appliance
+  die Instanzen als `<verbindung>/<typ>/<vmid>` mit ihrem Namen. Welche Regeln eine Instanz außerdem
+  über ihre Adresse betreffen, ermittelt die Oberfläche aus Quelle, Ziel und den Einträgen der Aliase.
+* **Nur bekannte Felder**: `Kind` legt je Objektart fest, was gelesen und geschrieben wird. Steuerfelder
+  der APIs (`apply`, `append`, `placement`, `sequence` …) kann der Browser nicht setzen.
+* **Keine Verwechslung**: Jede Zeile trägt `rev`, einen Hash ihres Inhalts. Vor jeder Änderung liest die
+  Appliance die Liste neu und sucht das Objekt mit diesem Inhalt; fehlt es oder ist es nicht eindeutig,
+  bricht sie mit 409 ab. Gesendet werden nur geänderte Felder.
+* **Sperren**: Aliase und VLANs, die noch verwendet werden, bleiben erhalten. Was sich über die API
+  nicht verlustfrei ändern lässt (Einwahlverbindungen, automatische Regeln, Regeln der bisherigen
+  Regelseite der OPNsense), ist nur lesbar.
+* **Anwenden**: Ausstehende Änderungen melden die Firewalls nur teilweise, daher merkt sich die Appliance
+  auch ihre eigenen. Nach dem Anwenden prüft sie, ob die Firewall noch erreichbar ist.
+* **Abgelehnter Schlüssel**: wird bis zur Änderung der Verbindung nicht erneut gesendet, sonst sperrt
+  der Anmeldeschutz der Firewall die Adresse der Appliance.
 
 ## Ersteinrichtung (nur beim ersten Start)
 
@@ -171,8 +233,9 @@ lassen sich Sicherungen auch auf einem anderen Cluster wiederherstellen. Das Tok
   secrets.json         Token-Geheimnisse (0600)
   session.key          Schlüssel für Sitzungen (0600), instance.key: Kennung der Appliance
   tenants.json, ssh-keys.json, instance-folders.json
+  plugins.json         installierte Plugins; plugins/, plugin-catalog/: Pakete aus dem Online-Katalog
   tls/cert.pem, key.pem  Zertifikat (über die Oberfläche änderbar)
-  config.json          optionale Einstellungen für Fortgeschrittene (Größen, Anmeldelimits …)
+  config.json          optionale Einstellungen für Fortgeschrittene (Größen, Anmeldelimits, Plugin-Katalog …)
 ```
 
 ## Quellbaum
@@ -184,13 +247,18 @@ lassen sich Sicherungen auch auf einem anderen Cluster wiederherstellen. Das Tok
 │   ├── sso.py, pveroles.py      Benutzer, Gruppen, Rollen, Berechtigungen, TOTP
 │   ├── tenancy.py               Mandanten: Freigaben, Limits, Prüfung der Anfragen
 │   ├── appliance.py, common.py  Einstellungen, Zertifikat, Sicherung; gemeinsame Hilfen
+│   ├── pluginstore.py           Plugin-Store: Pakete, Online-Katalog, Installation
+│   ├── firewalls.py             gemeinsamer Teil der Firewall-Plugins
+│   ├── plugins/                 mitgelieferte Plugins: pbs, pfsense, opnsense
 │   └── www/                     Oberfläche: ES-Module ohne Build-Schritt
-│       └── assets/js/           api.js, store.js, ui.js, util.js, main.js (Routen), views/ (Seiten)
+│       └── assets/js/           api.js, store.js, ui.js, util.js, main.js (Routen), plugins.js,
+│                                views/ (Seiten), firewalls/ (Oberfläche der Firewall-Plugins)
 ├── Dockerfile, docker-compose.yml
 ├── deploy.sh                    Image bauen und Container starten/aktualisieren (Docker-Host)
 ├── deploy/create-docker-host.sh Docker-Host als LXC auf einem Proxmox-VE-Host anlegen
 ├── deploy/register-host.sh      Einmal-Token zum Hinzufügen eines Hosts ohne Passwort
-└── tests/                       python3 -I tests/run.py: Unit-Tests (run.py) und Integrationstests
-                                 (integration.py) der laufenden Appliance gegen simulierte
-                                 Proxmox-VE-Hosts und Backup Server (fakepve.py)
+└── tests/                       python3 -I tests/run.py: Unit-Tests (run.py, test_plugins.py) und Integrationstests
+                                 (integration.py, test_firewalls.py) der laufenden Appliance gegen simulierte
+                                 Proxmox-VE-Hosts und Backup Server (fakepve.py), pfSense (fakepfsense.py)
+                                 und OPNsense (fakeopnsense.py)
 ```

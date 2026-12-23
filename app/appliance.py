@@ -24,7 +24,7 @@ log = logging.getLogger("pve-cloud")
 
 # files of the state directory that make up the configuration
 STATE_FILES = ("instance.key", "session.key", "secrets.json", "connections.json", "sso.json",
-               "tenants.json", "ssh-keys.json", "settings.json", "instance-folders.json")
+               "tenants.json", "ssh-keys.json", "settings.json", "instance-folders.json", "plugins.json")
 MAGIC = b"PVECLOUD-BACKUP\x001"
 KDF_ITER = 600000
 LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"

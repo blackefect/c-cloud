@@ -1,0 +1,9 @@
+{
+  "id": "opnsense",
+  "name": "OPNsense",
+  "version": "1.0.0",
+  "requires": "2.5.0",
+  "icon": "shieldcheck",
+  "data": "opnsense",
+  "description": "Alle Regeln einer OPNsense auf einen Blick, direkt mit Instanzen verknüpft. Dazu Portweiterleitungen, Aliase, DHCP, DNS, Schnittstellen und Dienste. Nutzt die eingebaute API ab OPNsense 26.1, ohne Zusatzpaket."
+}
