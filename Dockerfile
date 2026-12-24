@@ -8,8 +8,8 @@ LABEL org.opencontainers.image.title="PVE Cloud Appliance" \
       org.opencontainers.image.description="Zentrale Verwaltung für Proxmox-VE-Hosts und -Cluster" \
       org.opencontainers.image.version="${VERSION}"
 
-# ca-certificates: online catalogue of the plugin store; openssl: certificates and backup encryption; tini: PID 1 (signals, zombies)
-RUN apk add --no-cache ca-certificates openssl tini tzdata \
+# ca-certificates: online catalogue of the plugin store; openssh-client: Docker hosts (plugin); openssl: certificates and backup encryption; tini: PID 1 (signals, zombies)
+RUN apk add --no-cache ca-certificates openssh-client openssl tini tzdata \
  && addgroup -S -g 10001 pvecloud \
  && adduser -S -D -H -u 10001 -G pvecloud -h /data -s /sbin/nologin pvecloud \
  && install -d -o pvecloud -g pvecloud -m 0700 /data

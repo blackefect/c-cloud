@@ -23,7 +23,8 @@ class Registry:
         self._lock = threading.Lock()
 
     def entries(self):
-        return self.vault.load().get(self.id, {})
+        """The registered devices; plugins may keep other things in their section."""
+        return {key: e for key, e in self.vault.load().get(self.id, {}).items() if isinstance(e, dict) and "host" in e}
 
     def entry(self, key):
         entry = self.entries().get(key)

@@ -1,0 +1,164 @@
+"""Plugin "docker" against a simulated Docker Engine (called by integration.py)."""
+
+import base64
+import json
+import os
+import socket
+import time
+
+import fakedocker
+
+import appliance
+import server
+
+
+def frame(data, opcode):
+    mask = b"\x11\x22\x33\x44"
+    return bytes([0x80 | opcode, 0x80 | len(data)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def run(check, admin, tenant):
+    dock = fakedocker.FakeDocker()
+    check("docker is a plugin", admin("GET", "/cloud/docker")[0] == 404 and admin("POST", "/cloud/plugins/docker")[0] == 200)
+
+    # ---- connections
+    tcp = {"kind": "tcp", "name": "Eins", "host": "127.0.0.1", "port": dock.port}
+    check("docker invalid input", {admin("POST", "/cloud/docker", dict(tcp, **bad))[0] for bad in ({"kind": "x"}, {"host": "-oProxyCommand=x"}, {"port": 0.5}, {"kind": "ssh", "user": "-l"}, {"kind": "ssh"},
+                                                                                                    {"kind": "tls", "fingerprint": "00" * 32})} == {400})
+    check("docker nobody there", admin("POST", "/cloud/docker", dict(tcp, port=1))[0] == 502 and admin("GET", "/cloud/docker") == (200, []))
+    status, row = admin("POST", "/cloud/docker", tcp)
+    check("docker added", status == 200 and row["version"] == "99.1" and admin("POST", "/cloud/docker", tcp)[0] == 409)
+    base = "/cloud/docker/" + row["id"]
+    check("docker only for administrators", {tenant(*c)[0] for c in (("GET", "/cloud/docker"), ("GET", base + "/api/containers/json"), ("POST", base + "/api/containers/x/stop", {}), ("GET", base + "/logs/x"),
+                                                                     ("GET", base + "/stacks"), ("GET", base + "/registries"), ("GET", base + "/jobs/00"), ("POST", "/cloud/docker/probe", {}), ("DELETE", base))} == {403})
+    folder = fakedocker.fake_ssh()
+    before, os.environ["PATH"] = os.environ["PATH"], folder + os.pathsep + os.environ["PATH"]
+    ssh = dict(tcp, kind="ssh", name="Zwei", host="localhost")
+    key = admin("POST", "/cloud/docker/probe", ssh)[1]
+    check("docker ssh key", key["hostkey"].startswith("ssh-ed25519 QU") and key["fingerprint"].startswith("SHA256:") and key["authorized"] == 'restrict,command="docker system dial-stdio" ssh-ed25519 QUFBQQ== c-cloud'
+          and admin("POST", "/cloud/docker/probe", dict(ssh, port=1))[0] == 502 and admin("POST", "/cloud/docker/probe", dict(ssh, host="-F/x"))[0] == 400)
+    status, msg = admin("POST", "/cloud/docker", dict(ssh, hostkey=key["hostkey"]))
+    check("docker ssh refused", status == 502 and "Schlüssel der Appliance" in msg)
+    open(os.path.join(folder, "allowed"), "w", encoding="ascii").close()
+    status, other = admin("POST", "/cloud/docker", dict(ssh, hostkey=key["hostkey"]))
+    with open(os.path.join(folder, "calls"), encoding="utf-8") as fh:
+        last = fh.read().splitlines()[-1]
+    check("docker over ssh", status == 200 and other["user"] == "root" and "StrictHostKeyChecking=yes" in last and last.endswith("-- localhost docker system dial-stdio")
+          and len(admin("GET", "/cloud/docker/%s/api/containers/json" % other["id"])[1]) == 0)
+    check("docker changed host key", "Host-Schlüssel hat sich geändert" in admin("PUT", "/cloud/docker/" + other["id"], {"hostkey": "ssh-ed25519 " + "QQ" * 30})[1])
+    os.environ["PATH"] = before
+    check("docker ssh removed", admin("DELETE", "/cloud/docker/" + other["id"])[0] == 200)
+    secure = fakedocker.FakeDocker(tls=True)
+    cert, private = os.path.join(folder, "c.pem"), os.path.join(folder, "k.pem")
+    appliance.self_signed(cert, private, ["127.0.0.1"], "client")
+    form = dict(tcp, kind="tls", name="Drei", port=secure.port, fingerprint=secure.fingerprint)
+    with open(cert, encoding="ascii") as c, open(private, encoding="ascii") as k:
+        form.update(cert=c.read(), key=k.read())
+    check("docker client certificate", admin("POST", "/cloud/docker", dict(form, key="quatsch"))[0] == 400 and admin("POST", "/cloud/docker", dict(form, fingerprint="00" * 32))[0] == 495)
+    status, other = admin("POST", "/cloud/docker", form)
+    check("docker over tls", status == 200 and "key" not in other and "PRIVATE" not in json.dumps(admin("GET", "/cloud/docker")) and admin("DELETE", "/cloud/docker/" + other["id"])[0] == 200)
+    secure.stop()
+
+    # ---- requests that are passed on
+    def job(answer):
+        status, state = answer
+        end = time.monotonic() + 10
+        while status == 200 and state["state"] == "running" and time.monotonic() < end:
+            time.sleep(0.02)
+            status, state = admin("GET", base + "/jobs/" + state["id"])
+        return state
+
+    check("docker allowed requests", [admin(*c)[0] for c in (("GET", base + "/api/containers/../info"), ("GET", base + "/api/containers/%2e%2e/json"), ("GET", base + "/api/secrets"), ("POST", base + "/api/containers/x/exec", {}),
+                                                             ("POST", base + "/api/containers/create", {}), ("DELETE", base + "/api/images/json/x/..", {}), ("POST", base + "/api/images/prune", {}))] == [404] * 6 + [200])
+    check("docker negotiated version", dock.calls[-1][1] == "/images/prune")
+
+    # ---- images and registries
+    check("docker registries", admin("PUT", base + "/registries", {"registries": [{"server": "https://Privat.example.com/", "user": "u", "password": "geheim"}]}) == (200, [{"server": "privat.example.com", "user": "u"}])
+          and admin("PUT", base + "/registries", {"registries": [{"server": "privat.example.com", "user": "neu"}]})[0] == 200 and admin("PUT", base + "/registries", {"registries": [{"server": "x y", "user": "u", "password": "p"}]})[0] == 400)
+    done = job(admin("POST", base + "/pull", {"image": "privat.example.com/web:1"}))
+    login = json.loads(base64.urlsafe_b64decode(dock.auth))
+    check("docker pull with login", done["state"] == "success" and (login["username"], login["password"]) == ("neu", "geheim") and "privat.example.com/web:1" in dock.images)
+    done = job(admin("POST", base + "/pull", {"image": "gibts/nicht"}))
+    check("docker pull refused", done["state"] == "error" and "denied" in done["error"] and dock.calls[-1][2]["fromImage"] == "gibts/nicht:latest" and dock.auth is None and job(admin("POST", base + "/pull", {"image": "a b"}))["state"] == "error")
+
+    # ---- containers
+    spec = {"name": "web", "Image": "nginx:alpine", "Env": ["PASSWORT=x"], "Volumes": {"/anon": {}}, "Labels": {"rolle": "web"},
+            "HostConfig": {"NetworkMode": "front", "Binds": ["daten:/d"]}, "NetworkingConfig": {"EndpointsConfig": {"front": {"Aliases": ["www"]}, "bridge": {}}}}
+    done = job(admin("POST", base + "/containers", {"container": spec}))
+    web = dock.find("web")
+    check("docker create", done["result"]["id"] == web["Id"] and web["State"]["Running"] and set(web["NetworkSettings"]["Networks"]) == {"front", "bridge"} and admin("POST", base + "/containers", {"container": {"Image": "-x"}})[0] == 400)
+    plan = admin("GET", base + "/blueprint/web")[1]
+    check("docker blueprint", plan["Env"] == ["PASSWORT=x"] and "Cmd" not in plan and plan["Labels"] == {"rolle": "web"} and "Hostname" not in plan and plan["HostConfig"]["Binds"] == ["daten:/d", "f" * 64 + ":/anon"]
+          and plan["NetworkingConfig"]["EndpointsConfig"] == {"front": {"Aliases": ["www"]}, "bridge": {}})
+    dock.registry["nginx:alpine"] = 9
+    done = job(admin("POST", base + "/recreate/web", {"pull": True}))
+    new = dock.find("web")
+    check("docker recreate with a newer image", done["result"]["id"] == new["Id"] != web["Id"] and new["Image"].endswith("9") and new["State"]["Running"] and len(dock.containers) == 1 and "l1" not in done["log"])
+    check("docker recreate without a newer image", job(admin("POST", base + "/recreate/web", {"pull": True}))["result"] == {"id": new["Id"], "unchanged": True})
+    dock.broken = "B=1"
+    new["State"]["Running"] = True
+    done = job(admin("POST", base + "/recreate/web", {"container": dict(plan, Env=["B=1"])}))
+    check("docker recreate brings the old one back", done["state"] == "error" and "allocated" in done["error"] and list(dock.containers) == [new["Id"]] and new["Name"] == "/web")
+    new["log"] = [(1, "2026-01-01T00:00:01Z eins"), (2, "2026-01-01T00:00:02Z zwei ä")]
+    check("docker logs", admin("GET", base + "/logs/web?tail=5&since=17.000000001")[1]["text"].splitlines()[1].endswith("zwei ä") and new["asked"]["since"] == "17.000000001" and new["asked"]["tail"] == "5")
+    check("docker stats", admin("GET", base + "/stats?ids=web,weg")[1]["containers"] == {"web": {"cpu": 7, "system": 100, "cpus": 2, "memory": 40, "limit": 90, "rx": 1, "tx": 2, "read": 3, "write": 0, "pids": 4}})
+
+    # ---- console
+    sock = admin.conn.sock.context.wrap_socket(socket.create_connection(("127.0.0.1", admin.port), 10))
+    head = "GET %s/console/web HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: %s\r\nCookie: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    sock.sendall((head % (base, admin.port, "https://127.0.0.1:%d" % admin.port, admin.cookie)).encode())
+    got, seen = b"", []
+
+    def until(text):
+        nonlocal got
+        while text not in got:
+            data = sock.recv(4096)
+            assert data, got
+            got += data
+        seen.append(text)
+        got = got.partition(text)[2]
+    until(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+    until(b"\x82\x02$ ")
+    sock.sendall(frame(b'{"resize":[120,40]}', 1) + frame(b"hallo", 2))
+    until(b"\x82\x05HALLO")
+    sock.sendall(frame(b"exit", 2))
+    until(b"\x88\x02\x03\xe8")
+    sock.close()
+    check("docker console", len(seen) == 4 and dock.size == ("120", "40") and dock.exec["Tty"])
+    sock = admin.conn.sock.context.wrap_socket(socket.create_connection(("127.0.0.1", admin.port), 10))
+    sock.sendall((head % (base, admin.port, "https://boese.example.com", admin.cookie)).encode())
+    check("docker console of another site", b" 400 " in sock.recv(4096))
+    sock.close()
+
+    # ---- stacks
+    text = "services: {web: {image: nginx}}\n"
+    path = "/opt/stacks/shop/"
+    files = [{"path": path + "compose.yaml", "text": text, "rev": ""}, {"path": path + ".env", "text": "A=1\n", "rev": ""}]
+    check("docker stack input", [admin("POST", base + "/stacks/shop/deploy", b)[0] for b in ({"new": True, "files": []}, {"new": True, "dir": "/", "files": files}, {"new": True, "dir": "/a/../b", "files": files},
+                                                                                             {"new": True, "files": [{"path": "/etc/passwd", "text": "x"}]})] == [400] * 4 and admin("POST", base + "/stacks/shop/stop")[0] == 404)
+    done = job(admin("POST", base + "/stacks/shop/deploy", {"new": True, "files": files, "pull": True}))
+    helper = next(c for c in reversed(dock.calls) if c[:2] == ("POST", "/containers/create") and c[2] == {})[3]
+    check("docker stack deployed", done["state"] == "success" and "shop-web-1 Creating" in done["log"] and dock.files[path + ".env"] == ("A=1\n", 0o600) and dock.files[path + "compose.yaml"] == (text, 0o644)
+          and helper["Cmd"][-5:] == ["up", "-d", "--remove-orphans", "--pull", "always"] and "geheim" not in json.dumps(helper) and [c["Name"] for c in dock.containers.values()] == ["/web", "/shop-web-1"])
+    stack = admin("GET", base + "/stacks/shop")[1]
+    check("docker stack read", [f["text"] for f in stack["contents"]] == [text, "A=1\n"] and stack["error"] is None and [c["service"] for c in stack["containers"]] == ["web"] and admin("GET", base + "/stacks/weg")[0] == 404)
+    change = [dict(f, text=f["text"] + "# kaputt\n") if f["path"].endswith("yaml") else f for f in stack["contents"]]
+    done = job(admin("POST", base + "/stacks/shop/deploy", {"files": change}))
+    check("docker stack with a mistake", done["state"] == "error" and "line 2" in done["error"] and dock.files[path + "compose.yaml"][0].endswith("kaputt\n") and len(dock.containers) == 2)
+    done = job(admin("POST", base + "/stacks/shop/deploy", {"files": stack["contents"]}))
+    check("docker stack changed on the host", done["state"] == "error" and "inzwischen" in done["error"] and dock.files[path + "compose.yaml"][0].endswith("kaputt\n"))
+    dock.files[path + "compose.yaml"] = (text, 0o644)
+    check("docker stack stop", job(admin("POST", base + "/stacks/shop/stop"))["state"] == "success" and not dock.find("shop-web-1")["State"]["Running"])
+    done = job(admin("POST", base + "/stacks/shop/remove", {"folder": True}))
+    check("docker stack removed", done["state"] == "success" and not dock.files.keys() - {"/root/.docker/config.json"} and [s["name"] for s in admin("GET", base + "/stacks")[1]] == [] and len(dock.containers) == 1)
+    dock.create("fremd", {"Image": "nginx:alpine", "HostConfig": {}, "Labels": {fakedocker.PROJECT: "fremd", fakedocker.PROJECT + ".working_dir": "/data/7", fakedocker.PROJECT + ".config_files": "/data/7/a.yml"}})
+    stack = admin("GET", base + "/stacks/fremd")[1]
+    check("docker foreign stack", stack["contents"] == [] and "Portainer" in stack["error"] and not stack["own"] and len(dock.containers) == 2)
+
+    # ---- the container of the appliance itself
+    module = server.Handler.plugins.active["docker"]["plugin"].console.__globals__
+    module["OWN"] = new["Id"]
+    check("docker spares itself", {admin(*c)[0] for c in (("DELETE", base + "/api/containers/web"), ("POST", base + "/api/containers/%s/stop" % new["Id"][:12], {}), ("POST", base + "/recreate/web", {}))} == {409}
+          and admin("POST", base + "/api/containers/fremd/stop", {})[0] == 200)
+    check("docker removed", admin("DELETE", base)[0] == 200 and admin("GET", base + "/stacks")[0] == 404 and admin("DELETE", "/cloud/plugins/docker")[0] == 200)
+    dock.stop()

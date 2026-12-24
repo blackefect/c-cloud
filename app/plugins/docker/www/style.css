@@ -1,0 +1,16 @@
+/* Docker */
+.dk-job { height: 300px; }
+.dk-step { display: flex; align-items: center; gap: 10px; }
+.dk-step .meter { flex: 1; min-width: 120px; }
+.dk-ports { display: flex; flex-wrap: wrap; gap: 2px 10px; max-width: 220px; font-family: var(--mono); font-size: 12.5px; }
+.dk-log { height: calc(100vh - 330px); min-height: 360px; }
+.dk-log mark { background: #f5c26b; color: #0b0f14; }
+.dk-log .time { color: #7f8b9b; user-select: none; }
+.dk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 10px; }
+.dk-bar .input { width: auto; }
+.dk-terminal { height: calc(100vh - 330px); min-height: 360px; background: #0b0f14; border: 1px solid #000; padding: 10px 4px 10px 12px; border-radius: var(--radius-sm); overflow: hidden; }
+.dk-editor textarea { min-height: 420px; tab-size: 2; white-space: pre; overflow: auto; }
+.dk-editor textarea.env { min-height: 140px; }
+.dk-chips { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.dk-chips .status { white-space: nowrap; }
+@media (max-width: 860px) { .dk-log, .dk-terminal { height: 60vh; } }

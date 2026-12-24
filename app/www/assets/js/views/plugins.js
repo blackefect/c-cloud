@@ -20,7 +20,7 @@ async function remove(p) {
     title: `${p.name} entfernen?`, confirmText: 'Entfernen',
     message: 'Die Seiten und Funktionen des Plugins verschwinden aus der Appliance. Die angebundenen Geräte selbst bleiben unverändert.',
     checks: p.entries ? [{
-      name: 'data', label: `Auch gespeicherte Daten des Plugins löschen (${p.entries} ${p.entries === 1 ? 'Eintrag' : 'Einträge'})`, checked: false,
+      name: 'data', label: 'Auch gespeicherte Daten des Plugins löschen', checked: false,
       help: 'Ohne Haken bleiben sie auf der Appliance und stehen nach einer erneuten Installation wieder bereit.',
     }] : [],
   }, ({ data }) => cloud.del(url(p), { data: data ? 1 : undefined }))) restart();
