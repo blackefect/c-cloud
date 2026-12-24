@@ -540,7 +540,7 @@ class Plugin(Registry):
                 host = self.hosts[entry["id"]] = Host(entry, self.files)
             return host
 
-    def _forget(self, key):
+    def forget(self, key):
         with self._lock:
             host = self.hosts.pop(key, None)
         if host:
@@ -559,15 +559,7 @@ class Plugin(Registry):
         return {"hostkey": hostkey, "fingerprint": ssh_fingerprint(hostkey), "authorized": line,
                 "command": "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '%s' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" % line}
 
-    def handle(self, req, user, m, body, _q):
-        req.need(user, *(("Sys.Audit", "Sys.Modify") if req.method == "GET" else ("Sys.Modify",)))
-        key = m.group(1)
-        if req.method == "GET":
-            return self.list()
-        if req.method == "DELETE":
-            self.remove(key, user)
-            self._forget(key)
-            return {"removed": True}
+    def save(self, key, body, actor):
         old = self.entry(key) if key else {}
         kind = body.get("kind") or old.get("kind")
         if kind not in PORTS:
@@ -591,8 +583,8 @@ class Plugin(Registry):
             entry["version"] = host.version
         finally:
             host.close()
-        saved = self.store(key or None, entry, user)
-        self._forget(saved["id"])
+        saved = self.store(key, entry, actor)
+        self.forget(saved["id"])
         return saved
 
     @staticmethod

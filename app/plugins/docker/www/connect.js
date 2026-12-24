@@ -2,14 +2,14 @@
 
 import { h, alertBox, formDialog, secretBox, toastOk } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
-import { deviceCard, removeDevice, secretField } from '/assets/js/views/devices.js';
-import { apiOf, modify } from './client.js';
+import { secretField } from '/assets/js/views/devices.js';
+import { apiOf } from './client.js';
 
 const PORTS = { ssh: 22, tls: 2376, tcp: 2375 };
-export const KINDS = { ssh: 'SSH', tls: 'TLS', tcp: 'TCP ohne Verschlüsselung' };
+const KINDS = { ssh: 'SSH', tls: 'TLS', tcp: 'TCP ohne Verschlüsselung' };
 
 /** Adds a host or changes its connection: address first, then what this kind of connection needs. */
-export async function connect(entry) {
+async function connect(entry) {
   const title = entry ? 'Verbindung bearbeiten' : 'Docker-Host hinzufügen';
   const save = (v) => (entry ? cloud.put(apiOf(entry.id), v) : cloud.post('/cloud/docker', v));
   const done = entry ? 'Verbindung gespeichert' : 'Docker-Host hinzugefügt';
@@ -52,8 +52,13 @@ export async function connect(entry) {
   });
 }
 
-export const remove = (entry) => removeDevice('/cloud/docker', entry, 'Die Appliance löscht nur ihren Eintrag und die Zugangsdaten. Container und Stacks laufen auf dem Host weiter.');
-
-export const hostsCard = (el) => deviceCard(el, {
-  path: '/docker', title: 'Docker', icon: 'container', meta: (e) => `${e.host}:${e.port} · Docker ${e.version} · ${KINDS[e.kind]}`, edit: modify() && connect, remove,
-});
+export const docker = {
+  id: 'docker', title: 'Docker', icon: 'container', device: 'Docker-Host', none: 'Noch kein Docker-Host verbunden',
+  about: 'Container, Compose-Stacks, Images, Volumes und Netzwerke mehrerer Docker-Hosts an einer Stelle verwalten – ohne Agent auf den Hosts.',
+  removal: 'Die Appliance löscht nur ihren Eintrag und die Zugangsdaten. Container und Stacks laufen auf dem Host weiter.',
+  connect, type: (e) => KINDS[e.kind],
+  async check(e) {
+    const info = await cloud.get(`${apiOf(e.id)}/api/info`);
+    return { version: info.ServerVersion, detail: [`${info.Containers} Container`, `${info.ContainersRunning} aktiv`] };
+  },
+};

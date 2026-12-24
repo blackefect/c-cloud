@@ -1,14 +1,14 @@
 // Docker: overview, containers, stacks, images, volumes and networks of a host
 
 import {
-  h, mount, btn, iconBtn, moreMenu, menuButton, refreshBtn, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, errorBox, emptyState, stat, meter, tabsNav,
-  pageHeader, kv, icon, copyInline, switchToggle, toastOk,
+  h, mount, btn, iconBtn, moreMenu, refreshBtn, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, errorBox, stat, meter, tabsNav,
+  kv, icon, copyInline, switchToggle, toastOk,
 } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
-import { devicePicker } from '/assets/js/views/devices.js';
+import { openDevice } from '/assets/js/views/devices.js';
 import { enc, fmtBytes, fmtDate, fmtPct, fmtRelative, groupBy, isCidr4, isCidr6, isIp4, isIp6, sumBy } from '/assets/js/util.js';
 import { act, apiOf, containerHref, containerIcon, containerMenu, engine, isRunning, modify, portLink, recreate, removeContainers, runJob, stackHref, stateEl } from './client.js';
-import { connect, KINDS, remove } from './connect.js';
+import { docker } from './connect.js';
 import { containerDialog } from './container.js';
 import { stackMenu } from './stack.js';
 import { containerRows, imageName, isAnonymous, isId, rates, shortId, sinceText } from './model.js';
@@ -16,21 +16,10 @@ import { containerRows, imageName, isAnonymous, isId, rates, shortId, sinceText 
 const TABS = [['overview', 'Übersicht'], ['containers', 'Container'], ['stacks', 'Stacks'], ['images', 'Images'], ['volumes', 'Volumes'], ['networks', 'Netzwerke']];
 
 export async function dockerPage(ctx) {
-  ctx.setTitle('Docker');
-  const entries = await cloud.get('/cloud/docker');
-  if (!ctx.alive) return;
+  const device = await openDevice(ctx, docker);
+  if (!device) return;
+  const { entry } = device;
   const tab = TABS.some(([id]) => id === ctx.params.tab) ? ctx.params.tab : 'overview';
-  const open = (id, t = 'overview') => ctx.openPage(`/docker/${id}/${t}`);
-  const add = async () => { const saved = await connect(); if (saved) open(saved.id); };
-  const entry = entries.find((e) => e.id === ctx.params.id) || entries[0];
-  if (!entry) {
-    mount(ctx.el, pageHeader({ title: 'Docker' }), card({ body: emptyState({
-      icon: 'container', title: 'Noch kein Docker-Host verbunden', text: 'Container, Compose-Stacks, Images, Volumes und Netzwerke mehrerer Docker-Hosts an einer Stelle verwalten – ohne Agent auf den Hosts.',
-      action: modify() ? btn('Docker-Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: add }) : null,
-    }) }));
-    return;
-  }
-
   const problem = h('div');
   const view = VIEWS[tab]({ ctx, entry, id: entry.id, api: engine(entry.id), load });
   async function load() {
@@ -41,14 +30,8 @@ export async function dockerPage(ctx) {
       if (ctx.alive) mount(problem, errorBox(e, load));
     }
   }
-  mount(ctx.el, pageHeader({
-    title: entry.name, icon: 'container', subtitle: [`Docker ${entry.version}`, h('span', { class: 'sep' }), `${entry.host}:${entry.port}`, h('span', { class: 'sep' }), KINDS[entry.kind]],
-    actions: [devicePicker(entries, entry.id, 'Docker-Host', (id) => open(id, tab)), refreshBtn(load), modify() ? menuButton('Aktionen', [
-      { label: 'Verbindung bearbeiten', icon: 'edit', onClick: async () => { if (await connect(entry)) open(entry.id, tab); } },
-      { label: 'Weiteren Docker-Host hinzufügen', icon: 'plus', onClick: add }, 'sep',
-      { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: async () => { if (await remove(entry)) ctx.openPage('/docker'); } },
-    ]) : null],
-  }), h('div', { class: 'flex-col gap-16' }, problem, h('div', null, tabsNav(TABS.map(([id, label]) => ({ id, label, href: `#/docker/${entry.id}/${id}` })), tab), view.el)));
+  mount(ctx.el, device.header({ tab, refresh: load, note: docker.type(entry) }),
+    h('div', { class: 'flex-col gap-16' }, problem, h('div', null, tabsNav(TABS.map(([id, label]) => ({ id, label, href: `#/docker/${entry.id}/${id}` })), tab), view.el)));
   ctx.poll(load, view.every || 10000);
 }
 

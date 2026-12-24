@@ -429,22 +429,14 @@ class Plugin(Registry):
                 client = self.clients[entry["id"]] = Client(entry)
             return client
 
-    def _forget(self, key):
+    def forget(self, key):
         with self._lock:
             client = self.clients.pop(key, None)
         if client:
             client.logout()
 
     # ---- registered hosts
-    def handle(self, req, user, m, body, _q):
-        req.need(user, *(("Sys.Audit", "Sys.Modify") if req.method == "GET" else ("Sys.Modify",)))
-        key = m.group(1)
-        if req.method == "GET":
-            return self.list()
-        if req.method == "DELETE":
-            self.remove(key, user)
-            self._forget(key)
-            return {"removed": True}
+    def save(self, key, body, actor):
         old = self.entry(key) if key else {}
         entry = self.address(body, old)
         entry["user"] = str(body.get("user") or old.get("user") or "").strip()
@@ -454,11 +446,11 @@ class Plugin(Registry):
         client = Client(entry)
         entry.update(client.about())
         try:
-            saved = self.store(key or None, entry, user)
+            saved = self.store(key, entry, actor)
         except ApiError:
             client.logout()
             raise
-        self._forget(saved["id"])
+        self.forget(saved["id"])
         with self._lock:
             self.clients[saved["id"]] = client
         return saved

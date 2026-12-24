@@ -28,6 +28,7 @@ export const firewallPlugin = (kind) => ({
     },
   },
   firewall: kind,
+  hosts: async () => (await import('./page.js')).firewallDevice(kind),
   async networks() {
     if (!canAudit()) return null;
     const { addresses } = await import('./addresses.js');

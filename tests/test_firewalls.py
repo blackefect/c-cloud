@@ -67,6 +67,8 @@ def pfsense(check, admin, tenant):
     check("pfsense finds moved objects", admin("DELETE", base + "/rules", ref(old["DNS sperren"]))[0] == 200 and "DNS sperren" not in order())
     check("pfsense type errors are explained", "destination_port" in admin("POST", base + "/rules", {"values": dict(values, destination_port="abc")})[1])
     check("pfsense pending", admin("GET", base + "/pending")[1] == ["firewall"] and pf.live != pf.rules)
+    state = admin("GET", base + "/check")
+    check("pfsense check", state[1]["pending"] == ["firewall"] and state[1]["version"] == admin("GET", "/cloud/pfsense")[1][0]["version"])
     check("pfsense applied", admin("POST", base + "/apply", {"groups": ["firewall"]})[0] == 200 and pf.live == pf.rules
           and pf.calls[-2][2] == {"async": False} and admin("GET", base + "/pending")[1] == [])
     check("pfsense apply checks the area", [admin("POST", base + "/apply", {"groups": g})[0] for g in ([], ["x"], "firewall", [{}], None)] == [400] * 5)

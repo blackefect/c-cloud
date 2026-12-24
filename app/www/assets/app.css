@@ -308,6 +308,8 @@ body.nav-open .tb-menu-toggle { background: var(--topbar-hover); }
 .crumbs a:hover { color: var(--primary-ink); }
 .crumbs .icon { color: var(--text-3); }
 .page-title { font-size: 24px; font-weight: 700; letter-spacing: -.015em; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; line-height: 1.25; }
+.page-title > span:has(> .status) { display: inline-flex; }
+.page-title .status { font-size: 13.5px; letter-spacing: 0; color: var(--text-2); }
 .page-title-icon { width: 36px; height: 36px; display: grid; place-items: center; background: var(--primary-soft); color: var(--primary-ink); flex: none; }
 .page-subtitle { color: var(--text-2); margin-top: 5px; display: flex; gap: 6px 14px; flex-wrap: wrap; align-items: center; font-size: 13.5px; min-width: 0; max-width: 100%; }
 .page-subtitle .sep { width: 3px; height: 3px; background: var(--text-3); }
@@ -538,6 +540,12 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .cell-main { font-weight: 600; color: var(--text); white-space: nowrap; }
 a.cell-main { color: var(--primary-ink); }
 .cell-sub { font-size: 12px; color: var(--text-2); margin-top: 1px; white-space: nowrap; }
+/* connected systems: hosts below their cluster */
+.sys-toggle { width: 22px; flex: none; }
+.sys-toggle.btn { width: 22px; height: 22px; }
+.table tbody tr.sys-sub:not(:hover) td { background: var(--surface-2); }
+.table tbody tr.sys-sub td:first-child { padding-left: 74px; }
+.sys-note { display: inline-block; max-width: 230px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .cell-flex { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .cell-icon { width: 30px; height: 30px; display: grid; place-items: center; background: var(--surface-3); color: var(--text-2); flex: none; }
 .cell-icon.vm { background: var(--primary-soft); color: var(--primary-ink); }

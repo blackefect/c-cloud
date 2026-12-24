@@ -81,7 +81,13 @@ bleiben erhalten, die Ersteinrichtung läuft nicht erneut.
 
 ## Weitere Hosts und Cluster
 
-Oberfläche → **Hosts & Cluster → Host hinzufügen**: Adresse, Zertifikat prüfen, mit `root@pam`
+**Hosts & Cluster** zeigt alles, was mit der Appliance verbunden ist, in einer Tabelle: Proxmox-VE-Cluster
+mit ihren Hosts und die Geräte der [Plugins](#plugins), jeweils mit Status und Version. Ein Klick auf eine
+Zeile öffnet immer die Seite des Eintrags in der Appliance; Rechtsklick oder **…** zeigt die Aktionen,
+darunter die eigene Weboberfläche des Geräts.
+
+Oberfläche → **Hosts & Cluster → Hinzufügen → Proxmox-VE-Host oder -Cluster** (ohne Plugins mit Geräten
+direkt **Host hinzufügen**): Adresse, Zertifikat prüfen, mit `root@pam`
 (Passwort, ggf. 2FA) oder einem API-Token anmelden. Das Passwort wird nur für die Einrichtung
 verwendet und nicht gespeichert. Ohne Passwort-Eingabe: auf dem Host `deploy/register-host.sh`
 ausführen und das ausgegebene Token verwenden. Der Docker-Host muss die Hosts auf Port 8006
@@ -198,10 +204,11 @@ wird es zur Vorgabe für alle, auch für Mandanten und die Anmeldeseite.
 
 ## Proxmox Backup Server
 
-Plugin „Proxmox Backup Server“ installieren, dann **Backup Server → PBS hinzufügen**: Adresse,
+Plugin „Proxmox Backup Server“ installieren, dann **Hosts & Cluster → Hinzufügen**: Adresse,
 Zertifikat prüfen, API-Token des PBS angeben. Danach zeigt die Appliance Datastores, Sicherungen und
 Aufgaben, startet Prüfung und Speicherbereinigung und bindet Datastores als Speicher auf den Hosts
-ein. Sicherungen lassen sich so auch auf einem anderen Host oder Cluster wiederherstellen.
+ein. Sicherungen lassen sich so auch auf einem anderen Host oder Cluster wiederherstellen. Einen neuen
+Token oder eine neue Adresse unter **Verbindung bearbeiten** eintragen.
 
 ## pfSense und OPNsense
 

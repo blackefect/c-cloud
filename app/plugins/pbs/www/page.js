@@ -1,41 +1,37 @@
 // Proxmox Backup Server: registered servers, their datastores, backups and tasks
 
-import { h, mount, btn, card, formDialog, confirmAction, toastOk, icon, menuButton, errorBox, pageHeader, createTable, loading, alertBox, emptyState } from '/assets/js/ui.js';
+import { h, mount, btn, card, cell2, formDialog, confirmAction, createTable, loading, alertBox, badge, icon, statusEl } from '/assets/js/ui.js';
 import { api, can, cloud, connectionName, context } from '/assets/js/api.js';
 import { resources } from '/assets/js/store.js';
 import { restoreBackup } from '/assets/js/views/instance-tabs.js';
+import { connectDialog, openDevice, secretField, webAddress } from '/assets/js/views/devices.js';
 import { enc, fmtDate, fmtBytes } from '/assets/js/util.js';
 
-export async function addPbs(done) {
-  const address = await formDialog({
-    title: 'Proxmox Backup Server hinzufügen', icon: 'archive', submitText: 'Zertifikat abrufen',
+const countStores = (n) => `${n} ${n === 1 ? 'Datastore' : 'Datastores'}`;
+
+/** The Backup Servers among the connected systems. */
+export const pbs = {
+  id: 'pbs', title: 'Proxmox Backup Server', icon: 'archive', device: 'Proxmox Backup Server', none: 'Noch kein Backup Server verbunden',
+  about: 'Datastores, Sicherungen und Aufgaben eines Proxmox Backup Servers verwalten und Sicherungen auf jedem verbundenen Host wiederherstellen.',
+  removal: 'Die Appliance löscht nur ihren Eintrag und den gespeicherten Token. Bereits eingerichtete Speicher in Proxmox VE und die Sicherungen bleiben erhalten.',
+  connect: (entry) => connectDialog({
+    name: 'Proxmox Backup Server', icon: 'archive', example: 'z. B. Backup Berlin', placeholder: 'pbs.example.com', port: 8007, entry, certificates: 'Dashboard → Fingerabdruck anzeigen',
     fields: [
-      { name: 'name', label: 'Anzeigename', optional: true, placeholder: 'z. B. Backup Berlin' },
-      { name: 'host', label: 'Hostname oder IP-Adresse', required: true, placeholder: 'pbs.example.com', half: true },
-      { name: 'port', label: 'Port', type: 'number', min: 1, max: 65535, value: 8007, required: true, half: true },
+      { name: 'token', label: 'PBS-Token-ID', placeholder: 'backup@pbs!cloud', required: !entry, optional: !!entry, help: entry ? 'Leer lassen, um den gespeicherten Wert zu behalten.' : null },
+      secretField({ name: 'secret', label: 'Token-Secret', help: 'Die Appliance speichert den Token für den Zugriff auf die freigegebenen Datastores.' }, entry),
     ],
-    onSubmit: async (v) => {
-      const cert = await cloud.post('/cloud/connections/probe', { host: v.host, port: v.port });
-      return { ...v, fingerprint: cert.fingerprint };
-    },
-  });
-  if (!address) return;
-  if (await formDialog({
-    title: 'Backup Server verbinden', done: 'Backup Server hinzugefügt', icon: 'archive', submitText: 'Prüfen und hinzufügen',
-    intro: h('div', null, h('strong', null, address.host + ' · Port ' + address.port),
-      h('p', null, 'Vergleiche den SHA-256-Fingerabdruck mit dem Zertifikat auf dem PBS.'),
-      h('div', { class: 'mono small', style: { overflowWrap: 'anywhere' } }, address.fingerprint)),
-    fields: [
-      { name: 'token', label: 'PBS-Token-ID', placeholder: 'backup@pbs!cloud', required: true },
-      { name: 'secret', label: 'Token-Secret', type: 'password', required: true, autocomplete: 'off',
-        help: 'Der Manager speichert den Token für den Zugriff auf die freigegebenen Datastores.' },
-    ],
-    onSubmit: (v) => cloud.post('/cloud/pbs', { ...address, ...v }),
-  })) done();
-}
+    save: (v) => (entry ? cloud.put(`/cloud/pbs/${entry.id}`, v) : cloud.post('/cloud/pbs', v)),
+  }),
+  web: webAddress,
+  async check(e) {
+    const { version, stores } = await cloud.get(`/cloud/pbs/${e.id}/check`);
+    return { version, detail: stores.length ? [countStores(stores.length), stores.join(', ')] : ['Keine Datastores', 'für diesen Token sichtbar'] };
+  },
+  items: (e, done) => [{ label: 'Als Backup-Speicher einbinden', icon: 'database', disabled: !context.list.length || !e.stores.length, onClick: async () => { if (await attach(e)) await done(); } }],
+};
 
 async function attach(server) {
-  if (await formDialog({
+  const done = await formDialog({
     title: 'Als Backup-Speicher einbinden', done: 'Backup-Speicher eingebunden', icon: 'archive', submitText: 'Einbinden',
     intro: `Der Manager überträgt den gespeicherten PBS-Token von „${server.name}“ an die gewählte Proxmox-VE-Verbindung. Der Speicher gilt für alle Hosts dieser Verbindung.`,
     fields: [
@@ -45,38 +41,9 @@ async function attach(server) {
       { name: 'namespace', label: 'Namespace', optional: true },
     ],
     onSubmit: (v) => cloud.post(`/cloud/pbs/${server.id}/attach`, v),
-  })) resources.touch();
-}
-
-/** Card with the registered servers for the pages with the hosts. */
-export async function renderPbs(el) {
-  const modify = can('appliance', 'Sys.Modify');
-  const reload = () => renderPbs(el);
-  try {
-    const servers = await cloud.get('/cloud/pbs');
-    const rows = servers.map((s) => {
-      const path = '/cloud/pbs/' + s.id;
-      const host = s.host.includes(':') ? '[' + s.host + ']' : s.host;
-      return h('div', { class: 'inv-row' }, icon('archive', 18),
-        h('div', { class: 'grow', style: { overflowWrap: 'anywhere' } },
-          h('a', { class: 'strong', href: `https://${host}:${s.port}/`, target: '_blank', rel: 'noopener' }, s.name),
-          h('div', { class: 'meta' }, `${host}:${s.port} · Zuletzt geprüft ${fmtDate(s.checked, true)}`),
-          h('div', { class: 'meta' }, s.stores.length ? 'Datastores · ' + s.stores.join(', ') : 'Keine Datastores für diesen Token sichtbar')),
-        modify ? btn('Verwalten', { size: 'sm', href: '#/pbs?id=' + s.id }) : null,
-        modify ? menuButton('Aktionen', [
-          { label: 'Verbindung prüfen', icon: 'refresh', onClick: async () => {
-            await cloud.post(path + '/refresh'); toastOk('Verbindung erfolgreich'); await reload();
-          } },
-          { label: 'Als Backup-Speicher einbinden', icon: 'database', disabled: !context.list.length || !s.stores.length, onClick: () => attach(s) },
-          'sep',
-          { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: async () => {
-            if (await confirmAction({ title: s.name + ' entfernen?', message: 'Der Manager entfernt den Eintrag und den gespeicherten Token. Bereits eingerichtete VE-Speicher und Backups bleiben erhalten.', confirmText: 'Entfernen' },
-              () => cloud.del(path))) await reload();
-          } },
-        ]) : null);
-    });
-    mount(el, rows.length ? card({ title: 'Proxmox Backup Server', flush: true, body: h('div', null, rows) }) : null);
-  } catch (e) { mount(el, errorBox(e, reload)); }
+  });
+  if (done) resources.touch();
+  return done;
 }
 
 async function restoreOnCluster(server, store, ns, snapshot) {
@@ -125,43 +92,37 @@ async function restoreOnCluster(server, store, ns, snapshot) {
 }
 
 export default async function pbsPage(ctx) {
-  ctx.setTitle('Backup Server');
-  const servers = await cloud.get('/cloud/pbs');
-  if (!ctx.alive) return;
-  const server = servers.find((s) => s.id === ctx.query.get('id')) || servers[0];
+  const device = await openDevice(ctx, pbs);
+  if (!device) return;
+  const server = device.entry;
+  const base = `/cloud/pbs/${server.id}`;
   const body = h('div', { class: 'flex-col gap-16' });
-  const reload = () => location.reload();
-  mount(ctx.el, pageHeader({ title: 'Backup Server', actions: [
-    btn('PBS hinzufügen', { icon: 'plus', onClick: () => addPbs(reload) }),
-    server ? btn('Speicher einbinden', { icon: 'database', disabled: !server.stores.length || !context.list.length,
-      onClick: () => attach(server) }) : null,
-  ] }), body);
-  if (!server) { mount(body, emptyState({ icon: 'archive', title: 'Noch kein Backup Server verbunden' })); return; }
-  const base = '/cloud/pbs/' + server.id;
-  const select = (name, options, value) => h('select', { class: 'input', style: { width: 'auto', maxWidth: '100%' }, 'aria-label': name, value },
-    options.map(([key, text]) => h('option', { value: key }, text)));
-  const picker = select('Backup Server', servers.map((s) => [s.id, s.name + ' · ' + s.host]), server.id);
-  picker.onchange = () => { location.hash = '#/pbs?id=' + picker.value; };
-  const stores = select('Datastore', server.stores.map((s) => [s, s]), server.stores[0]);
+  mount(ctx.el, device.header({ refresh: () => ctx.openPage(`/pbs/${enc(server.id)}`) }), body);
+  if (!can('appliance', 'Sys.Modify')) { // the token may see backups that the user must not see
+    mount(body, card({ title: 'Datastores', body: server.stores.length ? h('div', { class: 'flex flex-wrap' }, server.stores.map((s) => badge(s))) : 'Keine sichtbar' }),
+      alertBox('info', 'Sicherungen und Aufgaben zeigt die Appliance nur mit dem Recht Sys.Modify auf „Gesamt“.'));
+    return;
+  }
+  const stores = h('select', { class: 'input', style: { width: 'auto', maxWidth: '100%' }, 'aria-label': 'Datastore', value: server.stores[0] }, server.stores.map((s) => h('option', { value: s }, s)));
   const namespace = h('input', { class: 'input', placeholder: 'Namespace (optional)', 'aria-label': 'Namespace', style: { width: '200px' } });
   const panel = h('div');
-  const jobs = h('div');
-  async function tasks() {
-    try {
-      const list = await cloud.get(base + '/tasks');
-      mount(jobs, ...list.map((t) => h('div', { class: 'inv-row' },
-        h('span', { class: 'grow' }, [t['worker-type'], t['worker-id']].filter(Boolean).join(' · ')),
-        fmtDate(t.starttime, true), h('strong', null, t.status || (t.endtime ? 'Beendet' : 'Läuft')))),
-      list.length ? null : 'Keine Aufgaben sichtbar.');
-    } catch (e) { mount(jobs, errorBox(e, tasks)); }
-  }
+  const jobs = createTable({
+    rowKey: (t) => `${t.starttime}/${t['worker-type']}/${t['worker-id']}`, empty: 'Keine Aufgaben sichtbar.', footer: false,
+    columns: [
+      { key: 'worker-type', title: 'Aufgabe', render: (t) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, icon('activity', 16)), cell2(t['worker-type'], t['worker-id'])) },
+      { key: 'starttime', title: 'Beginn', render: (t) => fmtDate(t.starttime, true) },
+      { key: 'endtime', title: 'Ende', render: (t) => (t.endtime ? fmtDate(t.endtime, true) : null) },
+      { key: 'status', title: 'Status', render: (t) => (!t.endtime ? statusEl('Läuft', 'warn', true) : t.status === 'OK' ? statusEl('Erfolgreich', 'ok') : statusEl(t.status || 'Beendet', t.status ? 'err' : '')) },
+    ],
+  });
+  const tasks = () => jobs.load(() => cloud.get(`${base}/tasks`));
   let generation = 0;
   async function load() {
     const run = ++generation;
     const store = stores.value;
     const ns = namespace.value.trim();
     const scope = [server.name, store, ns].filter(Boolean).join(' / ');
-    if (!store) { mount(panel, alertBox('info', 'Keine Datastores sichtbar. Prüfe die Token-Rechte und aktualisiere die Verbindung.')); return; }
+    if (!store) { mount(panel, alertBox('info', 'Keine Datastores sichtbar. Prüfe die Rechte des Tokens auf dem Backup Server.')); return; }
     mount(panel, loading());
     async function start(action, snapshot) {
       const gc = action === 'gc';
@@ -178,11 +139,11 @@ export default async function pbsPage(ctx) {
       rowKey: (s) => [s['backup-type'], s['backup-id'], s['backup-time']].join('/'),
       search: true, defaultSort: { key: 'backup-time', dir: 'desc' }, empty: 'Keine Sicherungen in diesem Namespace sichtbar.',
       columns: [
-        { key: 'backup-id', title: 'Sicherung', sort: true, render: (s) => s['backup-type'] + '/' + s['backup-id'] },
+        { key: 'backup-id', title: 'Sicherung', sort: true, render: (s) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, icon('archive', 16)), h('span', { class: 'strong' }, s['backup-type'] + '/' + s['backup-id'])) },
         { key: 'backup-time', title: 'Zeitpunkt', sort: true, render: (s) => fmtDate(s['backup-time'], true) },
         { key: 'size', title: 'Größe', render: (s) => s.size ? fmtBytes(s.size) : '–' },
         { key: 'comment', title: 'Notiz' },
-        { key: 'verification', title: 'Prüfung', render: (s) => s.verification?.state || 'Ausstehend' },
+        { key: 'verification', title: 'Prüfung', render: ({ verification: v }) => (!v?.state ? statusEl('Ausstehend', '') : v.state === 'ok' ? statusEl('Geprüft', 'ok') : statusEl('Fehlerhaft', 'err')) },
       ],
       rowActions: (s) => [
         btn('Prüfen', { size: 'sm', onClick: () => start('verify', s) }),
@@ -198,10 +159,7 @@ export default async function pbsPage(ctx) {
   stores.onchange = load;
   namespace.oninput = () => { generation++; mount(panel, alertBox('info', 'Mit „Anzeigen“ den Namespace laden.')); };
   namespace.onkeydown = (e) => { if (e.key === 'Enter') load(); };
-  mount(body, h('div', { class: 'flex wrap gap-12' }, picker, stores, namespace,
-    btn('Anzeigen', { kind: 'primary', onClick: load }),
-    btn('Verbindung aktualisieren', { icon: 'refresh', onClick: async () => { await cloud.post(base + '/refresh'); location.reload(); } })),
-    panel, card({ title: 'Letzte PBS-Aufgaben', body: jobs }));
+  mount(body, h('div', { class: 'flex flex-wrap' }, stores, namespace, btn('Anzeigen', { onClick: load })), panel, card({ title: 'Letzte Aufgaben', flush: true, body: jobs.el }));
   ctx.poll(tasks, 10000);
   await load();
 }

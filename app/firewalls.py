@@ -107,22 +107,11 @@ class Firewalls(Registry):
         raise NotImplementedError
 
     # ------------------------------------------------------------ requests of the user interface
-    def handle(self, req, user, m, body, _q):
-        """The registered firewalls; without an id: list or add."""
-        req.need(user, *(("Sys.Audit", "Sys.Modify") if req.method == "GET" else ("Sys.Modify",)))
-        fid = m.group(1)
-        if req.method == "GET":
-            return self.list()
-        if req.method == "DELETE":
-            self.remove(fid, user)
-            return {"removed": True}
-        return self.save(fid, body, user)
-
     def handle_objects(self, req, user, m, body, _q):
         req.need(user, *(("Sys.Audit", "Sys.Modify") if req.method == "GET" else ("Sys.Modify",)))
         fid, name = m.groups()
         if req.method == "GET":
-            if name in ("overview", "pending"):
+            if name in ("check", "overview", "pending"):
                 return getattr(self, name)(fid)
             entry = self.entry(fid)
             return self.features(entry) if name == "features" else self.rows(entry, name)
@@ -143,7 +132,7 @@ class Firewalls(Registry):
             if not re.fullmatch(r"[!-~]{16,256}", entry[field]):
                 raise ApiError(400, "Bitte %s vollständig eingeben" % label, {field: "ungültig"})
         entry["version"] = self.version(entry)
-        saved = self.store(fid or None, entry, actor)
+        saved = self.store(fid, entry, actor)
         self._denied.pop(saved["id"], None)
         return saved
 
@@ -175,12 +164,21 @@ class Firewalls(Registry):
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             return dict(zip(paths, pool.map(read, paths.values())))
 
-    def overview(self, fid):
-        """State of the firewall. Parts that the key must not read are missing and explained in `errors`."""
+    def _current(self, fid):
+        """(entry, version) of a firewall that answers; notes a new version."""
         entry = self.entry(fid)
         version = self.version(entry)
         if version != entry.get("version"):
             self._update(fid, lambda _all, stored: stored and stored.update(version=version))
+        return entry, version
+
+    def check(self, fid):
+        """Whether the firewall answers, with its version and the areas that wait for being applied."""
+        return {"version": self._current(fid)[1], "pending": self.pending(fid)}
+
+    def overview(self, fid):
+        """State of the firewall. Parts that the key must not read are missing and explained in `errors`."""
+        entry, version = self._current(fid)
         res = {"version": version, "errors": {}}
         for part, value in self.state(entry).items():
             if isinstance(value, pve.PveError):

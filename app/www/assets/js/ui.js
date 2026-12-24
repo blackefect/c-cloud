@@ -852,8 +852,8 @@ export function createTable(opts) {
       const col = columns.find((c) => c.key === sort.key);
       if (col && col.sort) {
         const fn = typeof col.sort === 'function' ? col.sort : (r) => r[col.key];
-        out = [...out].sort((a, b) => cmp(fn(a), fn(b)));
-        if (sort.dir === 'desc') out.reverse();
+        const [x, y] = sort.dir === 'desc' ? [1, 0] : [0, 1]; // equal rows keep their order
+        out = [...out].sort((...pair) => cmp(fn(pair[x]), fn(pair[y])));
       }
     }
     filtered = out;

@@ -4,7 +4,7 @@
 //   nav: [{ after: '/nodes', path, label, icon, detail, visible }]  menu entries behind a page of the appliance
 //   routes: { '/path/:param?': () => import('./page.js') }          pages; the default export gets the page context
 //   firewall: { … }                                                 kind of firewall, see firewallPlugin in firewalls/client.js
-//   hosts(el) { return { actions, load } }                          buttons for the pages with the hosts; load() fills el
+//   hosts: async () => kind                                         devices for the pages „Hosts & Cluster“ and „Hosts“, see deviceKinds in views/devices.js
 //   backupActions: () => [button]                                   buttons for the page „Backups“
 //   networks: async () => collect(devices, read)                    networks and addresses for the plugin „IP-Übersicht“:
 //     networks [{ cidr, name, where, gateway, vlan, pool, scope }]  pool: [[first, last]] of the DHCP; `scope`: closed network inside of a host
@@ -64,11 +64,4 @@ export async function collect(devices, read) {
     }
   }));
   return out;
-}
-
-/** What plugins add to a page with the hosts: buttons for its header and cards below it. */
-export function hostExtras() {
-  const el = h('div', { class: 'flex-col gap-16 mt-16' });
-  const parts = extensions('hosts', el);
-  return { el, actions: parts.flatMap((p) => p.actions), load: () => parts.forEach((p) => p.load()) };
 }

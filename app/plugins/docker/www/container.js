@@ -114,7 +114,7 @@ export async function containerPage(ctx) {
     }
     await view.update?.(c);
   }
-  const crumbs = (last) => [['Docker', '#/docker'], [entry.name, `#/docker/${id}/containers`], [last]];
+  const crumbs = (last) => [['Hosts & Cluster', '#/connections'], [entry.name, `#/docker/${id}/containers`], [last]];
   mount(ctx.el, head, problem, body);
   ctx.poll(load, 5000);
 }

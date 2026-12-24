@@ -2,14 +2,14 @@
 
 import {
   h, mount, btn, card, cell2, faint, pageHeader, createTable, menuButton, moreMenu, refreshBtn, formDialog, confirmDialog, toastOk, toast, alertBox, badge, emptyState,
-  tabsNav, meter, statusEl, kv, segmented, stat, nodeStatus, loading, infoDialog,
+  tabsNav, meter, statusEl, kv, segmented, stat, nodeStatus, loading, infoDialog, icon,
 } from '../ui.js';
 import { api, cloud, can, context } from '../api.js';
-import { hostExtras } from '../plugins.js';
 import { connectionOfNode, hostView, resources, trackTask } from '../store.js';
 import { timeChart, TIMEFRAMES } from '../charts.js';
 import { enc, fmtBytes, fmtPct, fmtUptime, sortBy, sumBy, uniq, updateParams } from '../util.js';
 import { consoleFrame, consoleUrl, migrationDialog, openConsoleWindow } from './guest-actions.js';
+import { addButton, deviceKinds, deviceSection } from './devices.js';
 import { firewallPanel } from './firewall.js';
 import { taskTable } from './tasks.js';
 
@@ -26,23 +26,25 @@ const powerItems = (node) => [
   { label: 'Host herunterfahren', icon: 'power', danger: true, onClick: () => powerNode(node, 'shutdown') },
 ];
 
+/** Menu of a host. */
+export const nodeItems = (n) => [
+  { label: 'Öffnen', icon: 'cpu', href: nodeUrl(n.node) },
+  { label: 'Shell öffnen', icon: 'terminal', disabled: n.status !== 'online', onClick: () => openShell(n.node) },
+  'sep', ...powerItems(n.node),
+];
+
 /* ------------------------------------------------------------------------
    List
    ------------------------------------------------------------------------ */
 async function listPage(ctx) {
   ctx.setTitle('Hosts');
   const info = h('div', { class: 'grid grid-4 mb-16' });
-  const extras = hostExtras();
   const table = createTable({
     rowKey: (n) => n.node, defaultSort: { key: 'node', dir: 'asc' },
     onRowClick: (n) => { location.hash = nodeUrl(n.node); },
-    rowMenu: (n) => [
-      { label: 'Host öffnen', icon: 'server', href: nodeUrl(n.node) },
-      { label: 'Shell öffnen', icon: 'terminal', disabled: n.status !== 'online', onClick: () => openShell(n.node) },
-      'sep', ...powerItems(n.node),
-    ],
+    rowMenu: nodeItems,
     columns: [
-      { key: 'node', title: 'Host', sort: true, render: (n) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, '▣'), cell2(n.node, n.ip || '', nodeUrl(n.node))) },
+      { key: 'node', title: 'Host', sort: true, render: (n) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon vm' }, icon('cpu', 16)), cell2(n.node, n.ip || '', nodeUrl(n.node))) },
       { key: 'status', title: 'Status', sort: true, render: nodeStatus },
       { key: 'cpu', title: 'CPU', sort: (n) => n.cpu, width: '170px', render: (n) => (n.status === 'online' ? meter({ frac: n.cpu, text: `${fmtPct(n.cpu)} von ${n.maxcpu} Kernen` }) : '–') },
       { key: 'mem', title: 'Arbeitsspeicher', sort: (n) => n.mem / (n.maxmem || 1), width: '190px', render: (n) => (n.maxmem ? meter({ frac: n.mem / n.maxmem, text: `${fmtBytes(n.mem)} / ${fmtBytes(n.maxmem)}` }) : '–') },
@@ -50,18 +52,19 @@ async function listPage(ctx) {
       { key: 'guests', title: 'Instanzen', align: 'right', render: (n) => String(resources.guests().filter((g) => g.node === n.node && !g.template).length) },
       { key: 'uptime', title: 'Laufzeit', sort: true, render: (n) => (n.uptime ? fmtUptime(n.uptime) : '–') },
     ],
-    rowActions: (n) => btn('Shell', { size: 'sm', icon: 'terminal', disabled: n.status !== 'online', onClick: () => openShell(n.node) }),
+    rowActions: (n) => [btn('Shell', { size: 'sm', icon: 'terminal', disabled: n.status !== 'online', onClick: () => openShell(n.node) }), moreMenu(() => nodeItems(n))],
   });
-  const cluster = (await api.get('/cluster/status').catch(() => null)) || [];
+  const [cluster, kinds] = await Promise.all([api.get('/cluster/status').catch(() => null).then((r) => r || []), deviceKinds()]);
+  const devices = deviceSection(kinds);
   const clusterEntry = cluster.find((x) => x.type === 'cluster');
   const ipOf = new Map(cluster.filter((x) => x.type === 'node').map((x) => [x.name, x.ip]));
   mount(ctx.el,
-    pageHeader({ title: 'Hosts',
-      actions: extras.actions,
+    pageHeader({ title: 'Hosts', icon: 'cpu',
+      actions: can('appliance', 'Sys.Audit') ? addButton(kinds, { href: '#/connections?add=1' }, devices.load) : null,
       subtitle: !hostView.node && context.list.length > 1 ? 'Alle Verbindungen' : clusterEntry ? `Cluster „${clusterEntry.name}“ · ${clusterEntry.quorate ? 'Quorum vorhanden' : 'KEIN Quorum'}` : 'Einzelner Host (kein Cluster)' }),
     info,
-    card({ body: table.el, flush: true }), extras.el);
-  if (!hostView.node) extras.load();
+    card({ body: table.el, flush: true }), devices.el);
+  if (!hostView.node && kinds.length) ctx.poll(devices.load, 15000);
   ctx.onCleanup(resources.subscribe((raw) => {
     const d = hostView.rows(raw);
     const nodes = resources.nodes(d).map((n) => ({ ...n, ip: ipOf.get(n.node) }));
@@ -145,12 +148,13 @@ async function detailPage(ctx) {
   let maintenance = { state: 'normal' };
   let timer;
 
+  const connection = context.list.find((c) => c.id === connectionOfNode(node));
   const renderHeader = () => {
     const n = resources.nodes().find((x) => x.node === node);
     const { state, completed = 0, total = 0, errors = [] } = maintenance;
     mount(headerHost, pageHeader({
       title: node, icon: 'server',
-      crumbs: [['Hosts', '#/nodes'], [node]],
+      crumbs: [...(can('appliance', 'Sys.Audit') && connection ? [['Hosts & Cluster', '#/connections'], [connection.name, `#/connection/${enc(connection.id)}`]] : [['Hosts', '#/nodes']]), [node]],
       status: n ? nodeStatus(n) : null,
       subtitle: [n?.uptime && `Laufzeit ${fmtUptime(n.uptime)}`, {
         draining: `Wartungsmigration ${completed} / ${total}`, maintenance: 'Wartungsmodus aktiv', error: `Wartungsmigration mit ${errors.length} Fehler(n)`,

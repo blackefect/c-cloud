@@ -251,7 +251,7 @@ def run(check):
     pbs = fakepve.FakePbs({"main": [dict(snap, owner="hidden")]})
     form = {"host": "127.0.0.1", "port": pbs.port, "token": "backup@pbs!cloud", "secret": "pbs-secret", "fingerprint": pbs.fingerprint}
     check("pbs wrong secret", admin("POST", "/cloud/pbs", dict(form, secret="nope"))[0] == 409)
-    check("pbs added", admin("POST", "/cloud/pbs", form) == (200, {"added": True}) and admin("POST", "/cloud/pbs", form)[0] == 409)
+    check("pbs added", admin("POST", "/cloud/pbs", form)[1]["version"] == "4.1.2" and admin("POST", "/cloud/pbs", form)[0] == 409)
     row = admin("GET", "/cloud/pbs")[1][0]
     check("pbs list has no secret", row["stores"] == ["main"] and not {"token", "secret"} & set(row))
     base = "/cloud/pbs/" + row["id"]
@@ -264,7 +264,10 @@ def run(check):
     check("pbs gc", admin("POST", base + "/gc", {"store": "main"})[0] == 200)
     check("pbs attach", admin("POST", base + "/attach", {"connection": "beta", "datastore": "main", "storage": "pbs1"})[0] == 200
           and px2.storages[-1]["storage"] == "pbs1" and "namespace" not in px2.calls[-1][2])
-    check("pbs only for administrators", eva("GET", "/cloud/pbs")[0] == 403)
+    pbs.vault["zweit"] = []
+    check("pbs check", admin("GET", base + "/check") == (200, {"version": "4.1.2", "stores": ["main", "zweit"]}) and admin("GET", "/cloud/pbs")[1][0]["stores"] == ["main", "zweit"])
+    check("pbs edited", admin("PUT", base, {"name": "Archiv"})[1]["name"] == "Archiv" and admin("PUT", base, {"secret": "falsch"})[0] == 409 and admin("GET", base + "/check")[0] == 200)
+    check("pbs only for administrators", {eva(*c)[0] for c in (("GET", "/cloud/pbs"), ("GET", base + "/check"), ("PUT", base, {}))} == {403})
     check("pbs removed", admin("DELETE", base)[0] == 200 and admin("GET", "/cloud/pbs")[1] == [])
 
     # ---- firewalls

@@ -1,36 +1,39 @@
-// Inventory of the appliance ("Hosts & Cluster"): connected Proxmox VE clusters and standalone hosts.
+// Inventory of the appliance ("Hosts & Cluster"): connected Proxmox VE clusters, standalone hosts and the devices of the plugins.
 // Adding a host: certificate check (fingerprint pinning) → one-time administrator login → the
 // appliance creates its own service account and token there; the credentials are not stored.
 
-import { h, mount, btn, card, faint, pageHeader, moreMenu, confirmAction, toast, toastOk, alertBox, badge, emptyState, statusEl, kv, openModal, formDialog, createForm, loading, icon, errorBox, createTable } from '../ui.js';
+import { h, mount, btn, card, faint, pageHeader, moreMenu, refreshBtn, confirmAction, toast, toastOk, alertBox, badge, emptyState, icon, stat, statusEl, kv, openModal, formDialog, createForm, loading, errorBox, createTable } from '../ui.js';
 import { cloud, can, errorText } from '../api.js';
-import { hostExtras } from '../plugins.js';
 import { loadConnections, resources } from '../store.js';
 import { enc, fmtDate, fmtRelative, sumBy } from '../util.js';
 import { certName } from './common.js';
+import { addButton, deviceKinds, devicePicker, deviceRows, externalLink, systemHeader, systemTable, webAddress } from './devices.js';
+import { nodeItems } from './nodes.js';
 
 const url = (c) => `/cloud/connections/${enc(c.id)}`;
+const hrefOf = (c) => `#/connection/${enc(c.id)}`;
+const iconOf = (c) => (c.kind === 'cluster' ? 'layers' : 'server');
+const versionOf = (c) => (c.version ? String(c.version).split('/').pop() : null);
 const canModify = () => can('appliance', 'Sys.Modify');
 
-function connStatus(c) {
-  if (c.ok === undefined || c.ok === null) return statusEl('Wird geprüft', 'warn', true);
-  if (!c.ok) return statusEl('Nicht erreichbar', 'err');
-  const offline = (c.nodes || []).filter((n) => n.status !== 'online').length;
-  if (offline) return statusEl(`${offline} Host(s) offline`, 'warn');
-  return statusEl('Verbunden', 'ok');
-}
-
-function syncStatus(c) {
+/** State of a connection for the table and its page. */
+function connState(c) {
   const s = c.sync;
-  if (!s) return faint('noch nicht abgeglichen');
-  return s.ok
-    ? h('span', { title: fmtDate(s.at, true) }, statusEl(`Abgeglichen ${fmtRelative(s.at)}`, 'ok'))
-    : h('span', { title: (s.errors || []).join('\n') }, statusEl(`${(s.errors || []).length} Fehler beim Abgleich`, 'err'));
+  if (c.ok === undefined || c.ok === null) return { label: 'Wird geprüft', kind: 'warn', pulse: true };
+  if (!c.ok) return { label: 'Nicht erreichbar', kind: 'err', note: c.error };
+  const offline = (c.nodes || []).filter((n) => n.status !== 'online').length;
+  if (offline) return { label: `${offline} ${offline === 1 ? 'Host' : 'Hosts'} offline`, kind: 'warn' };
+  if (!s) return { label: 'Verbunden', kind: 'ok', note: 'Noch nicht abgeglichen' };
+  return s.ok ? { label: 'Verbunden', kind: 'ok', note: `Abgeglichen ${fmtRelative(s.at)}`, title: fmtDate(s.at, true) }
+    : { label: 'Abgleich fehlerhaft', kind: 'warn', note: (s.errors || [])[0], title: (s.errors || []).join('\n') };
 }
+const connStatus = (c) => { const s = connState(c); return statusEl(s.label, s.kind, s.pulse); };
 
 const kindLabel = (c) => (c.kind === 'cluster' ? `Cluster${c.cluster ? ` „${c.cluster}“` : ''}` : 'Einzelner Host');
 const kvmBadge = (n) => (n.kvm === false ? badge('ohne KVM', 'warning') : n.kvm ? badge('KVM') : null);
-const nodeState = (n) => (n.status === 'online' ? statusEl('Online', 'ok') : statusEl(n.status || 'unbekannt', 'err'));
+const nodeState = (n) => (n.status === 'online' ? { label: 'Online', kind: 'ok' } : { label: n.status === 'offline' ? 'Offline' : n.status || 'Unbekannt', kind: 'err' });
+const nodeHref = (n) => `#/node/${enc(n.node)}`;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /* ------------------------------------------------------------------------
    Add host wizard
@@ -182,78 +185,92 @@ async function removeConnection(c, onDone) {
   }
 }
 
-function connectionMenu(c, reload, removed = reload) {
+/** Menu of a connection, in the order of the other systems. `open`: with its page. */
+function connectionItems(c, reload, { open, removed = reload } = {}) {
   const [ep] = c.endpoints || [];
-  const modify = canModify();
-  return moreMenu([
-    { label: 'Details', icon: 'info', href: `#/connection/${enc(c.id)}` },
-    modify && { label: 'Jetzt abgleichen', icon: 'refresh', onClick: () => syncConnection(c, reload) },
-    modify && { label: 'Umbenennen', icon: 'edit', onClick: () => renameConnection(c, reload) },
-    ep && { label: 'Proxmox-VE-Oberfläche', icon: 'external', href: `https://${ep.host.includes(':') ? `[${ep.host}]` : ep.host}:${ep.port}/`, target: '_blank' },
-    modify && 'sep',
-    modify && { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: () => removeConnection(c, removed) },
-  ]);
+  return [
+    open && { label: 'Öffnen', icon: iconOf(c), href: hrefOf(c) },
+    ep && { label: 'Weboberfläche öffnen', icon: 'external', href: webAddress(ep), target: '_blank' },
+    ...(canModify() ? [
+      { label: 'Jetzt abgleichen', icon: 'refresh', onClick: () => syncConnection(c, reload) },
+      { label: 'Umbenennen', icon: 'edit', onClick: () => renameConnection(c, reload) },
+      'sep',
+      { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: () => removeConnection(c, removed) },
+    ] : []),
+  ].filter(Boolean);
 }
 
 /* ------------------------------------------------------------------------
    List
    ------------------------------------------------------------------------ */
+/** Rows of a connection and its hosts, see systemTable. */
+function connectionRows(c, reload) {
+  const [ep] = c.endpoints || [];
+  const nodes = c.nodes || [];
+  const row = {
+    key: `pve/${c.id}`, name: c.name, icon: iconOf(c), address: ep ? `${ep.host}:${ep.port}` : null, href: hrefOf(c), type: ['Proxmox VE', kindLabel(c)], version: versionOf(c), state: connState(c),
+    detail: [plural(c.guests || 0, 'Instanz', 'Instanzen'), plural(nodes.length, 'Host', 'Hosts')], words: nodes.map((n) => n.node).join(' '), menu: () => connectionItems(c, reload, { open: true }),
+  };
+  return [row, ...nodes.map((n) => ({
+    parent: row, key: `pve/${c.id}/${n.node}`, name: n.node, icon: 'cpu', address: (c.endpoints || []).find((e) => e.node === n.node)?.host, href: nodeHref(n), type: ['Host', null],
+    state: nodeState(n), detail: [kvmBadge(n)], words: c.name, menu: () => nodeItems(n),
+  }))];
+}
+
 async function listPage(ctx) {
   ctx.setTitle('Hosts & Cluster');
-  const body = h('div', { class: 'flex-col gap-16' }, loading());
-  const extras = hostExtras();
+  const kinds = await deviceKinds();
+  if (!ctx.alive) return;
+  const [stats, problem, body] = [h('div', { class: 'grid grid-4' }), h('div', { class: 'flex-col gap-16 hidden' }), h('div', null, loading())];
+  const table = systemTable();
+  const inventory = card({ flush: true, body: table.el });
+  const devices = deviceRows(kinds, () => show());
+  const pve = { onClick: () => addHostWizard(() => load(true)) };
+  let list = null;
   mount(ctx.el,
     pageHeader({
-      title: 'Hosts & Cluster', icon: 'globe',
-      subtitle: 'Verbundene Proxmox-VE-Hosts und -Cluster',
-      actions: canModify() ? [...extras.actions, btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(load) })] : null,
+      title: 'Hosts & Cluster', icon: 'globe', subtitle: 'Alle Systeme, die mit der Appliance verbunden sind',
+      actions: [refreshBtn(() => load(true)), addButton(kinds, pve, () => load(true))],
     }),
-    body, extras.el);
+    h('div', { class: 'flex-col gap-16' }, stats, problem, body));
 
-  async function load() {
-    let list;
-    try { list = (await cloud.get('/cloud/connections')) || []; } catch (e) { mount(body, errorBox(e, load)); return; }
-    if (!ctx.alive) return;
-    extras.load();
-    if (!list.length) {
-      mount(body, card({
-        body: emptyState({
-          icon: 'globe', title: 'Noch keine Proxmox-VE-Hosts verbunden',
-          text: 'Fügen Sie einen Proxmox-VE-Host oder einen Knoten eines Clusters hinzu. Die Appliance richtet dort ein eigenes Dienstkonto ein und überträgt Benutzer und Berechtigungen automatisch.',
-          action: canModify() ? btn('Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: () => addHostWizard(load) }) : null,
-        }),
-      }));
-      return;
-    }
-    const tree = h('div', { class: 'inv-tree' });
-    for (const c of list) {
-      tree.append(h('div', { class: 'inv-row' },
-        icon(c.kind === 'cluster' ? 'layers' : 'server', 18),
-        h('div', { class: 'grow' },
-          h('a', { class: 'strong', href: `#/connection/${enc(c.id)}` }, c.name),
-          h('div', { class: 'meta' }, [kindLabel(c), c.version ? `PVE ${String(c.version).split('/').pop()}` : null, `${c.guests || 0} Instanzen`].filter(Boolean).join(' · '))),
-        h('div', { class: 'tb-hide-sm' }, syncStatus(c)),
-        connStatus(c),
-        connectionMenu(c, load)));
-      for (const n of c.nodes || []) {
-        tree.append(h('div', { class: 'inv-row sub' },
-          icon('cpu', 16),
-          h('div', { class: 'grow' }, h('a', { href: `#/node/${enc(n.node)}` }, n.node), ' ', kvmBadge(n)),
-          nodeState(n)));
-      }
-    }
-    mount(body,
-      h('div', { class: 'grid grid-3' },
-        card({ body: kv([['Verbindungen', String(list.length)], ['Hosts', String(sumBy(list, (c) => c.nodes?.length))], ['Instanzen', String(sumBy(list, (c) => c.guests))]]) }),
-        card({ body: kv([['Erreichbar', `${list.filter((c) => c.ok).length} von ${list.length}`], ['Abgleich ok', `${list.filter((c) => c.sync?.ok).length} von ${list.length}`]]) }),
-        card({ body: h('div', { class: 'small muted' }, 'VM-IDs sind innerhalb eines Proxmox-Clusters eindeutig. Getrennte Verbindungen können dieselbe VM-ID verwenden.') })),
-      card({ title: 'Inventar', flush: true, body: tree }));
+  function show() {
+    if (!ctx.alive || !list) return;
+    const others = devices.rows();
+    const rows = [...list.flatMap((c) => connectionRows(c, () => load(true))), ...others];
+    const [systems, nodes] = [rows.filter((r) => !r.parent), list.flatMap((c) => c.nodes || [])];
+    const [waiting, reached] = [systems.filter((r) => r.state.pulse).length, systems.filter((r) => !r.state.pulse && r.state.kind !== 'err').length];
+    stats.classList.toggle('hidden', !rows.length);
+    mount(stats,
+      stat({ label: 'Systeme', icon: 'globe', value: `${reached} / ${systems.length}`, sub: waiting ? `erreichbar, ${waiting} ${waiting === 1 ? 'wird' : 'werden'} geprüft` : 'erreichbar' }),
+      stat({ label: 'Proxmox-VE-Hosts', icon: 'server', value: `${nodes.filter((n) => n.status === 'online').length} / ${nodes.length}`, sub: 'online' }),
+      stat({ label: 'Instanzen', icon: 'layers', value: String(sumBy(list, (c) => c.guests)), sub: 'auf Proxmox VE' }),
+      stat({ label: 'Benutzer und Rechte', icon: 'users', value: `${list.filter((c) => c.sync?.ok).length} / ${list.length}`, sub: 'Verbindungen abgeglichen' }));
+    table.setRows(rows);
+    mount(body, rows.length ? inventory : card({
+      body: emptyState({
+        icon: 'globe', title: 'Noch keine Proxmox-VE-Hosts verbunden',
+        text: 'Fügen Sie einen Proxmox-VE-Host oder einen Knoten eines Clusters hinzu. Die Appliance richtet dort ein eigenes Dienstkonto ein und überträgt Benutzer und Berechtigungen automatisch.',
+        action: canModify() ? btn('Host hinzufügen', { kind: 'primary', icon: 'plus', ...pve }) : null,
+      }),
+    }));
   }
 
-  ctx.poll(load, 15000);
+  async function load(fresh) {
+    const errors = [];
+    const [found, failed] = await Promise.all([cloud.get('/cloud/connections').catch((e) => { errors.push(e); }), devices.load(fresh)]);
+    if (!ctx.alive) return;
+    errors.push(...failed);
+    problem.classList.toggle('hidden', !errors.length);
+    mount(problem, errors.map((e) => errorBox(e, () => load(true))));
+    list = found || list || [];
+    show();
+  }
+
+  ctx.poll(() => load(), 15000);
   if (ctx.query.get('add') === '1' && canModify()) {
     ctx.setQuery({});
-    addHostWizard(load);
+    pve.onClick();
   }
 }
 
@@ -275,6 +292,7 @@ async function detailPage(ctx) {
       return;
     }
     ctx.setTitle(c.name);
+    const [ep] = c.endpoints || [];
     const endpoints = createTable({
       rowKey: (e) => `${e.host}:${e.port}`, footer: false, compact: true,
       columns: [
@@ -286,24 +304,20 @@ async function detailPage(ctx) {
     });
     endpoints.setRows(c.endpoints || []);
     const nodes = createTable({
-      rowKey: (n) => n.node, footer: false, compact: true,
+      rowKey: (n) => n.node, footer: false, onRowClick: (n) => { location.hash = nodeHref(n); }, rowMenu: nodeItems, rowActions: (n) => moreMenu(() => nodeItems(n)),
       columns: [
-        { key: 'node', title: 'Host', render: (n) => h('a', { class: 'strong', href: `#/node/${enc(n.node)}` }, n.node) },
-        { key: 'status', title: 'Status', render: nodeState },
+        { key: 'node', title: 'Host', render: (n) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, icon('cpu', 16)), h('a', { class: 'cell-main', href: nodeHref(n) }, n.node)) },
+        { key: 'status', title: 'Status', render: (n) => { const st = nodeState(n); return statusEl(st.label, st.kind); } },
         { key: 'kvm', title: 'Virtualisierung', render: (n) => (n.kvm === false ? h('span', null, badge('ohne KVM', 'warning'), ' nur Container sinnvoll') : n.kvm ? badge('KVM verfügbar', 'success') : faint('unbekannt')) },
       ],
     });
     nodes.setRows(c.nodes || []);
     const s = c.sync || {};
     mount(body,
-      pageHeader({
-        title: c.name, icon: c.kind === 'cluster' ? 'layers' : 'server', status: connStatus(c),
-        crumbs: [['Hosts & Cluster', '#/connections'], [c.name]],
-        subtitle: kindLabel(c),
-        actions: [
-          canModify() ? btn('Jetzt abgleichen', { icon: 'refresh', onClick: () => syncConnection(c, load) }) : null,
-          connectionMenu(c, load, () => { location.hash = '#/connections'; }),
-        ],
+      systemHeader({
+        name: c.name, icon: iconOf(c), status: connStatus(c), subtitle: [`Proxmox VE ${versionOf(c) || ''}`, kindLabel(c), ep && externalLink(webAddress(ep))],
+        picker: devicePicker(list, id, 'Verbindung', (other) => { location.hash = `#/connection/${enc(other)}`; }), refresh: load,
+        menu: connectionItems(c, load, { removed: () => { location.hash = '#/connections'; } }),
       }),
       c.error ? alertBox('danger', c.error, 'Verbindung gestört') : null,
       h('div', { class: 'grid grid-main-side' },
@@ -329,6 +343,7 @@ async function detailPage(ctx) {
               ['Zuletzt geprüft', c.checked ? fmtRelative(c.checked) : '–'],
               ['Hinzugefügt', c.added ? `${fmtDate(c.added)}${c.added_by ? ` von ${c.added_by}` : ''}` : '–'],
             ]),
+            footer: h('span', { class: 'small muted' }, 'VM-IDs sind nur innerhalb einer Verbindung eindeutig. Getrennte Verbindungen können dieselbe VM-ID verwenden.'),
           }),
           card({
             title: 'Konto der Appliance',

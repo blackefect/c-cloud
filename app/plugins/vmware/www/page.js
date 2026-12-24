@@ -1,23 +1,22 @@
 // VMware: hosts, virtual machines, datastores and networks of an ESXi host or vCenter Server
 
 import {
-  h, mount, btn, iconBtn, moreMenu, menuButton, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, alertBox, errorBox, emptyState, stat, meter, tabsNav,
+  h, mount, btn, iconBtn, moreMenu, menuButton, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, alertBox, errorBox, stat, meter, tabsNav,
   pageHeader, kv, icon, copyInline, toast, toastOk, toastError, loading,
 } from '/assets/js/ui.js';
 import { can, cloud } from '/assets/js/api.js';
-import { connectDialog, deviceCard, devicePicker, removeDevice, secretField } from '/assets/js/views/devices.js';
+import { connectDialog, openDevice, secretField, webAddress } from '/assets/js/views/devices.js';
 import { enc, fmtBytes, fmtDate, fmtPct, fmtUptime, sumBy } from '/assets/js/util.js';
 
 const GIB = 1024 ** 3;
 const modify = () => can('appliance', 'Sys.Modify');
-const origin = ({ host, port }) => `https://${host.includes(':') ? `[${host}]` : host}${port === 443 ? '' : `:${port}`}`;
 const apiOf = (id) => `/cloud/vmware/${id}`;
 const vmHref = (id, vm) => `#/vmware/${id}/vm/${enc(vm.id)}`;
 
 /* ------------------------------------------------------------------------
    Registered hosts
    ------------------------------------------------------------------------ */
-export const connect = (entry) => connectDialog({
+const connect = (entry) => connectDialog({
   name: 'VMware-Host', icon: 'vm', example: 'z. B. ESXi Berlin', placeholder: 'esxi.example.com', entry, certificates: 'ESXi: Host → Verwalten → Sicherheit und Benutzer → Zertifikate',
   intro: alertBox('info', 'Einzelner ESXi-Host oder vCenter Server ab Version 6.5. Bei einem vCenter erscheinen alle Hosts und virtuellen Maschinen, die der Benutzer sehen darf. Kostenlose ESXi-Versionen erlauben über die Schnittstelle nur lesenden Zugriff.'),
   fields: [
@@ -27,11 +26,20 @@ export const connect = (entry) => connectDialog({
   save: (v) => (entry ? cloud.put(apiOf(entry.id), v) : cloud.post('/cloud/vmware', v)),
 });
 
-const remove = (entry) => removeDevice('/cloud/vmware', entry, 'Die Appliance löscht nur ihren Eintrag und die Zugangsdaten. Auf dem VMware-Host ändert sich nichts.');
-
-export const hostsCard = (el) => deviceCard(el, {
-  path: '/vmware', title: 'VMware', icon: 'vm', meta: (e) => `${e.host}:${e.port} · ${e.version || ''}`, edit: modify() && connect, remove,
-});
+export const vmware = {
+  id: 'vmware', title: 'VMware', icon: 'vm', device: 'VMware-Host', none: 'Noch kein VMware-Host verbunden',
+  about: 'ESXi-Hosts und vCenter Server mit ihren virtuellen Maschinen direkt neben Proxmox VE verwalten.',
+  removal: 'Die Appliance löscht nur ihren Eintrag und die Zugangsdaten. Auf dem VMware-Host ändert sich nichts.',
+  connect, web: (e) => `${webAddress(e)}ui/`, type: (e) => (e.vcenter ? 'vCenter Server' : 'ESXi'),
+  async check(e) {
+    const { version, hosts, vms } = await cloud.get(`${apiOf(e.id)}/inventory`);
+    const [real, lost] = [vms.filter((v) => !v.template), hosts.filter((x) => x.state !== 'connected').length];
+    return {
+      version, warning: lost ? `${lost} ${lost === 1 ? 'Host' : 'Hosts'} getrennt` : null,
+      detail: [`${real.length} ${real.length === 1 ? 'VM' : 'VMs'}, ${real.filter((v) => v.state === 'poweredOn').length} aktiv`, `${hosts.length} ${hosts.length === 1 ? 'Host' : 'Hosts'}`],
+    };
+  },
+};
 
 /* ------------------------------------------------------------------------
    States and actions
@@ -92,7 +100,7 @@ const powerItems = (id, vm, reload) => (vm.template ? [] : Object.entries(POWER)
 const uiLinks = (entry, vm) => {
   const page = entry.vcenter ? `/ui/app/vm;nav=h/urn:vmomi:VirtualMachine:${vm.id}:${entry.uuid}/summary` : `/ui/#/host/vms/${vm.id}`;
   return [
-    { label: 'Im VMware-Client öffnen', icon: 'external', onClick: () => window.open(origin(entry) + page, '_blank', 'noopener') },
+    { label: 'Im VMware-Client öffnen', icon: 'external', onClick: () => window.open(webAddress(entry).slice(0, -1) + page, '_blank', 'noopener') },
     { label: 'Konsole (VMware Remote Console)', icon: 'terminal', onClick: () => { location.href = `vmrc://${enc(entry.user)}@${entry.host}:${entry.port}/?moid=${enc(vm.id)}`; } },
   ];
 };
@@ -103,21 +111,10 @@ const uiLinks = (entry, vm) => {
 const TABS = [['vms', 'Virtuelle Maschinen'], ['hosts', 'Hosts'], ['datastores', 'Datastores'], ['networks', 'Netzwerke']];
 
 export async function vmwarePage(ctx) {
-  ctx.setTitle('VMware');
-  const entries = await cloud.get('/cloud/vmware');
-  if (!ctx.alive) return;
+  const device = await openDevice(ctx, vmware);
+  if (!device) return;
+  const { entry } = device;
   const tab = TABS.some(([id]) => id === ctx.params.tab) ? ctx.params.tab : 'vms';
-  const open = (id, t = 'vms') => ctx.openPage(`/vmware/${id}/${t}`);
-  const add = async () => { const saved = await connect(); if (saved) open(saved.id); };
-  const entry = entries.find((e) => e.id === ctx.params.id) || entries[0];
-  if (!entry) {
-    mount(ctx.el, pageHeader({ title: 'VMware' }), card({ body: emptyState({
-      icon: 'vm', title: 'Noch kein VMware-Host verbunden', text: 'ESXi-Hosts und vCenter Server mit ihren virtuellen Maschinen direkt neben Proxmox VE verwalten.',
-      action: modify() ? btn('VMware-Host hinzufügen', { kind: 'primary', icon: 'plus', onClick: add }) : null,
-    }) }));
-    return;
-  }
-
   const stats = h('div', { class: 'grid grid-4' });
   const problem = h('div');
   const view = VIEWS[tab]({ entry, load: () => load(true) });
@@ -132,14 +129,7 @@ export async function vmwarePage(ctx) {
       if (ctx.alive) mount(problem, errorBox(e, () => load(true)));
     }
   }
-  mount(ctx.el, pageHeader({
-    title: entry.name, icon: 'vm', subtitle: [entry.version, h('span', { class: 'sep' }), h('a', { href: `${origin(entry)}/ui/`, target: '_blank', rel: 'noopener' }, origin(entry))],
-    actions: [devicePicker(entries, entry.id, 'VMware-Host', (id) => open(id, tab)), iconBtn('Aktualisieren', 'refresh', () => load(true), { kind: null }), modify() ? menuButton('Aktionen', [
-      { label: 'Verbindung bearbeiten', icon: 'edit', onClick: async () => { if (await connect(entry)) open(entry.id, tab); } },
-      { label: 'Weiteren VMware-Host hinzufügen', icon: 'plus', onClick: add }, 'sep',
-      { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: async () => { if (await remove(entry)) ctx.openPage('/vmware'); } },
-    ]) : null],
-  }), h('div', { class: 'flex-col gap-16' }, problem, stats,
+  mount(ctx.el, device.header({ tab, refresh: () => load(true) }), h('div', { class: 'flex-col gap-16' }, problem, stats,
     h('div', null, tabsNav(TABS.map(([id, label]) => ({ id, label, href: `#/vmware/${entry.id}/${id}` })), tab), view.el)));
   await load();
   ctx.poll(load, 15000);
@@ -292,7 +282,7 @@ export async function vmPage(ctx) {
   const load = async (fresh) => {
     let vm;
     try { vm = await cloud.get(`${apiOf(id)}/vm/${enc(ctx.params.vm)}${fresh ? '?fresh=1' : ''}`); } catch (e) {
-      if (ctx.alive) mount(el, pageHeader({ title: 'Virtuelle Maschine', crumbs: [['VMware', '#/vmware'], [entry.name, `#/vmware/${id}`]] }), errorBox(e, () => load(true)));
+      if (ctx.alive) mount(el, pageHeader({ title: 'Virtuelle Maschine', crumbs: [['Hosts & Cluster', '#/connections'], [entry.name, `#/vmware/${id}`]] }), errorBox(e, () => load(true)));
       return;
     }
     if (!ctx.alive) return;
@@ -319,7 +309,7 @@ function render(el, entry, vm, reload) {
 
   const small = (columns, rows, empty) => { const t = createTable({ rowKey: (r) => r.name + r.file, footer: false, compact: true, columns, empty }); t.setRows(rows); return t.el; };
   mount(el, pageHeader({
-    title: vm.name, status: vmState(vm), crumbs: [['VMware', '#/vmware'], [entry.name, `#/vmware/${id}`], [vm.name]],
+    title: vm.name, status: vmState(vm), crumbs: [['Hosts & Cluster', '#/connections'], [entry.name, `#/vmware/${id}`], [vm.name]],
     subtitle: [d.guest, vm.hostName ? [h('span', { class: 'sep' }), vm.hostName] : null],
     actions: [
       modify() && !vm.template ? (running ? btn('Herunterfahren', { icon: 'power', onClick: () => power(id, vm, 'shutdown', reload) }) : btn('Starten', { kind: 'primary', icon: 'play', onClick: () => power(id, vm, 'start', reload) })) : null,

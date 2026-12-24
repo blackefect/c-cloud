@@ -1,8 +1,8 @@
 {
   "id": "pbs",
   "name": "Proxmox Backup Server",
-  "version": "1.0.0",
-  "requires": "2.5.0",
+  "version": "1.1.0",
+  "requires": "2.7.0",
   "icon": "archive",
   "data": "pbs",
   "description": "Backup Server verbinden: Datastores, Sicherungen und Aufgaben ansehen, Prüfung und Speicherbereinigung starten, Sicherungen auf jedem Host oder Cluster wiederherstellen."

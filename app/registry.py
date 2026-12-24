@@ -22,6 +22,28 @@ class Registry:
         self.vault = app.inv.secrets
         self._lock = threading.Lock()
 
+    # ---- for plugins
+    def save(self, key, body, actor):
+        """Checks the data of a request, connects to the device and calls store(); key None: a new device."""
+        raise NotImplementedError
+
+    def forget(self, key):
+        """Called after an entry was removed."""
+
+    def handle(self, req, user, m, body, _q):
+        """Handler for the registered devices; without an id: list or add."""
+        req.need(user, *(("Sys.Audit", "Sys.Modify") if req.method == "GET" else ("Sys.Modify",)))
+        key = m.group(1) or None
+        if req.method == "GET":
+            return self.list()
+        if req.method == "DELETE":
+            self.remove(key, user)
+            self.forget(key)
+            return {"removed": True}
+        return self.save(key, body, user)
+
+    # ---- entries
+
     def entries(self):
         """The registered devices; plugins may keep other things in their section."""
         return {key: e for key, e in self.vault.load().get(self.id, {}).items() if isinstance(e, dict) and "host" in e}

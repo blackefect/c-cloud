@@ -56,7 +56,7 @@ export async function stackPage(ctx) {
   if (!ctx.alive) return;
   if (!entry || !modify()) { ctx.openPage(entry ? `/docker/${id}/stacks` : '/docker'); return; }
   const name = ctx.params.name && decodeURIComponent(ctx.params.name);
-  const crumbs = [['Docker', '#/docker'], [entry.name, `#/docker/${id}/stacks`], [name || 'Neuer Stack']];
+  const crumbs = [['Hosts & Cluster', '#/connections'], [entry.name, `#/docker/${id}/stacks`], [name || 'Neuer Stack']];
   ctx.setTitle(name || 'Neuer Stack');
   if (!name) { newStack(ctx, id, crumbs); return; }
 

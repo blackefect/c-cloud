@@ -1,7 +1,6 @@
 // Docker: what the plugin adds to the appliance
 
 import { can, cloud } from '/assets/js/api.js';
-import { btn, h } from '/assets/js/ui.js';
 import { collect, loadStyle } from '/assets/js/plugins.js';
 
 const page = (file, name) => async () => {
@@ -16,12 +15,7 @@ export default {
     '/docker/:id/container/:cid/:tab?': page('container', 'containerPage'),
     '/docker/:id?/:tab?': page('page', 'dockerPage'),
   },
-  hosts(el) {
-    const part = el.appendChild(h('div'));
-    const load = async () => (await import('./connect.js')).hostsCard(part);
-    const add = async () => { if (await (await import('./connect.js')).connect()) load(); };
-    return { load, actions: can('appliance', 'Sys.Modify') ? [btn('Docker-Host hinzufügen', { icon: 'container', onClick: add })] : [] };
-  },
+  hosts: async () => (await import('./connect.js')).docker,
   async networks() {
     if (!can('appliance', 'Sys.Audit')) return null;
     const { addresses } = await import('./model.js');

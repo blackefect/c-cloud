@@ -307,6 +307,8 @@ class FakePbs(FakePve):
     def answer(self, method, path, params, user):
         if path == "/admin/datastore":
             return [{"store": s} for s in self.vault]
+        if path == "/version":
+            return {"version": "4.1", "release": "2", "repoid": "x"}
         if path == "/nodes/localhost/tasks":
             return [{"worker-type": "garbage_collection", "worker-id": "main", "starttime": 1, "endtime": 2, "status": "OK", "secret": "x"}]
         store, action = re.fullmatch(r"/admin/datastore/([^/]+)/(\w+)", path).groups()

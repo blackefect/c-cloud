@@ -134,8 +134,11 @@ Ein Plugin ist ein Ordner `<id>/` und erweitert die laufende Appliance um API-Ro
 Gemeinsame Teile für Plugins:
 
 * `registry.py` (`Registry`): Liste verbundener Geräte mit Adresse, Fingerabdruck und Zugangsdaten in
-  `secrets.json`. Darauf bauen die Plugins für Firewalls, VMware und Docker auf. Dialoge und Karten dazu
-  stehen in `views/devices.js`.
+  `secrets.json`, samt Routen zum Auflisten, Hinzufügen, Ändern und Entfernen. Darauf bauen alle Plugins
+  mit Geräten auf; sie prüfen in `save()` nur noch die Zugangsdaten.
+* `views/devices.js`: die Oberfläche dazu. Ein Plugin beschreibt seine Geräte über den Erweiterungspunkt
+  `hosts` (Name, Symbol, Dialog, Statusabfrage, zusätzliche Aktionen). Tabelle, Menü, Kopfzeile und Status
+  sind für alle Geräte und für Proxmox-VE-Verbindungen dieselben.
 * `public()` eines Plugins ergänzt `config.json`, das auch die Anmeldeseite liest (z. B. das Design).
 * Der Erweiterungspunkt `networks` in `main.js` meldet Netze und Adressen an die IP-Übersicht.
 
