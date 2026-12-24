@@ -283,8 +283,9 @@ class Handler(BaseHTTPRequestHandler):
     def resize(self, fake, query, _b, _ref):
         fake.size = (query["w"], query["h"])
 
-    def list_networks(self, fake, _q, _b):
-        return [{"Name": n, "Id": i, "Labels": {}} for n, i in fake.networks.items()]
+    def list_networks(self, fake, query, _b):
+        labelled = "label" in query.get("filters", "")  # none of the networks has a label
+        return [] if labelled else [{"Name": n, "Id": i, "Labels": {}} for n, i in fake.networks.items()]
 
     def connect(self, fake, _q, body, name):
         fake.find(body["Container"])["NetworkSettings"]["Networks"][name] = dict(body["EndpointConfig"], NetworkID=fake.networks[name])

@@ -129,7 +129,15 @@ Ein Plugin ist ein Ordner `<id>/` und erweitert die laufende Appliance um API-Ro
 |---|---|
 | `plugin.json` | `id`, `name`, `version`, `description`, `icon`, `requires` (kleinste Version der Appliance), `data` (Abschnitt der `secrets.json`, der dem Plugin gehört) |
 | `backend.py` | Klasse `Plugin(app)` mit `routes`: Methode, Pfadmuster, Name der aufgerufenen Funktion |
-| `www/main.js` | Menüeinträge, Seiten und Erweiterungen vorhandener Seiten; ausgeliefert unter `/plugins/<id>/` |
+| `www/main.js` | Menüeinträge, Seiten und Erweiterungen vorhandener Seiten; ausgeliefert unter `/plugins/<id>/`. Aufbau: Kommentar in `assets/js/plugins.js` |
+
+Gemeinsame Teile für Plugins:
+
+* `registry.py` (`Registry`): Liste verbundener Geräte mit Adresse, Fingerabdruck und Zugangsdaten in
+  `secrets.json`. Darauf bauen die Plugins für Firewalls, VMware und Docker auf. Dialoge und Karten dazu
+  stehen in `views/devices.js`.
+* `public()` eines Plugins ergänzt `config.json`, das auch die Anmeldeseite liest (z. B. das Design).
+* Der Erweiterungspunkt `networks` in `main.js` meldet Netze und Adressen an die IP-Übersicht.
 
 `pluginstore.py` kennt zwei Quellen: die mitgelieferten Pakete (`app/plugins`) und den Online-Katalog,
 das Archiv des GitHub-Repositorys (`plugin_catalog`, leer = aus). Der Katalog wird nur auf Anforderung
@@ -150,6 +158,55 @@ passt. Installierte Pakete aus dem Katalog liegen in `/data/plugins`.
   Version nicht laden, bleibt die mitgelieferte in Betrieb.
 * Beim ersten Start mit Plugin-Store (`plugins.json` fehlt) wird installiert, wofür schon Daten
   vorliegen. Das gilt auch nach der Wiederherstellung einer älteren Sicherung.
+
+### Docker
+
+`backend.py` spricht die Docker Engine API und braucht auf dem Host keinen Agenten. Je Host wird eine
+API-Version ausgehandelt, höchstens die, für die das Plugin geschrieben ist.
+
+* **SSH**: `ssh … docker system dial-stdio` stellt die Verbindung zum Docker-Dienst her. Die Appliance hat
+  einen eigenen ed25519-Schlüssel; der angezeigte Eintrag für `authorized_keys` erlaubt nur diesen Befehl
+  (`restrict,command=…`). Der Host-Schlüssel wird beim Hinzufügen bestätigt und danach erzwungen.
+  Anfragen teilen sich eine SSH-Verbindung (`ControlMaster`). **TLS**: Client-Zertifikat und
+  Fingerabdruck des Servers. **TCP**: unverschlüsselt, mit Warnung.
+* Die Oberfläche erreicht über `/cloud/docker/<id>/api/…` nur eine feste Liste von API-Aufrufen. Anlegen und
+  Neuerstellen von Containern, Stacks und Images laufen als Aufträge im Backend (`/jobs/<id>`).
+* „Neu erstellen“ benennt den alten Container um, startet den neuen und löscht den alten erst danach;
+  bei einem Fehler wird zurückgetauscht.
+* **Stacks** liegen als Dateien auf dem Host. Ein Hilfscontainer (`docker:cli`, Kennzeichen
+  `c-cloud.helper`) mit dem Ordner des Stacks liest und schreibt sie und führt `docker compose` aus. Wurde
+  eine Datei inzwischen auf dem Host geändert, wird sie nicht überschrieben.
+* **Konsole**: WebSocket zur Appliance, von dort `exec` mit übernommener Verbindung. Geprüft werden
+  Anmeldung, Recht und Herkunft der Seite.
+* Der Container, in dem die Appliance läuft, wird an seiner Kennung erkannt und nie gestoppt oder ersetzt.
+
+### VMware
+
+Zugriff über die vSphere Web Services API (SOAP), die ESXi und vCenter gleichermaßen anbieten. Der
+Zertifikats-Fingerabdruck ist gepinnt, die Sitzung wird wiederverwendet. Abgelehnte Zugangsdaten werden
+gemerkt und nicht erneut gesendet, weil vSphere Konten nach wenigen Fehlversuchen sperrt. Aktionen
+warten auf das Ende der Aufgabe in vSphere und melden deren Fehler.
+
+### IP-Übersicht
+
+`GET /cloud/netmap` liest mit dem Token des Benutzers Netzwerke der Hosts, SDN, Konfigurationen und Adressen
+der Instanzen (Gast-Agent, Container) und hält das Ergebnis 45 Sekunden. Im Browser führt `model.js` das mit
+den Meldungen der anderen Plugins zusammen:
+
+* Eine Adresse gehört zum kleinsten passenden Netz. Unbekannte Netze ergeben sich aus der Netzmaske der
+  Instanzen.
+* Bridges ohne Anschluss nach außen und Netze in Docker-Hosts sind eigene Bereiche: Gleiche Adressen darin
+  sind keine Überschneidung.
+* Doppelt vergeben ist eine Adresse, wenn verschiedene Geräte sie melden, erkennbar an Instanz oder
+  MAC-Adresse. Firewall, Host und Instanz können dasselbe Gerät sein.
+* Namen und Notizen stehen in `secrets.json`, Abschnitt `netmap`.
+
+### Designs
+
+Ein Design ist eine Liste von Werten für die CSS-Variablen aus `app.css`, je einmal für hell und dunkel;
+`generate.js` errechnet sie aus wenigen Einstellungen. Das Backend lässt nur Variablennamen und einfache
+Werte zu. `assets/js/design.js` wendet sie an und merkt sich das letzte Design, damit die Seite beim Laden
+nicht umspringt.
 
 ### Proxmox Backup Server
 
@@ -248,17 +305,17 @@ Schlüssel wird nie an den Browser gegeben.
 │   ├── tenancy.py               Mandanten: Freigaben, Limits, Prüfung der Anfragen
 │   ├── appliance.py, common.py  Einstellungen, Zertifikat, Sicherung; gemeinsame Hilfen
 │   ├── pluginstore.py           Plugin-Store: Pakete, Online-Katalog, Installation
-│   ├── firewalls.py             gemeinsamer Teil der Firewall-Plugins
-│   ├── plugins/                 mitgelieferte Plugins: pbs, pfsense, opnsense
+│   ├── registry.py, firewalls.py  gemeinsame Teile für Plugins mit Geräten bzw. Firewalls
+│   ├── plugins/                 mitgelieferte Plugins: designs, docker, netmap, opnsense, pbs, pfsense, vmware
 │   └── www/                     Oberfläche: ES-Module ohne Build-Schritt
-│       └── assets/js/           api.js, store.js, ui.js, util.js, main.js (Routen), plugins.js,
+│       └── assets/js/           api.js, store.js, ui.js, util.js, main.js (Routen), plugins.js, design.js,
 │                                views/ (Seiten), firewalls/ (Oberfläche der Firewall-Plugins)
 ├── Dockerfile, docker-compose.yml
 ├── deploy.sh                    Image bauen und Container starten/aktualisieren (Docker-Host)
 ├── deploy/create-docker-host.sh Docker-Host als LXC auf einem Proxmox-VE-Host anlegen
 ├── deploy/register-host.sh      Einmal-Token zum Hinzufügen eines Hosts ohne Passwort
 └── tests/                       python3 -I tests/run.py: Unit-Tests (run.py, test_plugins.py) und Integrationstests
-                                 (integration.py, test_firewalls.py) der laufenden Appliance gegen simulierte
-                                 Proxmox-VE-Hosts und Backup Server (fakepve.py), pfSense (fakepfsense.py)
-                                 und OPNsense (fakeopnsense.py)
+                                 (integration.py und die übrigen test_*.py) der laufenden Appliance gegen
+                                 simulierte Gegenstellen (fake*.py): Proxmox VE und Backup Server, pfSense,
+                                 OPNsense, VMware, Docker
 ```

@@ -4,6 +4,8 @@ import { groupBy, inNet, ipNumber, isIp6, sortBy, uniq } from '/assets/js/util.j
 
 const RANK = { vm: 0, ct: 0, vmware: 0, docker: 0, firewall: 1, node: 2, reservation: 3, lease: 4, note: 5, gateway: 6 };
 export const KINDS = { vm: 'VM', ct: 'Container', vmware: 'VMware-VM', docker: 'Docker-Container', firewall: 'Firewall', node: 'Host', reservation: 'Reservierung', lease: 'DHCP-Gerät', note: 'Eigener Eintrag', gateway: 'Gateway' };
+/** Loopback and link-local addresses exist on every device. */
+const INTERNAL = /^(127\.|169\.254\.|0\.|fe[89ab][0-9a-f]:|::1?(\/|$))/i;
 /** Colour group: instances, infrastructure, other known devices. */
 export const groupOf = (kind) => (RANK[kind] === 0 ? 'guest' : ['firewall', 'node', 'gateway'].includes(kind) ? 'infra' : 'other');
 
@@ -53,7 +55,7 @@ function entryOf(ip, rows, notes, scope) {
  * Returns { nets, entries, conflicts, silent }; every address is an entry of exactly one network, `rest` holds those without.
  */
 export function build({ parts, silent, notes }) {
-  const hosts = parts.flatMap((p) => p.hosts).filter((row) => ipNumber(row.ip)).map((row) => ({ ...row, ip: canonical(row.ip), mac: lower(row.mac) }));
+  const hosts = parts.flatMap((p) => p.hosts).filter((row) => ipNumber(row.ip) && !INTERNAL.test(row.ip)).map((row) => ({ ...row, ip: canonical(row.ip), mac: lower(row.mac) }));
 
   // Instances that do not tell their address: maybe a firewall has assigned one to the MAC address
   const cards = new Map(silent.flatMap((g) => g.cards.filter((c) => c.mac).map((c) => [c.mac, { ...c, g }])));
@@ -68,7 +70,7 @@ export function build({ parts, silent, notes }) {
   const rows = parts.flatMap((p) => p.networks).concat(
     hosts.filter((x) => x.bits && !x.scope).map((x) => ({ cidr: `${x.ip}/${x.bits}`, name: x.net, vlan: x.vlan, segment: x.segment, gateway: x.gateway, derived: true })),
     Object.keys(notes).filter((key) => key.includes('/')).map((cidr) => ({ cidr, segment: null })),
-  ).map((row) => ({ ...row, parsed: parseNet(row.cidr) })).filter((row) => row.parsed);
+  ).map((row) => ({ ...row, parsed: parseNet(row.cidr) })).filter((row) => row.parsed && !INTERNAL.test(row.cidr));
   let nets = [];
   for (const [cidr, all] of groupBy(rows, (row) => row.parsed.cidr)) {
     // The same network behind several bridges that lead nowhere: separate ones. A single one is joined with what others report.
@@ -85,7 +87,7 @@ export function build({ parts, silent, notes }) {
       });
     }
   }
-  nets.sort((a, b) => (!!a.scope - !!b.scope) || a.size - b.size || (a.base < b.base ? -1 : a.base > b.base ? 1 : a.bits - b.bits) || a.scope.localeCompare(b.scope));
+  nets.sort((a, b) => (!!a.scope - !!b.scope) || a.size - b.size || (a.base < b.base ? -1 : a.base > b.base ? 1 : a.bits - b.bits) || `${a.scope}${a.segment}`.localeCompare(`${b.scope}${b.segment}`));
 
   const rest = { cidr: null, names: ['Ohne bekanntes Netz'], where: [], vlans: [], pools: [], scope: '', segment: '', found: [] };
   const netFor = (row) => {

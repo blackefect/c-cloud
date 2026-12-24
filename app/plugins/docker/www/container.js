@@ -192,12 +192,6 @@ function detailsTab({ entry, id, api, load }) {
 /* ---------------------------------------------------------------- log */
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r/g;
 
-/** The smallest time after that of a line, as Docker wants it for "since". */
-function after(stamp) {
-  const [seconds, nanos] = [Math.floor(Date.parse(stamp) / 1000), Number((/\.(\d+)/.exec(stamp)?.[1] || '0').padEnd(9, '0')) + 1];
-  return nanos >= 1e9 ? `${seconds + 1}.000000000` : `${seconds}.${String(nanos).padStart(9, '0')}`;
-}
-
 function logsTab({ ctx, id }, c) {
   const pre = h('pre', { class: 'log dk-log', tabindex: '0' });
   let [lines, tail, times, follow, term] = [[], '500', false, true, ''];
@@ -211,25 +205,32 @@ function logsTab({ ctx, id }, c) {
   const matches = (l) => !term || l.text.toLowerCase().includes(term);
   const show = (fresh) => {
     const atEnd = !fresh || pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
-    if (!fresh) mount(pre);
+    if (!fresh || !pre.querySelector('div')) mount(pre);
     pre.append(...(fresh || lines).filter(matches).map(render));
     while (pre.childNodes.length > 20000) pre.firstChild.remove();
     if (!pre.childNodes.length) pre.textContent = lines.length ? 'Keine Treffer für die Suche.' : 'Noch keine Ausgaben.';
     if (atEnd) pre.scrollTop = pre.scrollHeight;
   };
-  const read = async (query) => (await cloud.get(`${apiOf(id)}/logs/${c.id}`, query)).text.split('\n').filter(Boolean).map((l) => {
-    const at = /^\d{4}-\d\d-\d\dT[\d:.]+Z /.test(l) ? l.indexOf(' ') : 0;
-    return { time: at ? l.slice(0, at) : '', text: (at ? l.slice(at + 1) : l).replace(ANSI, '') };
-  });
+  const read = async (query) => {
+    const { text } = await cloud.get(`${apiOf(id)}/logs/${c.id}`, query);
+    let stamp = '';
+    return text.split('\n').filter(Boolean).map((l) => {
+      const at = /^\d{4}-\d\d-\d\dT[\d:.]+Z /.test(l) ? l.indexOf(' ') : 0;
+      if (at) stamp = l.slice(0, at);
+      return { time: stamp, text: (at ? l.slice(at + 1) : l).replace(ANSI, '') };
+    });
+  };
   const load = async () => {
     try { lines = await read({ tail }); if (ctx.alive) show(); } catch (e) { if (ctx.alive) mount(pre, h('span', { class: 'err' }, e.message)); }
   };
   const poll = async () => {
     if (!follow) return;
-    const last = lines.findLast((l) => l.time);
-    const fresh = await read(last ? { since: after(last.time), tail: 5000 } : { tail });
+    // Lines of the two outputs are not always stored in the order of their times: read a little of the past again and leave out what is known
+    const newest = lines.reduce((max, l) => (l.time > max ? l.time : max), '');
+    const rows = await read(newest ? { since: ((Date.parse(newest) - 250) / 1000).toFixed(3), tail: 20000 } : { tail });
+    const known = new Set(lines.map((l) => l.time + l.text));
+    const fresh = rows.filter((l) => !known.has(l.time + l.text) && (!lines.length || l.time >= lines[0].time));
     if (!ctx.alive || !fresh.length) return;
-    if (!lines.length) mount(pre);
     lines.push(...fresh);
     if (lines.length > 20000) lines = lines.slice(-20000);
     show(fresh);

@@ -3,8 +3,8 @@
 Zentrale Verwaltung für Proxmox-VE-Hosts und -Cluster nach dem Vorbild der vCenter Server
 Appliance – als **Docker-Container**: Self-Service-Oberfläche, eigenes Single Sign-on mit 2FA,
 Inventar über mehrere Hosts/Cluster, Platzierungsempfehlung, Migration zwischen Hosts, Mandanten.
-Weitere Funktionen wie Proxmox Backup Server, pfSense und OPNsense lädt der
-[Plugin-Store](#plugins) nach.
+Weitere Funktionen lädt der [Plugin-Store](#plugins) nach: Docker, VMware, pfSense, OPNsense,
+Proxmox Backup Server, eine Übersicht aller IP-Adressen und eigene Designs.
 
 Von außen wird **nur die IP-Adresse** vergeben – durch den Container-Host. Alle weiteren
 Einstellungen (Administrator, Name, Zertifikat, erster Proxmox-VE-Host) nimmt der
@@ -111,11 +111,15 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
 
 | Plugin | Funktion |
 |---|---|
+| [Docker](#docker) | Docker-Hosts wie in Portainer: Container, Compose-Stacks, Images, Volumes, Netzwerke, Konsole |
+| [VMware](#vmware) | ESXi-Hosts und vCenter Server: VMs starten, stoppen und ändern, Snapshots, Hosts, Datastores |
+| [IP-Übersicht](#ip-übersicht) | alle Netze und IP-Adressen auf einen Blick, freie und doppelt vergebene Adressen |
+| [Designs](#designs) | fertige Designs für die Oberfläche und ein Editor für das eigene |
 | [Proxmox Backup Server](#proxmox-backup-server) | Datastores, Sicherungen und Aufgaben, Wiederherstellung auf jedem Host |
 | [pfSense](#pfsense-und-opnsense) | Firewall-Regeln mit Instanzen verknüpfen, Portweiterleitungen, DHCP, DNS … |
 | [OPNsense](#pfsense-und-opnsense) | wie pfSense, für OPNsense ab 26.1 |
 
-* Diese drei sind Teil der Appliance und brauchen **keinen Internetzugang**. „Nach Updates suchen“
+* Alle sind Teil der Appliance und brauchen **keinen Internetzugang**. „Nach Updates suchen“
   lädt zusätzlich den Online-Katalog aus dem GitHub-Repository dieses Projekts (Zweig `main`).
   Installierte Plugins ändern sich dabei nicht, sondern erst mit **Auf … aktualisieren**.
 * Plugins sind Programmcode mit den Rechten der Appliance. Installieren darf nur, wer `Sys.Modify`
@@ -124,6 +128,73 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
   Löschen mit aus. Nach einer erneuten Installation ist dann alles wieder da.
 * War vor der Aktualisierung auf 2.5.0 schon ein Backup Server eingetragen, ist dessen Plugin
   automatisch installiert.
+
+## Docker
+
+Plugin „Docker“ installieren, dann **Docker → Docker-Host hinzufügen**. Auf dem Host ist nichts zu
+installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
+
+| Verbindung | Voraussetzung auf dem Host |
+|---|---|
+| **SSH** (empfohlen) | Benutzer `root` oder ein Mitglied der Gruppe `docker`. Der Dialog zeigt einen Befehl, der einmalig auszuführen ist. Er hinterlegt den Schlüssel der Appliance so, dass er nur den Zugriff auf Docker erlaubt, kein Anmelden |
+| **TLS** | Docker-Dienst mit `--tlsverify` auf einem TCP-Port (meist 2376); gebraucht werden `cert.pem` und `key.pem` eines Clients |
+| **Unverschlüsselt** | Docker-Dienst auf einem TCP-Port (meist 2375). Wer ihn erreicht, hat ohne Anmeldung volle Kontrolle über den Host – nur in einem abgeschotteten Netz |
+
+* **Container** erstellen, starten, stoppen, bearbeiten und duplizieren; Protokoll live, Auslastung,
+  Prozesse und eine Konsole im Browser. „Neu erstellen“ holt auf Wunsch die neueste Version des
+  Images. Startet der neue Container nicht, läuft der alte weiter.
+* **Stacks**: Compose-Datei und `.env` im Browser bearbeiten und bereitstellen. Die Dateien liegen auf
+  dem Docker-Host, für neue Stacks unter `/opt/stacks/<name>`. Stacks, die auf der Kommandozeile
+  gestartet wurden, erscheinen ebenfalls und lassen sich in ihrem Ordner bearbeiten. Stacks aus Portainer
+  lassen sich starten, stoppen und entfernen; ihre Dateien verwaltet Portainer selbst.
+* **Images, Volumes, Netzwerke**: laden, anlegen, löschen, aufräumen. Anmeldungen für private
+  Registries stehen auf der Seite „Übersicht“ des Hosts.
+* Lesen darf, wer `Sys.Audit` auf „Gesamt“ hat, aber ohne Werte von Umgebungsvariablen. Protokolle,
+  Konsole, Stack-Dateien und alle Änderungen erfordern `Sys.Modify`: Wer Docker steuert, hat praktisch
+  root-Rechte auf dem Host.
+* Läuft die Appliance selbst auf einem verbundenen Docker-Host, schützt sie ihren eigenen Container
+  vor dem Stoppen, Löschen und Ersetzen.
+* Für Stacks startet die Appliance auf dem Host kurzzeitig einen Hilfscontainer (Image `docker:cli`),
+  der den Ordner des Stacks liest und `docker compose` ausführt. Der Host muss dieses Image laden können.
+
+Die Konsole verwendet [xterm.js](https://xtermjs.org) (MIT-Lizenz, liegt dem Plugin bei).
+
+## VMware
+
+Plugin „VMware“ installieren, dann **VMware → VMware-Host hinzufügen**: Adresse eines ESXi-Hosts oder
+vCenter Servers (ab Version 6.5), Zertifikat prüfen, Benutzer und Passwort. Bei einem vCenter
+erscheinen alle Hosts und virtuellen Maschinen, die der Benutzer sehen darf.
+
+* VMs starten, herunterfahren, neu starten und anhalten; vCPU, Arbeitsspeicher, Name und Notizen
+  ändern; Snapshots erstellen, zurücksetzen und löschen
+* Hosts mit Auslastung und Wartungsmodus, Datastores mit freiem Platz, Netzwerke mit VLAN
+* Was möglich ist, bestimmen die Rechte des eingetragenen Benutzers. Kostenlose ESXi-Versionen erlauben
+  über die Schnittstelle nur lesenden Zugriff.
+* Nach einem abgelehnten Passwort versucht es die Appliance nicht erneut, damit vSphere das Konto nicht
+  sperrt. Das neue Passwort unter **Verbindung bearbeiten** eintragen.
+
+## IP-Übersicht
+
+Plugin „IP-Übersicht“ installieren, dann **Netzwerk → IP-Übersicht**. Die Seite zeigt jedes Netz mit
+seinem Adressplan, alle Adressen mit Name, Herkunft und MAC-Adresse und zu jedem Netz die nächste freie
+Adresse außerhalb der DHCP-Bereiche. Doppelt vergebene Adressen stehen ganz oben.
+
+* Quellen sind die Proxmox-VE-Hosts mit ihren Instanzen und SDN-Netzen sowie die Plugins pfSense,
+  OPNsense (Schnittstellen, Reservierungen, vergebene DHCP-Adressen), VMware und Docker, soweit
+  installiert und verbunden.
+* Bei virtuellen Maschinen kommt die Adresse vom **QEMU-Gast-Agent**, sonst aus Cloud-Init oder vom
+  DHCP-Server einer verbundenen Firewall. Fehlt alles, steht die VM unter „Instanzen ohne Adresse“.
+* Mit **Eintragen** lassen sich Netze und Geräte ergänzen, die keine Quelle kennt, etwa Drucker und
+  Switches. Jede Adresse und jedes Netz kann einen Namen und eine Notiz haben.
+* Das Netz wird nicht abgesucht. Unbekannte Geräte fehlen also, und eine als frei angezeigte Adresse
+  kann von einem solchen Gerät belegt sein.
+
+## Designs
+
+Plugin „Designs“ installieren, dann **Verwaltung → Designs**. Zur Auswahl stehen fertige Designs, jeweils
+hell und dunkel. **Eigenes Design anlegen** öffnet den Editor für Farben, Kopfzeile, Ecken und Schrift;
+die Oberfläche zeigt jede Änderung sofort. Ein Design gilt zunächst nur im eigenen Browser. Auf Wunsch
+wird es zur Vorgabe für alle, auch für Mandanten und die Anmeldeseite.
 
 ## Proxmox Backup Server
 
@@ -237,5 +308,5 @@ ihre eigene Oberfläche (Port 8006) erreichbar.
 ## Entwicklung
 
 * `python3 -I tests/run.py` – Unit- und Integrationstests (gegen simulierte Proxmox-Hosts, Backup Server,
-  pfSense und OPNsense, ohne Netz)
+  Firewalls, VMware- und Docker-Hosts, ohne Netz)
 * Architektur: `ARCHITEKTUR.md`

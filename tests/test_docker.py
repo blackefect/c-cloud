@@ -154,11 +154,14 @@ def run(check, admin, tenant):
     dock.create("fremd", {"Image": "nginx:alpine", "HostConfig": {}, "Labels": {fakedocker.PROJECT: "fremd", fakedocker.PROJECT + ".working_dir": "/data/7", fakedocker.PROJECT + ".config_files": "/data/7/a.yml"}})
     stack = admin("GET", base + "/stacks/fremd")[1]
     check("docker foreign stack", stack["contents"] == [] and "Portainer" in stack["error"] and not stack["own"] and len(dock.containers) == 2)
+    done = job(admin("POST", base + "/stacks/fremd/remove", {}))
+    check("docker foreign stack removed", done["state"] == "success" and "einzeln entfernt" in done["log"] and [c["Name"] for c in dock.containers.values()] == ["/web"]
+          and not any("/data/7" in bind for c in dock.calls if c[1] == "/containers/create" for bind in c[3]["HostConfig"].get("Binds") or ()))
 
     # ---- the container of the appliance itself
     module = server.Handler.plugins.active["docker"]["plugin"].console.__globals__
     module["OWN"] = new["Id"]
     check("docker spares itself", {admin(*c)[0] for c in (("DELETE", base + "/api/containers/web"), ("POST", base + "/api/containers/%s/stop" % new["Id"][:12], {}), ("POST", base + "/recreate/web", {}))} == {409}
-          and admin("POST", base + "/api/containers/fremd/stop", {})[0] == 200)
+          and admin("GET", base + "/api/containers/json")[0] == 200)
     check("docker removed", admin("DELETE", base)[0] == 200 and admin("GET", base + "/stacks")[0] == 404 and admin("DELETE", "/cloud/plugins/docker")[0] == 200)
     dock.stop()

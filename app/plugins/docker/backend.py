@@ -878,7 +878,7 @@ class Plugin(Registry):
     # ---- stacks
     @contextlib.contextmanager
     def helper(self, host, folders, cmd, create=False, job=None, docker=False):
-        """A container that sees folders of the host; it is only created, not started."""
+        """A container that sees folders of the host; it is only created, not started. create: also folders that do not exist yet."""
         image = HELPER
         if not self._has(host, HELPER):
             images = [] if docker else host.call("GET", "/images/json")
@@ -888,8 +888,8 @@ class Plugin(Registry):
                 self.fetch(job, host, HELPER)
             else:
                 raise ApiError(409, "Auf dem Host ist noch kein Image vorhanden")
-        binds = {"Binds": ["%s:%s" % (f, f) for f in folders] + ["%s:%s" % (SOCKET, SOCKET)] * docker} if create or docker else {
-            "Mounts": [{"Type": "bind", "Source": f, "Target": f} for f in folders]}
+        binds = {"Binds": ["%s:%s" % (f, f) for f in folders if create] + ["%s:%s" % (SOCKET, SOCKET)] * docker,
+                 "Mounts": [{"Type": "bind", "Source": f, "Target": f} for f in folders if not create]}
         cid = host.call("POST", "/containers/create", {"Image": image, "Cmd": cmd, "WorkingDir": folders[0], "Labels": {"c-cloud.helper": "1"},
                                                           "HostConfig": dict(binds, NetworkMode="bridge", SecurityOpt=["label=disable"])})["Id"]
         try:
@@ -992,7 +992,7 @@ class Plugin(Registry):
                 host.call("DELETE", "/containers/%s?force=1" % old["Id"])
         cmd = ["docker", "compose", "--ansi", "never", "--progress", "plain", "-p", stack["name"], "--project-directory", stack["dir"],
                *(x for f in stack["files"] for x in ("-f", f)), *args]
-        with self.helper(host, self._folders(stack), cmd, create=True, job=job, docker=True) as cid:
+        with self.helper(host, self._folders(stack), cmd, create=bool(files), job=job, docker=True) as cid:
             changed = []
             for row in files:
                 old = self.read_file(host, cid, row["path"])
