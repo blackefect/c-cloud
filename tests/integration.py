@@ -15,9 +15,10 @@ os.environ.update(PVE_CLOUD_CONFIG=os.path.join(STATE, "none.json"), PVE_CLOUD_S
                   PVE_CLOUD_CERT=os.path.join(STATE, "tls", "cert.pem"), PVE_CLOUD_KEY=os.path.join(STATE, "tls", "key.pem"))
 
 import fakepve  # noqa: E402
-import test_firewalls  # noqa: E402
-import test_plugins  # noqa: E402
 import test_docker  # noqa: E402
+import test_firewalls  # noqa: E402
+import test_netmap  # noqa: E402
+import test_plugins  # noqa: E402
 import test_vmware  # noqa: E402
 import pve  # noqa: E402
 import server  # noqa: E402
@@ -32,6 +33,12 @@ class Client:
     def __init__(self, port):
         self.port, self.cookie, self.csrf = port, None, None
         self.conn = http.client.HTTPSConnection("127.0.0.1", port, context=CTX, timeout=20)
+
+    def copy(self):
+        """Another connection of the same session."""
+        other = Client(self.port)
+        other.cookie, other.csrf = self.cookie, self.csrf
+        return other
 
     def raw(self, method, path, body=None, headers=None, ctype="application/json"):
         headers = dict({"X-Requested-With": "pve-cloud", "Content-Type": ctype}, **(headers or {}))
@@ -269,6 +276,7 @@ def run(check):
     test_plugins.designs(check, admin, eva, Client(port))
     test_vmware.run(check, admin, eva)
     test_docker.run(check, admin, eva)
+    test_netmap.run(check, admin, eva, px1)
 
     # ---- lost answers are not repeated on another endpoint
     status = None

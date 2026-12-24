@@ -1,0 +1,9 @@
+{
+  "id": "netmap",
+  "name": "IP-Übersicht",
+  "version": "1.0.0",
+  "requires": "2.6.0",
+  "icon": "map",
+  "data": "netmap",
+  "description": "Alle Netze und IP-Adressen auf einen Blick: Instanzen, Hosts, Firewalls, VMware und Docker – mit Adressplan, freien Adressen, doppelt vergebenen Adressen und eigenen Notizen."
+}

@@ -310,7 +310,7 @@ export function ipv4Net(cidr) {
 }
 
 /** Number of an IP address and its length in bits, null if it is none. */
-function ipNumber(ip) {
+export function ipNumber(ip) {
   if (isIp4(ip)) return [ip.split('.').reduce((n, part) => n * 256n + BigInt(part), 0n), 32];
   if (!isIp6(ip)) return null;
   const [head, tail] = ip.split('::').map((part) => part.split(':').filter(Boolean));

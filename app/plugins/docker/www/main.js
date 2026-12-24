@@ -2,7 +2,7 @@
 
 import { can, cloud } from '/assets/js/api.js';
 import { btn, h } from '/assets/js/ui.js';
-import { loadStyle } from '/assets/js/plugins.js';
+import { collect, loadStyle } from '/assets/js/plugins.js';
 
 const page = (file, name) => async () => {
   await loadStyle('/plugins/docker/style.css');
@@ -23,12 +23,8 @@ export default {
     return { load, actions: can('appliance', 'Sys.Modify') ? [btn('Docker-Host hinzufügen', { icon: 'container', onClick: add })] : [] };
   },
   async networks() {
-    const entries = await cloud.get('/cloud/docker');
+    if (!can('appliance', 'Sys.Audit')) return null;
     const { addresses } = await import('./model.js');
-    const parts = await Promise.all(entries.map(async (e) => {
-      const [networks, containers] = await Promise.all(['networks', 'containers/json'].map((path) => cloud.get(`/cloud/docker/${e.id}/api/${path}`)));
-      return addresses(e, networks, containers);
-    }));
-    return { networks: parts.flatMap((p) => p.networks), hosts: parts.flatMap((p) => p.hosts) };
+    return collect(await cloud.get('/cloud/docker'), async (e) => addresses(e, ...await Promise.all(['networks', 'containers/json'].map((path) => cloud.get(`/cloud/docker/${e.id}/api/${path}`)))));
   },
 };

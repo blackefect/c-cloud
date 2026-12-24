@@ -1,6 +1,7 @@
 // VMware: what the plugin adds to the appliance
 
 import { can, cloud } from '/assets/js/api.js';
+import { collect } from '/assets/js/plugins.js';
 import { btn, h } from '/assets/js/ui.js';
 
 const page = (name) => async () => ({ default: (await import('./page.js'))[name] });
@@ -15,10 +16,8 @@ export default {
     return { load, actions: modify() ? [btn('VMware-Host hinzufügen', { icon: 'vm', onClick: async () => { if (await (await import('./page.js')).connect()) load(); } })] : [] };
   },
   async networks() {
-    const entries = await cloud.get('/cloud/vmware');
-    const lists = await Promise.all(entries.map((e) => cloud.get(`/cloud/vmware/${e.id}/inventory`).then((data) => [e, data])));
+    if (!can('appliance', 'Sys.Audit')) return null;
     const { addresses } = await import('./model.js');
-    const parts = lists.map(([entry, data]) => addresses(entry, data));
-    return { networks: parts.flatMap((p) => p.networks), hosts: parts.flatMap((p) => p.hosts) };
+    return collect(await cloud.get('/cloud/vmware'), async (e) => addresses(e, await cloud.get(`/cloud/vmware/${e.id}/inventory`)));
   },
 };

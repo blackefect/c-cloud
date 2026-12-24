@@ -41,6 +41,7 @@ class FakePve:
                          {"storage": "local-lvm", "type": "lvmthin", "content": "images,rootdir"}]
         self.tasks = {}
         self.calls = []         # (method, path, params, user)
+        self.answers = {}       # GET path -> prepared answer
         self.next_status = []   # exit status of the next tasks (default OK)
         self.vault = None       # datastores of a Backup Server
         self._serve()
@@ -114,6 +115,8 @@ class FakePve:
             return m and m.groups()
 
         key = (method, path)
+        if method == "GET" and path in self.answers:
+            return self.answers[path]
         if key == ("GET", "/version"):
             return {"version": "9.1.0", "release": "9.1"}
         if key == ("GET", "/cluster/status"):

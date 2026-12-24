@@ -6,8 +6,8 @@
 //   firewall: { … }                                                 kind of firewall, see firewallPlugin in firewalls/client.js
 //   hosts(el) { return { actions, load } }                          buttons for the pages with the hosts; load() fills el
 //   backupActions: () => [button]                                   buttons for the page „Backups“
-//   networks: async () => ({ networks, hosts })                     networks and addresses for the plugin „IP-Übersicht“:
-//     networks [{ cidr, name, where, gateway, vlan, scope }]        `scope` tells separate networks with the same addresses apart
+//   networks: async () => collect(devices, read)                    networks and addresses for the plugin „IP-Übersicht“:
+//     networks [{ cidr, name, where, gateway, vlan, pool, scope }]  pool: [[first, last]] of the DHCP; `scope`: closed network inside of a host
 //     hosts [{ ip, name, kind, detail, href, mac, scope }]          kind: vm, ct, node, firewall, lease, reservation, vmware, docker
 // }
 
@@ -49,6 +49,21 @@ export function extensions(point, ...args) {
       return [];
     }
   });
+}
+
+/** For the extension point „networks“: joins what `read(device)` returns; devices that do not answer are named in `errors`. */
+export async function collect(devices, read) {
+  const out = { networks: [], hosts: [], errors: [] };
+  await Promise.all(devices.map(async (device) => {
+    try {
+      const { networks, hosts } = await read(device);
+      out.networks.push(...networks);
+      out.hosts.push(...hosts);
+    } catch (e) {
+      out.errors.push(`${device.name}: ${e.message}`);
+    }
+  }));
+  return out;
 }
 
 /** What plugins add to a page with the hosts: buttons for its header and cards below it. */
