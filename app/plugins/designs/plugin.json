@@ -1,0 +1,9 @@
+{
+  "id": "designs",
+  "name": "Designs",
+  "version": "1.0.0",
+  "requires": "2.6.0",
+  "icon": "palette",
+  "data": "designs",
+  "description": "Fertige Designs für die Oberfläche und ein Editor für das eigene: Farben, Kopfzeile, Ecken und Schrift, jeweils hell und dunkel. Als Vorgabe für alle oder nur für den eigenen Browser."
+}

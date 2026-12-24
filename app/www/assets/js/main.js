@@ -4,6 +4,7 @@ import { h, mount, icon, btn, showMenu, showFloating, closeFloating, closeAllMod
 import { session, restoreSession, logout, logoutMessage, onAuthLost, can, context, setContext, onContext } from './api.js';
 import { hostView, appConfig, loadAppConfig, resources, onTasks, guestIps, setTaskLogOpener, tenancy, loadTenancy, myTenant, TENANT_ROLES, loadConnections, inventory } from './store.js';
 import { extensions, loadPlugins } from './plugins.js';
+import { applyDesign } from './design.js';
 import { renderLogin } from './views/login.js';
 import { renderSetupWizard } from './views/setup.js';
 import { taskRows } from './views/common.js';
@@ -461,6 +462,7 @@ window.addEventListener('hashchange', renderRoute);
 
 async function boot() {
   await loadAppConfig();
+  applyDesign(appConfig.design);
   document.title = appConfig.brand;
   try {
     if (await restoreSession()) { await startApp(); return; }

@@ -6,12 +6,24 @@
 //   firewall: { … }                                                 kind of firewall, see firewallPlugin in firewalls/client.js
 //   hosts(el) { return { actions, load } }                          buttons for the pages with the hosts; load() fills el
 //   backupActions: () => [button]                                   buttons for the page „Backups“
+//   networks: async () => ({ networks, hosts })                     networks and addresses for the plugin „IP-Übersicht“:
+//     networks [{ cidr, name, where, gateway, vlan, scope }]        `scope` tells separate networks with the same addresses apart
+//     hosts [{ ip, name, kind, detail, href, mac, scope }]          kind: vm, ct, node, firewall, lease, reservation, vmware, docker
 // }
 
 import { cloud } from './api.js';
 import { h, toastError } from './ui.js';
 
 let loaded = [];
+
+/** Adds the style sheet of a plugin once and waits for it. */
+export function loadStyle(href) {
+  const known = [...document.querySelectorAll('link[rel=stylesheet]')].some((link) => link.getAttribute('href') === href);
+  return known ? null : new Promise((resolve) => {
+    const link = h('link', { rel: 'stylesheet', href, onload: resolve, onerror: resolve });
+    document.head.append(link);
+  });
+}
 
 export async function loadPlugins() {
   const list = await cloud.get('/cloud/plugins').catch(() => []);

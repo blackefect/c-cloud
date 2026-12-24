@@ -264,6 +264,7 @@ def run(check):
     check("opnsense is a plugin", admin("POST", "/cloud/plugins/opnsense")[0] == 200)
     test_firewalls.opnsense(check, admin, eva)
     test_plugins.api(check, admin, eva)
+    test_plugins.designs(check, admin, eva, Client(port))
 
     # ---- lost answers are not repeated on another endpoint
     status = None

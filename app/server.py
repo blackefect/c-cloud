@@ -38,7 +38,7 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -800,9 +800,9 @@ class Handler(BaseHTTPRequestHandler):
         return False if self.settings.setup_completed() else "pending"
 
     def h_config(self, _user, _m, _body, _q):
-        return {"brand": self.brand(), "version": VERSION, "flavors": CFG["flavors"], "hostname": socket.gethostname(),
-                "setup": self.setup_state(), "appliance": True, "runtime": appliance_mod.runtime(),
-                "realm": sso_mod.REALM, "connected": bool(self.inv.specs())}
+        return dict(self.plugins.public(), brand=self.brand(), version=VERSION, flavors=CFG["flavors"], hostname=socket.gethostname(),
+                    setup=self.setup_state(), appliance=True, runtime=appliance_mod.runtime(),
+                    realm=sso_mod.REALM, connected=bool(self.inv.specs()))
 
     def h_setup_get(self, _user, _m, _body, _q):
         return {"state": self.setup_state(), "runtime": appliance_mod.runtime()}

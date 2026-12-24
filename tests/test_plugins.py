@@ -175,7 +175,9 @@ def store(check):
 def api(check, admin, eva):
     """Routes of the store. pbs, pfsense and opnsense are installed at this point."""
     rows = {p["id"]: p for p in admin("GET", "/cloud/plugins?all=1")[1]["plugins"]}
-    check("store", set(rows) == {"pbs", "pfsense", "opnsense"} and all(p["active"] and p["installed"]["by"] == "admin" for p in rows.values()))
+    used = {pid for pid, p in rows.items() if p["installed"]}
+    check("store", used == {"pbs", "pfsense", "opnsense"} and all(rows[p]["active"] and rows[p]["installed"]["by"] == "admin" for p in used)
+          and set(rows) == set(os.listdir(os.path.join(os.path.dirname(__file__), "..", "app", "plugins"))) and not any(p["error"] for p in rows.values()))
     check("store only for administrators", eva("GET", "/cloud/plugins?all=1")[0] == 403 and eva("GET", "/cloud/plugins") == (200, [])
           and eva("POST", "/cloud/plugins")[0] == 403 and eva("POST", "/cloud/plugins/pbs")[0] == 403 and eva("DELETE", "/cloud/plugins/pbs")[0] == 403)
     page, text = admin.raw("GET", "/plugins/pfsense/main.js")
@@ -188,3 +190,24 @@ def api(check, admin, eva):
     check("plugin installed again", admin("POST", "/cloud/plugins/pbs")[0] == 200 and admin("GET", "/cloud/pbs")[0] == 200)
     check("unknown plugin", admin("POST", "/cloud/plugins/fremd")[0] == 404 and admin("POST", "/cloud/plugins/..")[0] == 404)
     check("errors of plugins", admin("GET", "/cloud/pfsense/fremd/rules")[0] == 404)
+
+
+def designs(check, admin, eva, visitor):
+    """Plugin "designs"."""
+    path, vars_ = "/cloud/designs", {"--primary": "#15803d", "--font": '"Gill Sans", serif'}
+    config = lambda: visitor("GET", "/cloud/config.json")[1]
+    check("designs: installed", "design" not in config() and admin("POST", "/cloud/plugins/designs")[0] == 200 and config()["design"] is None)
+    status, own = admin("POST", path, {"name": " Firma  Muster ", "spec": {"accent": "#15803d"}, "light": vars_, "dark": {}})
+    check("designs: added", status == 200 and own["name"] == "Firma Muster" and admin("GET", path)[1] == {"default": None, "designs": [own]})
+    check("designs: name in use", admin("POST", path, {"name": "firma muster", "light": {}, "dark": {}})[0] == 409)
+    check("designs: only for administrators", {eva(*r)[0] for r in (("GET", path), ("POST", path, {}), ("PUT", path + "/default", {}), ("DELETE", path + "/" + own["id"]))} == {403})
+    wrong = [{"primary": "red"}, {"--primary": "red;} body{display:none"}, {"--primary": "url(//x)"}, {"--primary": "</style>"}, {"--primary": 5}, ["--primary"]]
+    check("designs: nothing but values", {admin("PUT", path + "/default", {"design": {"id": "x", "name": "x", "light": v, "dark": {}}})[0] for v in wrong} == {400})
+    check("designs: default", admin("PUT", path + "/default", {"design": own})[1] == {"default": own["id"]}
+          and config()["design"] == {"id": own["id"], "name": "Firma Muster", "light": vars_, "dark": {}})
+    changed = admin("PUT", path + "/" + own["id"], dict(own, light={"--primary": "#aa0055"}))
+    check("designs: default follows", changed[0] == 200 and config()["design"]["light"] == {"--primary": "#aa0055"} and len(admin("GET", path)[1]["designs"]) == 1)
+    check("designs: deleted", admin("DELETE", path + "/" + own["id"])[0] == 200 and config()["design"] is None and admin("DELETE", path + "/" + own["id"])[0] == 404
+          and admin("PUT", path + "/" + own["id"], own)[0] == 404)
+    admin("PUT", path + "/default", {"design": dict(own, id="wald")})
+    check("designs: a removed plugin leaves the standard design", config()["design"]["id"] == "wald" and admin("DELETE", "/cloud/plugins/designs")[0] == 200 and "design" not in config())

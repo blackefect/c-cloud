@@ -4,7 +4,8 @@ A package is a folder <id>/ with
     plugin.json   id, name, version, description, icon, requires (version of the appliance) and
                   data (section of secrets.json that belongs to the plugin)
     backend.py    class Plugin(app) with `routes`: (method, path pattern, name of a method);
-                  the methods are called like the handlers of server.py: (req, user, m, body, query)
+                  the methods are called like the handlers of server.py: (req, user, m, body, query);
+                  public(), if there is one, adds to the configuration every visitor receives
     www/          files served at /plugins/<id>/; main.js describes pages and menu entries
 
 Packages come with the appliance (app/plugins) or from the online catalogue: the same folder of the
@@ -180,6 +181,17 @@ class PluginStore:
     def installed(self):
         """What the user interface has to load."""
         return [{"id": pid, "version": entry["manifest"]["version"]} for pid, entry in sorted(self.active.items())]
+
+    def public(self):
+        """What the plugins add to config.json, which is also read before the login."""
+        out = {}
+        for pid, entry in list(self.active.items()):
+            if hasattr(entry["plugin"], "public"):
+                try:
+                    out.update(entry["plugin"].public())
+                except Exception:  # noqa: BLE001
+                    log.exception("plugin %s: public()", pid)
+        return out
 
     def www(self, pid):
         entry = self.active.get(pid)
