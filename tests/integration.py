@@ -17,6 +17,7 @@ os.environ.update(PVE_CLOUD_CONFIG=os.path.join(STATE, "none.json"), PVE_CLOUD_S
 import fakepve  # noqa: E402
 import test_firewalls  # noqa: E402
 import test_plugins  # noqa: E402
+import test_vmware  # noqa: E402
 import pve  # noqa: E402
 import server  # noqa: E402
 
@@ -265,6 +266,7 @@ def run(check):
     test_firewalls.opnsense(check, admin, eva)
     test_plugins.api(check, admin, eva)
     test_plugins.designs(check, admin, eva, Client(port))
+    test_vmware.run(check, admin, eva)
 
     # ---- lost answers are not repeated on another endpoint
     status = None

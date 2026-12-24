@@ -1,12 +1,13 @@
 // Page of the firewalls of one kind: all rules at a glance, port forwards, aliases, DHCP, DNS, interfaces, services
 
 import {
-  h, mount, btn, iconBtn, moreMenu, menuButton, refreshBtn, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, alertBox, errorBox, emptyState,
+  h, mount, btn, iconBtn, moreMenu, menuButton, refreshBtn, card, cell2, faint, badge, statusEl, createTable, confirmAction, alertBox, errorBox, emptyState,
   stat, meter, tabsNav, switchToggle, pageHeader, toastOk, loading,
 } from '../ui.js';
 import { cloud } from '../api.js';
 import { onIpUpdate, requestIps, resources } from '../store.js';
 import { enc, fmtBytes, fmtDate, fmtPct, fmtUptime, sortBy } from '../util.js';
+import { connectDialog, devicePicker, removeDevice, secretField } from '../views/devices.js';
 import { AREAS, canModify, firewall, loadFirewalls } from './client.js';
 import { ALIAS_TYPES, aliasDialog, dhcpDialog, forwardDialog, hostDialog, interfaceDialog, mappingDialog, ruleDialog, vlanDialog, wanOf } from './dialogs.js';
 import { describer, forwardColumns, forwardText, guestsColumn, linkDialog, mono, netOf, ruleColumns, ruleText } from './rules.js';
@@ -15,31 +16,12 @@ const TABS = [['rules', 'Regeln'], ['forwards', 'Portweiterleitungen'], ['aliase
 const urlOf = ({ host, port }) => `https://${host.includes(':') ? `[${host}]` : host}${port === 443 ? '' : `:${port}`}/`;
 const areaNames = (areas) => areas.map((a) => AREAS[a]).join(', ');
 
-/** Adds a firewall or changes its connection: address first, then certificate and API key. */
-async function connectDialog(kind, entry) {
-  const title = entry ? 'Verbindung bearbeiten' : `${kind.title} hinzufügen`;
-  const address = await formDialog({
-    title, icon: 'shield', submitText: 'Zertifikat abrufen', values: entry, intro: entry ? null : alertBox('info', kind.setup(), 'Voraussetzung'),
-    fields: [
-      { name: 'name', label: 'Anzeigename', optional: true, placeholder: 'z. B. Firewall Berlin' },
-      { name: 'host', label: 'Hostname oder IP-Adresse', required: true, placeholder: '10.0.0.1', half: true },
-      { name: 'port', label: 'Port', type: 'number', min: 1, max: 65535, value: 443, required: true, half: true },
-    ],
-    onSubmit: async (v) => ({ ...v, fingerprint: (await cloud.post('/cloud/connections/probe', { host: v.host, port: v.port })).fingerprint }),
-  });
-  if (!address) return null;
-  const known = entry?.fingerprint === address.fingerprint;
-  return formDialog({
-    title, icon: 'shield', submitText: 'Prüfen und speichern', done: entry ? 'Verbindung gespeichert' : `${kind.title} hinzugefügt`,
-    intro: h('div', null, h('strong', null, `${address.host} · Port ${address.port}`),
-      h('p', null, known ? 'Das Zertifikat ist unverändert.' : `Bitte den SHA-256-Fingerabdruck mit dem Zertifikat der ${kind.title} vergleichen (${kind.certificates}).`),
-      h('div', { class: 'mono small', style: { overflowWrap: 'anywhere' } }, address.fingerprint)),
-    fields: kind.credentials.map((field) => ({
-      ...field, type: 'password', required: !entry, optional: !!entry, autocomplete: 'off', help: entry ? 'Leer lassen, um den gespeicherten Wert zu behalten.' : field.help,
-    })),
-    onSubmit: (v) => (entry ? cloud.put(`/cloud/${kind.id}/${entry.id}`, { ...address, ...v }) : cloud.post(`/cloud/${kind.id}`, { ...address, ...v })),
-  });
-}
+/** Adds a firewall or changes its connection. */
+const connect = (kind, entry) => connectDialog({
+  name: kind.title, icon: 'shield', example: 'z. B. Firewall Berlin', entry, certificates: kind.certificates, intro: alertBox('info', kind.setup(), 'Voraussetzung'),
+  fields: kind.credentials.map((field) => secretField(field, entry)),
+  save: (v) => (entry ? cloud.put(`/cloud/${kind.id}/${entry.id}`, v) : cloud.post(`/cloud/${kind.id}`, v)),
+});
 
 /** Note about saved but inactive changes of a firewall; `load` updates it. */
 export function pendingBanner(fw, alive = () => true) {
@@ -66,7 +48,7 @@ export async function firewallPage(ctx, kind) {
   loadFirewalls(true); // for the pages of the instances
   if (!ctx.alive) return;
   const open = (id, tab = 'rules') => ctx.openPage(`/${kind.id}/${enc(id)}/${tab}`);
-  const add = async () => { const saved = await connectDialog(kind); if (saved) open(saved.id); };
+  const add = async () => { const saved = await connect(kind); if (saved) open(saved.id); };
   const entry = entries.find((e) => e.id === ctx.params.id) || entries[0];
   if (!entry) {
     mount(ctx.el, pageHeader({ title: kind.title }), card({ body: emptyState({
@@ -78,20 +60,18 @@ export async function firewallPage(ctx, kind) {
 
   const fw = firewall(entry, kind);
   const tab = TABS.some(([id]) => id === ctx.params.tab) ? ctx.params.tab : 'rules';
-  const picker = entries.length < 2 ? null : h('select', { class: 'input', style: { width: 'auto', maxWidth: '100%' }, 'aria-label': kind.title, value: entry.id, onchange: (e) => open(e.target.value, tab) },
-    entries.map((e) => h('option', { value: e.id }, e.name)));
+  const picker = devicePicker(entries, entry.id, kind.title, (id) => open(id, tab));
   const pending = pendingBanner(fw, () => ctx.alive);
   const body = h('div', { class: 'flex-col gap-16' }, loading());
   const remove = async () => {
-    if (await confirmAction({ title: `${entry.name} entfernen?`, message: `Die Appliance löscht nur ihren Eintrag, den API-Schlüssel und die Verknüpfungen mit Instanzen. Die Einstellungen der ${kind.title} bleiben unverändert.`, confirmText: 'Entfernen', done: `${kind.title} entfernt` },
-      () => cloud.del(`/cloud/${kind.id}/${entry.id}`))) ctx.openPage(`/${kind.id}`);
+    if (await removeDevice(`/cloud/${kind.id}`, entry, `Die Appliance löscht nur ihren Eintrag, den API-Schlüssel und die Verknüpfungen mit Instanzen. Die Einstellungen der ${kind.title} bleiben unverändert.`)) ctx.openPage(`/${kind.id}`);
   };
 
   mount(ctx.el, pageHeader({
     title: entry.name, icon: 'shieldcheck', subtitle: [`${kind.title} ${entry.version || ''}`, h('span', { class: 'sep' }), h('a', { href: urlOf(entry), target: '_blank', rel: 'noopener' }, urlOf(entry))],
     actions: [picker, modify ? menuButton('Aktionen', [
       { label: 'Firewall-Regeln neu laden', icon: 'refresh', onClick: () => pending.apply(['firewall']) },
-      { label: 'Verbindung bearbeiten', icon: 'edit', onClick: async () => { if (await connectDialog(kind, entry)) open(entry.id, tab); } },
+      { label: 'Verbindung bearbeiten', icon: 'edit', onClick: async () => { if (await connect(kind, entry)) open(entry.id, tab); } },
       { label: `Weitere ${kind.title} hinzufügen`, icon: 'plus', onClick: add },
       'sep',
       { label: 'Aus Inventar entfernen', icon: 'trash', danger: true, onClick: remove },

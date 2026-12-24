@@ -1,0 +1,9 @@
+{
+  "id": "vmware",
+  "name": "VMware",
+  "version": "1.0.0",
+  "requires": "2.6.0",
+  "icon": "vm",
+  "data": "vmware",
+  "description": "ESXi-Hosts und vCenter Server neben Proxmox VE: virtuelle Maschinen starten, stoppen und ändern, Snapshots, Hosts, Datastores und Netzwerke auf einen Blick."
+}

@@ -22,13 +22,12 @@ import time
 import urllib.parse
 
 import pve
-from common import ApiError, latin1, now
+from common import ApiError, latin1
+from registry import Registry
 
 log = logging.getLogger("pve-cloud")
 
-DEFAULT_PORT = 443
 GUEST = re.compile(r"[a-z0-9][a-z0-9-]{0,63}/(qemu|lxc)/[1-9]\d{2,8}")
-HOST = re.compile(r"[a-z0-9.-]{1,253}|[0-9a-f:]{2,39}")
 MOVES = {"up": lambda pos, last: pos - 1, "down": lambda pos, last: pos + 1, "top": lambda pos, last: 0, "bottom": lambda pos, last: last}
 
 
@@ -46,17 +45,15 @@ class Kind:
         return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:24]
 
 
-class Firewalls:
-    """The registered firewalls of one product. Addresses and keys are kept in secrets.json (section `id`)."""
+class Firewalls(Registry):
+    """The registered firewalls of one product."""
 
-    id = title = ""
     credentials = {}  # name -> label
     kinds = {}
     areas = ()  # in the order in which they are applied
 
     def __init__(self, app):
-        self.vault = app.inv.secrets
-        self._lock = threading.Lock()
+        super().__init__(app)
         self._write_locks = {}
         self._denied = {}  # id -> rejected credentials; more attempts would get the appliance blocked
         base, one = "/cloud/" + self.id, "/cloud/%s/([0-9a-f]+)" % self.id
@@ -137,66 +134,18 @@ class Firewalls:
         return self.write(fid, name, action, body, user)
 
     # ------------------------------------------------------------ inventory
-    def entries(self):
-        return self.vault.load().get(self.id, {})
-
-    def entry(self, fid):
-        entry = self.entries().get(fid)
-        if entry is None:
-            raise ApiError(404, "Unbekannte " + self.title)
-        return dict(entry, id=fid)
-
-    @staticmethod
-    def public(fid, entry):
-        return dict({k: entry.get(k) for k in ("name", "host", "port", "fingerprint", "version")}, id=fid)
-
-    def list(self):
-        return sorted((self.public(fid, e) for fid, e in self.entries().items()), key=lambda e: e["name"].casefold())
-
-    def _update(self, fid, change):
-        """change(firewalls, entry) modifies the stored data; entry is None for a new or removed one."""
-        with self.vault.lock:
-            data = self.vault.load()
-            firewalls = data.setdefault(self.id, {})
-            change(firewalls, firewalls.get(fid))
-            self.vault.save(data)
-
     def save(self, fid, body, actor):
         """Adds a firewall (fid None) or changes the given fields of one – only if it answers."""
         old = self.entry(fid) if fid else {}
-        new = {k: body.get(k, old.get(k)) for k in ("name", "host", "port", "fingerprint")}
-        host = str(new["host"] or "").strip().lower()
-        try:
-            port = int(new["port"] or DEFAULT_PORT)
-        except (TypeError, ValueError):
-            port = 0
-        name = str(new["name"] or "").strip() or host
-        if not HOST.fullmatch(host) or not 1 <= port <= 65535 or len(name) > 80:
-            raise ApiError(400, "Ungültige Adresse, Port oder Anzeigename")
-        entry = {"name": name, "host": host, "port": port, "fingerprint": pve.normalize_fingerprint(new["fingerprint"])}
+        entry = self.address(body, old)
         for field, label in self.credentials.items():
             entry[field] = str(body.get(field) or "").strip() or old.get(field, "")
             if not re.fullmatch(r"[!-~]{16,256}", entry[field]):
                 raise ApiError(400, "Bitte %s vollständig eingeben" % label, {field: "ungültig"})
         entry["version"] = self.version(entry)
-        fid = fid or secrets.token_hex(6)
-
-        def change(firewalls, current):
-            if any((e["host"], e["port"]) == (host, port) for i, e in firewalls.items() if i != fid):
-                raise ApiError(409, "Diese %s ist bereits eingetragen" % self.title)
-            if old and current is None:
-                raise ApiError(404, "Unbekannte " + self.title)
-            firewalls[fid] = dict(current or {"added": now()}, **entry)
-
-        self._update(fid, change)
-        self._denied.pop(fid, None)
-        log.info("%s %s (%s) %s by %s", self.id, latin1(name), host, "changed" if old else "added", actor)
-        return self.public(fid, entry)
-
-    def remove(self, fid, actor):
-        self.entry(fid)
-        self._update(fid, lambda firewalls, _entry: firewalls.pop(fid, None))
-        log.info("%s %s removed by %s", self.id, fid, actor)
+        saved = self.store(fid or None, entry, actor)
+        self._denied.pop(saved["id"], None)
+        return saved
 
     # ------------------------------------------------------------ API
     def call(self, entry, method, path, data=None, timeout=20):
