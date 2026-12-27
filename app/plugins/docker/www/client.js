@@ -32,10 +32,11 @@ export async function findEntry(ctx) {
  * Shows the progress of a job the appliance has started and waits for its end. Resolves to its result, null if it
  * failed. The window may be closed, the job goes on.
  */
-export async function runJob(id, start, { done, icon: ic = 'container' } = {}) {
+export async function runJob(id, start, { done, title, icon: ic = 'container' } = {}) {
   let job = await start;
+  title ||= job.title;
   const [head, output] = [h('div'), h('pre', { class: 'log dk-job' })];
-  const m = openModal({ title: job.title, icon: ic, size: 'lg', dismissable: false, body: h('div', { class: 'flex-col gap-12' }, head, output) });
+  const m = openModal({ title, icon: ic, size: 'lg', dismissable: false, body: h('div', { class: 'flex-col gap-12' }, head, output) });
   const show = () => {
     if (m.closed) return;
     mount(head, job.state === 'error' ? alertBox('danger', job.error, 'Fehlgeschlagen')
@@ -56,7 +57,7 @@ export async function runJob(id, start, { done, icon: ic = 'container' } = {}) {
     show();
   }
   if (job.state === 'error') {
-    if (m.closed) toast({ kind: 'error', title: `${job.title}: fehlgeschlagen`, text: job.error });
+    if (m.closed) toast({ kind: 'error', title: `${title}: fehlgeschlagen`, text: job.error });
     return null;
   }
   m.close();
@@ -96,9 +97,23 @@ export const removeContainers = (id, list, reload) => confirmAction({
   return ok > 0;
 });
 
+/** Containers with a newer image: { outdated: [ids], failed: [images], names: { id: image } }. `fresh` asks the registries again. */
+export const findUpdates = (id, fresh) => cloud.get(`${apiOf(id)}/updates`, fresh ? { fresh: 1 } : undefined);
+
+/** Loads the newest images of containers and replaces the containers right away; those that are up to date stay as they are. */
+export async function updateContainers(id, containers, reload) {
+  const list = [containers].flat();
+  const name = list.length === 1 ? list[0].name : `${list.length} Container`;
+  await runJob(id, cloud.post(`${apiOf(id)}/update`, { containers: list.map((c) => c.id) }), {
+    title: `${name} aktualisieren`, icon: 'download',
+    done: ({ updated, unchanged }) => (list.length === 1 ? `${name} ${updated.length ? 'aktualisiert' : 'ist bereits aktuell'}` : [updated.length && `${updated.length} Container aktualisiert`, unchanged.length && `${unchanged.length} bereits aktuell`].filter(Boolean).join(', ')),
+  });
+  await reload();
+}
+
 /** Builds the container again with the same settings, on request with the newest image. */
-export const recreate = (id, c, reload, pull = true) => formDialog({
-  title: `${c.name} neu erstellen`, icon: 'refresh', submitText: 'Neu erstellen', values: { pull },
+const recreate = (id, c, reload) => formDialog({
+  title: `${c.name} neu erstellen`, icon: 'refresh', submitText: 'Neu erstellen', values: { pull: true },
   intro: 'Der Container wird durch einen neuen mit denselben Einstellungen, Volumes und Netzwerken ersetzt. Schlägt das fehl, läuft der alte weiter.',
   fields: [
     { name: 'pull', type: 'checkbox', label: 'Neueste Version des Images laden', help: 'Ist das Image schon aktuell, bleibt der Container, wie er ist.' },
@@ -125,7 +140,7 @@ export function containerMenu(id, c, reload, gone = reload) {
     isRunning(c) ? null : item('start'), isRunning(c) ? item('stop') : null, item('restart', !isRunning(c)),
     c.state === 'paused' ? item('unpause') : item('pause', c.state !== 'running'), item('kill', !isRunning(c)), 'sep',
     { label: 'Protokoll', icon: 'list', onClick: go('logs') }, { label: 'Konsole', icon: 'terminal', disabled: c.state !== 'running', onClick: go('console') }, 'sep',
-    { label: 'Bearbeiten', icon: 'edit', onClick: () => form(false) }, { label: 'Neu erstellen …', icon: 'refresh', onClick: () => recreate(id, c, () => reload()) },
+    { label: 'Aktualisieren', icon: 'download', onClick: () => updateContainers(id, c, () => reload()) }, { label: 'Bearbeiten', icon: 'edit', onClick: () => form(false) }, { label: 'Neu erstellen …', icon: 'refresh', onClick: () => recreate(id, c, () => reload()) },
     { label: 'Umbenennen', icon: 'tag', onClick: () => rename(id, c, reload) }, { label: 'Duplizieren', icon: 'copy', onClick: () => form(true) }, 'sep',
     { label: 'Löschen', icon: 'trash', danger: true, onClick: () => removeContainers(id, [c], gone) },
   ];

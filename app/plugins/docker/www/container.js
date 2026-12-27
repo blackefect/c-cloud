@@ -1,14 +1,14 @@
 // Docker: page of a container with log, usage and console; form for its settings
 
 import {
-  h, mount, btn, iconBtn, menuButton, card, cell2, faint, createTable, formDialog, confirmAction, alertBox, errorBox, emptyState, loading, tabsNav, pageHeader, kv,
+  h, mount, btn, iconBtn, menuButton, card, cell2, faint, badge, createTable, formDialog, confirmAction, alertBox, errorBox, emptyState, loading, tabsNav, pageHeader, kv,
   copyInline, switchToggle, toastOk,
 } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
 import { loadStyle } from '/assets/js/plugins.js';
 import { timeChart } from '/assets/js/charts.js';
 import { debounce, download, enc, fmtBytes, fmtDate, fmtPct, fmtRate, isIp4 } from '/assets/js/util.js';
-import { act, apiOf, containerHref, containerMenu, engine, findEntry, isRunning, modify, portLink, runJob, stackHref, stateEl } from './client.js';
+import { act, apiOf, containerHref, containerMenu, engine, findEntry, findUpdates, isRunning, modify, portLink, runJob, stackHref, stateEl, updateContainers } from './client.js';
 import { containerRows, duplicate, fromForm, hidden, imageName, parseBinds, parsePairs, parsePorts, PROJECT, rates, shortId, splitWords, toForm } from './model.js';
 
 const mono = (text) => h('span', { class: 'mono small', style: { overflowWrap: 'anywhere' } }, text);
@@ -78,7 +78,7 @@ export async function containerPage(ctx) {
   const [head, body, problem] = [h('div'), h('div'), h('div')];
   const tabs = modify() ? [['details', 'Details'], ['logs', 'Protokoll'], ['stats', 'Auslastung'], ['console', 'Konsole']] : [['details', 'Details'], ['stats', 'Auslastung']];
   const tab = tabs.some(([t]) => t === ctx.params.tab) ? ctx.params.tab : 'details';
-  let view = null;
+  let [view, shown, outdated] = [null, '', new Set()];
 
   const reload = (renamed) => { if (ctx.alive) { if (renamed && renamed !== name) ctx.openPage(`/docker/${id}/container/${enc(renamed)}`); else return load(); } return undefined; };
   async function load() {
@@ -96,11 +96,14 @@ export async function containerPage(ctx) {
       id: data.Id, name: data.Name.replace(/^\//, ''), image: data.Config.Image, state: state.Status, stack: data.Config.Labels?.[PROJECT] || '',
       status: state.Status === 'exited' ? `Exited (${state.ExitCode})` : `Up${health}`, data,
     };
+    if (view && shown !== c.id) { ctx.openPage(ctx.path); return; } // replaced by a new one: its log, usage and console start over
+    shown = c.id;
     ctx.setTitle(c.name);
     mount(head, pageHeader({
-      title: c.name, icon: 'container', status: stateEl(c), crumbs: crumbs(c.name),
+      title: c.name, icon: 'container', status: outdated.has(c.id) ? [stateEl(c), badge('Update verfügbar', 'info')] : stateEl(c), crumbs: crumbs(c.name),
       subtitle: [imageName(c.image), c.stack ? [h('span', { class: 'sep' }), 'Stack ', h('a', { href: stackHref(id, c.stack) }, c.stack)] : null],
       actions: modify() ? [
+        outdated.has(c.id) ? btn('Aktualisieren', { kind: isRunning(c) ? 'primary' : '', icon: 'download', title: 'Neues Image laden und Container damit ersetzen', onClick: () => updateContainers(id, c, () => reload()) }) : null,
         isRunning(c) ? btn('Stoppen', { icon: 'stop', onClick: () => act(id, c, 'stop', load) }) : btn('Starten', { kind: 'primary', icon: 'play', onClick: () => act(id, c, 'start', load) }),
         isRunning(c) ? btn('Neu starten', { icon: 'restart', onClick: () => act(id, c, 'restart', load) }) : null,
         btn('Bearbeiten', { icon: 'edit', onClick: () => containerDialog(id, { source: c, done: reload }) }),
@@ -117,6 +120,7 @@ export async function containerPage(ctx) {
   const crumbs = (last) => [['Hosts & Cluster', '#/connections'], [entry.name, `#/docker/${id}/containers`], [last]];
   mount(ctx.el, head, problem, body);
   ctx.poll(load, 5000);
+  findUpdates(id).then((found) => { outdated = new Set(found.outdated); if (ctx.alive && outdated.has(shown)) load(); }, () => {});
 }
 
 const TABS = { details: detailsTab, logs: logsTab, stats: statsTab, console: consoleTab };

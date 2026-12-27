@@ -175,7 +175,14 @@ API-Version ausgehandelt, höchstens die, für die das Plugin geschrieben ist.
 * Die Oberfläche erreicht über `/cloud/docker/<id>/api/…` nur eine feste Liste von API-Aufrufen. Anlegen und
   Neuerstellen von Containern, Stacks und Images laufen als Aufträge im Backend (`/jobs/<id>`).
 * „Neu erstellen“ benennt den alten Container um, startet den neuen und löscht den alten erst danach;
-  bei einem Fehler wird zurückgetauscht.
+  bei einem Fehler wird zurückgetauscht. „Aktualisieren“ geht denselben Weg, nachdem das Image geladen ist,
+  und beobachtet den neuen Container noch fünf Sekunden. Container, die sein Netzwerk mitbenutzen
+  (`network_mode: service:…`), werden mit ersetzt, weil sie die Kennung des alten enthalten. Bei Containern
+  eines Stacks wird die Kennung des Images im Label von Compose nachgeführt, sonst würde das nächste
+  `docker compose up` sie erneut ersetzen.
+* `GET …/updates` vergleicht die Digests der Images auf dem Host mit denen der Registries. Deren Antworten
+  werden sechs Stunden behalten, weil zum Beispiel Docker Hub die Zahl der Anfragen begrenzt. Images ohne
+  Digest (auf dem Host gebaut) und auf einen Digest festgelegte bleiben außen vor.
 * **Stacks** liegen als Dateien auf dem Host. Ein Hilfscontainer (`docker:cli`, Kennzeichen
   `c-cloud.helper`) mit dem Ordner des Stacks liest und schreibt sie und führt `docker compose` aus. Wurde
   eine Datei inzwischen auf dem Host geändert, wird sie nicht überschrieben.

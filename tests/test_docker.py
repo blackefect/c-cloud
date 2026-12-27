@@ -72,6 +72,9 @@ def run(check, admin, tenant):
                                                              ("POST", base + "/api/containers/create", {}), ("DELETE", base + "/api/images/json/x/..", {}), ("POST", base + "/api/images/prune", {}))] == [404] * 6 + [200])
     check("docker negotiated version", dock.calls[-1][1] == "/images/prune")
 
+    module = server.Handler.plugins.active["docker"]["plugin"].console.__globals__
+    module["SETTLE"] = 0.1
+
     # ---- images and registries
     check("docker registries", admin("PUT", base + "/registries", {"registries": [{"server": "https://Privat.example.com/", "user": "u", "password": "geheim"}]}) == (200, [{"server": "privat.example.com", "user": "u"}])
           and admin("PUT", base + "/registries", {"registries": [{"server": "privat.example.com", "user": "neu"}]})[0] == 200 and admin("PUT", base + "/registries", {"registries": [{"server": "x y", "user": "u", "password": "p"}]})[0] == 400)
@@ -99,6 +102,65 @@ def run(check, admin, tenant):
     new["State"]["Running"] = True
     done = job(admin("POST", base + "/recreate/web", {"container": dict(plan, Env=["B=1"])}))
     check("docker recreate brings the old one back", done["state"] == "error" and "allocated" in done["error"] and list(dock.containers) == [new["Id"]] and new["Name"] == "/web")
+
+    # ---- updates with one click
+    def questions():
+        return sum(c[1].startswith("/distribution/") for c in dock.calls)
+
+    dock.images["eigen:1"] = dock.image(50)
+    for name, image, more in (("vpn", "redis:7", {}), ("lokal", "eigen:1", {}), ("fest", "nginx:alpine@sha256:" + "a" * 64, {}), ("fremd", "gibts/nicht:1", {})):
+        dock.images.setdefault(image, dock.image(3 if "redis" in image else 60))
+        done = job(admin("POST", base + "/containers", {"container": {"name": name, "Image": image, "Labels": {"com.docker.compose.image": "alt"}, "HostConfig": more}}))
+    dock.registry["gibts/nicht:1"] = 60
+    vpn = dock.find("vpn")
+    job(admin("POST", base + "/containers", {"container": {"name": "gast", "Image": "eigen:1", "HostConfig": {"NetworkMode": "container:" + vpn["Id"]}}}))
+    guest = dock.find("gast")
+    check("docker nothing to update", admin("GET", base + "/updates")[1] == {"outdated": [], "failed": [], "names": {}})
+    dock.registry.update({"redis:7": 13})
+    del dock.registry["gibts/nicht:1"]
+    before = questions()
+    check("docker registries are asked now and then", admin("GET", base + "/updates")[1]["outdated"] == [] and questions() == before)
+    dock.registry["gibts/nicht:1"] = 60
+    found = admin("GET", base + "/updates?fresh=1")[1]
+    check("docker update found", found == {"outdated": [vpn["Id"]], "failed": [], "names": {}} and questions() > before)
+    done = job(admin("POST", base + "/update", {"containers": ["vpn"]}))
+    newer = dock.find("vpn")
+    check("docker update", done["result"] == {"updated": ["vpn"], "unchanged": []} and newer["Id"] != vpn["Id"] and newer["Image"].endswith("d") and newer["State"]["Running"]
+          and newer["Config"]["Labels"]["com.docker.compose.image"] == newer["Image"] and admin("GET", base + "/updates")[1]["outdated"] == [])
+    follower = dock.find("gast")
+    check("docker update keeps shared networks", follower["Id"] != guest["Id"] and follower["HostConfig"]["NetworkMode"] == "container:" + newer["Id"] and follower["State"]["Running"])
+    check("docker update without a newer image", job(admin("POST", base + "/update", {"containers": ["vpn"]}))["result"] == {"updated": [], "unchanged": ["vpn"]} and dock.find("vpn")["Id"] == newer["Id"])
+
+    # a new version that ends right after its start must not replace the old one
+    dock.registry["redis:7"], dock.crash = 14, "sha256:%064x" % 14
+    done = job(admin("POST", base + "/update", {"containers": ["vpn"]}))
+    check("docker update brings the old one back", done["state"] == "error" and "Code 3" in done["error"] and "läuft wieder" in done["error"] and "zu alt" in done["log"] and dock.find("vpn")["Id"] == newer["Id"] and len(dock.containers) == 6 and dock.find("gast")["State"]["Running"])
+    # the name of the image already belongs to the newer version
+    found = admin("GET", base + "/updates")[1]
+    check("docker update already loaded", found["outdated"] == [newer["Id"]] and found["names"] == {newer["Id"]: "redis:7"})
+    dock.crash = None
+    dock.images["eigen:1"] = dock.image(51)
+    check("docker newer image built on the host", {dock.find(n)["Id"] for n in ("vpn", "lokal", "gast")} == set(admin("GET", base + "/updates")[1]["outdated"]))
+    done = job(admin("POST", base + "/update", {"containers": ["lokal", "weg", "vpn", "gast"]}))
+    check("docker update of several", done["state"] == "error" and "3 von 4" in done["error"] and "weg:" in done["error"] and all(dock.find(n)["Image"].endswith(end) for n, end in (("vpn", "e"), ("lokal", "33"), ("gast", "33")))
+          and admin("GET", base + "/updates")[1]["outdated"] == [] and dock.find("gast")["HostConfig"]["NetworkMode"] == "container:" + dock.find("vpn")["Id"])
+    done = job(admin("POST", base + "/update", {"containers": ["lokal"]}))
+    check("docker update of an image without registry", done["state"] == "error" and "Registry" in done["error"] and "festgelegt" in job(admin("POST", base + "/update", {"containers": ["fest"]}))["error"])
+    check("docker update invalid", admin("POST", base + "/update", {"containers": []})[0] == 400 and admin("POST", base + "/update", {"containers": ["../x"]})[0] == 400
+          and tenant("POST", base + "/update", {"containers": ["vpn"]})[0] == 403 and tenant("GET", base + "/updates")[0] == 403)
+    # containers that share a network: refused as long as one of them would be left behind
+    dock.registry["redis:7"] = 15
+    dock.find("vpn")["State"].update(Running=False, Status="exited")
+    done = job(admin("POST", base + "/update", {"containers": ["vpn"]}))
+    check("docker update of a stopped container with a running guest", done["state"] == "error" and "gast läuft noch" in done["error"] and dock.find("vpn")["Image"].endswith("e") and dock.find("gast")["State"]["Running"])
+    dock.find("vpn")["State"].update(Running=True, Status="running")
+    dock.find("gast")["Config"]["Env"].append("B=1")
+    done = job(admin("POST", base + "/update", {"containers": ["vpn"]}))
+    check("docker update with a guest that does not start", done["state"] == "error" and "vpn wurde ersetzt" in done["error"] and "gast: Docker: port" in done["error"] and dock.find("vpn")["Image"].endswith("f")
+          and dock.find("gast")["HostConfig"]["NetworkMode"] == "container:" + dock.find("vpn")["Id"] and len(dock.containers) == 6)
+    for name in ("vpn", "lokal", "gast", "fest", "fremd"):
+        del dock.containers[dock.find(name)["Id"]]
+
     new["log"] = [(1, "2026-01-01T00:00:01Z eins"), (2, "2026-01-01T00:00:02Z zwei ä")]
     check("docker logs", admin("GET", base + "/logs/web?tail=5&since=17.000000001")[1]["text"].splitlines()[1].endswith("zwei ä") and new["asked"]["since"] == "17.000000001" and new["asked"]["tail"] == "5")
     check("docker stats", admin("GET", base + "/stats?ids=web,weg")[1]["containers"] == {"web": {"cpu": 7, "system": 100, "cpus": 2, "memory": 40, "limit": 90, "rx": 1, "tx": 2, "read": 3, "write": 0, "pids": 4}})
@@ -159,9 +221,9 @@ def run(check, admin, tenant):
           and not any("/data/7" in bind for c in dock.calls if c[1] == "/containers/create" for bind in c[3]["HostConfig"].get("Binds") or ()))
 
     # ---- the container of the appliance itself
-    module = server.Handler.plugins.active["docker"]["plugin"].console.__globals__
     module["OWN"] = new["Id"]
     check("docker spares itself", {admin(*c)[0] for c in (("DELETE", base + "/api/containers/web"), ("POST", base + "/api/containers/%s/stop" % new["Id"][:12], {}), ("POST", base + "/recreate/web", {}))} == {409}
+          and "deploy.sh" in job(admin("POST", base + "/update", {"containers": ["web"]}))["error"]
           and admin("GET", base + "/api/containers/json")[0] == 200)
     check("docker removed", admin("DELETE", base)[0] == 200 and admin("GET", base + "/stacks")[0] == 404 and admin("DELETE", "/cloud/plugins/docker")[0] == 200)
     dock.stop()

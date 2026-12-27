@@ -64,7 +64,7 @@ def fake_ssh():
 class FakeDocker(fakepve.FakePve):
     def __init__(self, tls=False):
         self.name, self.number, self.calls, self.auth = "docker", 0, [], None
-        self.api, self.broken = "1.60", None  # broken: environment variable of containers that do not start
+        self.api, self.broken, self.crash = "1.60", None, None  # environment variable of containers that do not start; image whose containers end at once
         self.images = {"docker:cli": self.image(1), "nginx:alpine": self.image(2, Env=["PATH=/bin"], Cmd=["nginx"], Labels={"maintainer": "x"})}
         self.registry = {"nginx:alpine": 2, "redis:7": 3, "privat.example.com/web:1": 4}
         self.containers, self.files, self.volumes = {}, {}, set()
@@ -82,6 +82,10 @@ class FakeDocker(fakepve.FakePve):
     @staticmethod
     def image(number, **config):
         return {"Id": "sha256:%064x" % number, "Config": config}
+
+    def digests(self, tag):
+        """Images that did not come from a registry have no digest."""
+        return ["%s@%s" % (tag.rpartition(":")[0], self.images[tag]["Id"])] if tag in self.registry else []
 
     def find(self, ref):
         for c in self.containers.values():
@@ -105,16 +109,24 @@ class FakeDocker(fakepve.FakePve):
         config["Labels"] = dict(image["Config"].get("Labels") or {}, **(config.get("Labels") or {}))
         config["Cmd"], config["Hostname"] = config.get("Cmd") or image["Config"].get("Cmd"), config.get("Hostname") or cid[:12]
         mode = body["HostConfig"].setdefault("NetworkMode", "default")
-        nets = (body.get("NetworkingConfig") or {}).get("EndpointsConfig") or {"bridge" if mode == "default" else mode: {}}
+        if mode.startswith("container:"):
+            self.find(mode[10:])
+        nets = {} if mode.startswith("container:") else (body.get("NetworkingConfig") or {}).get("EndpointsConfig") or {"bridge" if mode == "default" else mode: {}}
         self.containers[cid] = {"Id": cid, "Name": "/" + (name or "c%d" % self.number), "Image": image["Id"], "Config": config, "HostConfig": body["HostConfig"], "Created": "2026-01-01T00:00:00Z",
                                 "Mounts": [{"Type": "volume", "Name": "f" * 64, "Destination": "/anon", "RW": True}] if body.get("Volumes") else [], "State": {"Running": False, "Status": "created", "ExitCode": 0},
                                 "NetworkSettings": {"Networks": {n: dict(e, NetworkID=self.networks[n], IPAddress="") for n, e in nets.items()}}, "log": []}
         return cid
 
     def start(self, c):
+        mode = c["HostConfig"]["NetworkMode"]
         if self.broken in c["Config"]["Env"]:
             raise Refuse(500, "port is already allocated")
+        if mode.startswith("container:") and not self.find(mode[10:])["State"]["Running"]:
+            raise Refuse(409, "cannot join network namespace of a non running container")
         c["State"].update(Running=True, Status="running")
+        if c["Image"] == self.crash:
+            c["State"].update(Running=False, Status="exited", ExitCode=3)
+            c["log"].append((2, "Datenbank ist zu alt"))
         if c["Config"].get("Labels", {}).get("c-cloud.helper"):
             c["State"].update(Running=False, Status="exited", ExitCode=self.helper(c))
 
@@ -183,11 +195,11 @@ class Handler(BaseHTTPRequestHandler):
     def image(self, fake, _q, _b, name):
         for tag, image in fake.images.items():
             if name in (tag, image["Id"]):
-                return image
+                return dict(image, RepoDigests=fake.digests(tag))
         raise Refuse(404, "No such image: " + name)
 
     def list_images(self, fake, _q, _b):
-        return [{"Id": i["Id"], "RepoTags": [t]} for t, i in fake.images.items()]
+        return [{"Id": i["Id"], "RepoTags": [t], "RepoDigests": fake.digests(t)} for t, i in fake.images.items()]
 
     def pull(self, fake, query, _b):
         image, fake.auth = query["fromImage"], self.headers.get("X-Registry-Auth")
@@ -207,7 +219,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def list(self, fake, query, _b):
         wanted = json.loads(query.get("filters", "{}")).get("label", [])
-        return [{"Id": c["Id"], "Names": [c["Name"]], "Image": c["Config"]["Image"], "ImageID": c["Image"], "State": c["State"]["Status"], "Status": "Up", "Created": 0, "Labels": c["Config"]["Labels"], "Ports": []}
+        return [{"Id": c["Id"], "Names": [c["Name"]], "Image": c["Config"]["Image"] if fake.images.get(c["Config"]["Image"], {}).get("Id") == c["Image"] else c["Image"], "ImageID": c["Image"],
+                 "HostConfig": {"NetworkMode": c["HostConfig"]["NetworkMode"]}, "State": c["State"]["Status"], "Status": "Up", "Created": 0, "Labels": c["Config"]["Labels"], "Ports": []}
                 for c in fake.containers.values() if all((k in c["Config"]["Labels"] if not v else c["Config"]["Labels"].get(k) == v) for k, _, v in (w.partition("=") for w in wanted))]
 
     def create(self, fake, query, body):
@@ -218,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def act(self, fake, query, _b, ref, action):
         c = fake.find(ref)
-        if action == "start":
+        if action in ("start", "restart"):
             fake.start(c)
         elif action == "rename":
             c["Name"] = "/" + query["name"]
@@ -295,6 +308,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def distribution(self, fake, _q, _b, name):
         fake.auth = self.headers.get("X-Registry-Auth")
+        if name not in fake.registry:
+            raise Refuse(403, "denied: " + name)
         return {"Descriptor": {"digest": "sha256:%064x" % fake.registry[name]}}
 
 

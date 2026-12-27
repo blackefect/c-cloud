@@ -43,14 +43,18 @@ MAX_ANSWER = 32 << 20
 MAX_FILE = 512 << 10
 API = (1, 51)  # newest version of the API this plugin was written for
 PORTS = {"ssh": 22, "tls": 2376, "tcp": 2375}
+SETTLE = 5  # seconds a container has to keep running after its image was renewed
+KEPT = 6 * 3600  # seconds the answer of a registry about its newest image is kept
 IDLE = 25  # seconds a connection is kept for the next request
 PROJECT = "com.docker.compose.project"
+COMPOSE_IMAGE = "com.docker.compose.image"
 SHELL = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; else exec /bin/sh; fi"]
 
 ONE = "/cloud/docker/([0-9a-f]+)"
 CID = r"([A-Za-z0-9][\w.-]{0,127})"
 STACK = "([a-z0-9][a-z0-9_-]{0,62})"
 OBJECT = r"[A-Za-z0-9_][\w.:/@+-]{0,255}"
+IMAGE_ID = re.compile("(sha256:)?[0-9a-f]{12,64}")
 # requests of the user interface that are passed on as they are
 PASSED = {method: re.compile(pattern.replace("ID", OBJECT)) for method, pattern in {
     "GET": "info|version|system/df|containers/json|containers/ID/(json|top)|images/json|images/ID/(json|history)|distribution/ID/json|volumes|volumes/ID|networks|networks/ID",
@@ -118,6 +122,7 @@ class Host:
     def __init__(self, entry, files):
         self.entry, self.files = entry, files
         self.lock, self.idle, self.tls, self.version, self.prefix = threading.Lock(), [], None, "", None
+        self.changing, self.digests = threading.RLock(), {}  # one container is replaced at a time; image: (time, digest in the registry)
 
     # ---- connections
     def open(self, timeout=15):
@@ -520,6 +525,7 @@ class Plugin(Registry):
         *((method, ONE + "/api/(.+)", "passed") for method in ("GET", "POST", "DELETE")),
         ("GET", ONE + "/stats", "stats"), ("GET", ONE + "/logs/" + CID, "logs"), ("GET", ONE + "/console/" + CID, "console"),
         ("POST", ONE + "/pull", "pull"), ("POST", ONE + "/containers", "create"), ("GET", ONE + "/blueprint/" + CID, "read_blueprint"), ("POST", ONE + "/recreate/" + CID, "recreate"),
+        ("GET", ONE + "/updates", "updates"), ("POST", ONE + "/update", "update"),
         ("GET", ONE + "/jobs/([0-9a-f]+)", "job"), ("GET", ONE + "/registries", "registries"), ("PUT", ONE + "/registries", "registries"),
         ("GET", ONE + "/stacks", "stacks"), ("GET", ONE + "/stacks/" + STACK, "read_stack"), ("POST", ONE + "/stacks/" + STACK + "/(deploy|remove|start|stop|restart)", "write_stack"),
     ]
@@ -702,6 +708,15 @@ class Plugin(Registry):
         first = image.split("/")[0]
         return first.lower() if "/" in image and re.search(r"[.:]|^localhost$", first) else "docker.io"
 
+    @staticmethod
+    def tagged(image):
+        return image if re.search(r":[\w.-]+$|@sha256:[0-9a-f]+$", image) else image + ":latest"
+
+    @staticmethod
+    def fixed(image):
+        """Whether the name of an image stands for one version only."""
+        return "@" in image or bool(IMAGE_ID.fullmatch(image))
+
     def auth_header(self, entry, image):
         """Login for the registry of an image, if one is stored."""
         entry = self.entry(entry["id"])
@@ -733,9 +748,7 @@ class Plugin(Registry):
         image = str(image or "").strip()
         if not re.fullmatch(OBJECT, image):
             raise ApiError(400, "Ungültiger Name des Images", {"image": "ungültig"})
-        if not re.search(r":[\w.-]+$|@sha256:[0-9a-f]+$", image):
-            image += ":latest"
-        layers = {}
+        image, layers = self.tagged(image), {}
         job.say("Image %s laden" % image, 0)
         for row in host.lines("POST", "/images/create?fromImage=" + q(image), self.auth_header(host.entry, image)):
             if row.get("error"):
@@ -751,6 +764,7 @@ class Plugin(Registry):
             elif row.get("status", "").startswith("Status:"):
                 job.log.append(row["status"][8:])
         job.progress = None
+        host.digests.pop(image, None)
         return image
 
     def pull(self, req, user, m, body, _q):
@@ -760,13 +774,14 @@ class Plugin(Registry):
 
     # ---- containers
     @staticmethod
-    def _has(host, image):
+    def _image(host, image):
+        """Image on the host, None if there is none with this name."""
         try:
-            return bool(host.call("GET", "/images/%s/json" % image))
+            return host.call("GET", "/images/%s/json" % image)
         except PveError as exc:
             if exc.status != 404:
                 raise
-            return False
+            return None
 
     @staticmethod
     def build(host, body):
@@ -800,7 +815,7 @@ class Plugin(Registry):
         host, config = self.host(m, req, user, write=True), self._body(body.get("container"))
 
         def work(job):
-            if truthy(body.get("pull")) or not self._has(host, config["Image"]):
+            if truthy(body.get("pull")) or not self._image(host, config["Image"]):
                 self.fetch(job, host, config["Image"])
             job.say("Container anlegen")
             cid = self.build(host, config)
@@ -826,53 +841,197 @@ class Plugin(Registry):
     def read_blueprint(self, req, user, m, _body, _q):
         return self._blueprint(self.host(m, req, user, write=True), m.group(2))[1]
 
-    def recreate(self, req, user, m, body, _q):
-        """Replaces a container by one with a newer image or other settings; the old one comes back if that fails."""
-        host = self.host(m, req, user, write=True)
-        wanted = self._body(body["container"]) if body.get("container") else None
-        self.spare_own(host, m.group(2))
+    @staticmethod
+    def _watch(job, host, cid):
+        """Waits whether a container keeps running: a new version may give up at once, for example because of its old data."""
+        end = time.monotonic() + SETTLE
+        while True:
+            row = host.call("GET", "/containers/%s/json" % cid)
+            state = row["State"]
+            if state.get("Restarting") or row.get("RestartCount") or not state["Running"] and state["ExitCode"]:
+                job.log += plain_log(host.call("GET", "/containers/%s/logs?stdout=1&stderr=1&tail=50" % cid, raw=True)).splitlines()
+                raise PveError(409, "Der neue Container hat sich gleich nach dem Start beendet" + (" (Code %s)" % state["ExitCode"] if state["ExitCode"] else ""))
+            if not state["Running"] or time.monotonic() >= end:
+                return
+            time.sleep(min(0.5, SETTLE))
 
-        def work(job):
-            old, config = self._blueprint(host, m.group(2))
-            config, name, cid = wanted or config, old["Name"].lstrip("/"), old["Id"]
-            if truthy(body.get("pull")) or not self._has(host, config["Image"]):
-                self.fetch(job, host, config["Image"])
-                if truthy(body.get("pull")) and not wanted and host.call("GET", "/images/%s/json" % config["Image"])["Id"] == old["Image"]:
-                    job.say("Das Image ist bereits aktuell")
-                    return {"id": cid, "unchanged": True}
-            running, spare, new = old["State"]["Running"], "%s-alt-%s" % (name[:100], secrets.token_hex(3)), None
-            job.say("Container neu anlegen")
+    def _replace(self, job, host, cid, wanted=None, network=None, running=None):
+        """Builds a container again, with the version of its image the host has now or as `wanted`; the old one comes back
+        if that fails. Containers that use its network follow. Returns {old id: new id}."""
+        with host.changing:
+            old, config = self._blueprint(host, cid)
+            config, name, cid = dict(wanted or config), old["Name"].lstrip("/"), old["Id"]
+            running = old["State"]["Running"] if running is None else running
+            if network:
+                config["HostConfig"] = dict(config["HostConfig"], NetworkMode=network)
+            if COMPOSE_IMAGE in (config.get("Labels") or {}):  # otherwise the next `docker compose up` would build it again
+                config["Labels"] = dict(config["Labels"], **{COMPOSE_IMAGE: (self._image(host, config["Image"]) or old)["Id"]})
+            guests = [c for c in host.call("GET", "/containers/json?all=1") if (c.get("HostConfig") or {}).get("NetworkMode") in ("container:" + cid, "container:" + name)]
+            self.spare_own(host, cid, *(c["Id"] for c in guests))
+            using = [c["Names"][0].lstrip("/") for c in guests if c["State"] == "running"]
+            if using and not running:
+                raise ApiError(409, "%s ist gestoppt, aber %s läuft noch in seinem Netzwerk. Bitte zuerst %s starten." % (name, ", ".join(using), name))
+            spare, new = "%s-alt-%s" % (name[:100], secrets.token_hex(3)), None
+            job.say("%s: Container neu anlegen" % name)
             host.call("POST", "/containers/%s/rename?name=%s" % (cid, q(spare)))
             try:
                 new = self.build(host, config)
                 if running:
-                    job.say("Alten Container stoppen")
+                    job.say("%s: alten Container stoppen" % name)
                     host.call("POST", "/containers/%s/stop" % cid, timeout=330)
-                    job.say("Neuen Container starten")
+                    job.say("%s: neuen Container starten" % name)
                     host.call("POST", "/containers/%s/start" % new)
-            except PveError:
-                job.say("Fehlgeschlagen – alter Container wird wiederhergestellt")
-                if new:
-                    host.call("DELETE", "/containers/%s?force=1" % new)
-                host.call("POST", "/containers/%s/rename?name=%s" % (cid, q(name)))
-                if running:
-                    host.call("POST", "/containers/%s/start" % cid)
-                raise
+                    if not wanted and not network and not old["State"].get("Restarting") and not old["HostConfig"].get("AutoRemove"):
+                        self._watch(job, host, new)
+            except PveError as exc:
+                if network and new:  # the network of the old one is gone, it could not start any more
+                    host.call("DELETE", "/containers/%s?force=1" % cid)
+                    raise
+                job.say("%s: fehlgeschlagen – alter Container wird wiederhergestellt" % name)
+                try:
+                    if new:
+                        host.call("DELETE", "/containers/%s?force=1" % new)
+                    host.call("POST", "/containers/%s/rename?name=%s" % (cid, q(name)))
+                    if running:
+                        host.call("POST", "/containers/%s/start" % cid)
+                        for c in guests:
+                            if c["State"] == "running":  # its network is a new one
+                                host.call("POST", "/containers/%s/restart" % c["Id"], timeout=330)
+                except PveError as second:
+                    raise PveError(exc.status, "%s. Auch der alte Container ließ sich nicht wiederherstellen: %s" % (exc.message.rstrip("."), second.message)) from second
+                raise PveError(exc.status, "%s. Der alte Container %s." % (exc.message.rstrip("."), "läuft wieder" if running else "ist unverändert")) from exc
             try:
                 host.call("DELETE", "/containers/%s?force=1" % cid)
             except PveError as exc:
                 if exc.status != 404:  # started with --rm: it is already gone
                     raise
-            return {"id": new}
+            moved, failed = {cid: new}, []
+            for c in guests:
+                try:
+                    moved.update(self._replace(job, host, c["Id"], network="container:" + new, running=c["State"] == "running"))
+                except PveError as exc:
+                    failed.append("%s: %s" % (c["Names"][0].lstrip("/"), exc.message))
+            if failed:
+                raise PveError(409, "%s wurde ersetzt, aber Container in seinem Netzwerk laufen nicht mehr. %s" % (name, " · ".join(failed)))
+            return moved
+
+    def recreate(self, req, user, m, body, _q):
+        """Replaces a container by one with a newer image or other settings."""
+        host = self.host(m, req, user, write=True)
+        wanted, pull = self._body(body["container"]) if body.get("container") else None, truthy(body.get("pull"))
+        self.spare_own(host, m.group(2))
+
+        def work(job):
+            old = host.call("GET", "/containers/%s/json" % m.group(2))
+            image = (wanted or old["Config"])["Image"]
+            if pull or not self._image(host, image):
+                self.fetch(job, host, image)
+                if pull and not wanted and self._image(host, image)["Id"] == old["Image"]:
+                    job.say("Das Image ist bereits aktuell")
+                    return {"id": old["Id"], "unchanged": True}
+            return {"id": self._replace(job, host, old["Id"], wanted)[old["Id"]]}
         self.log(m, "recreate container " + m.group(2), user)
         return self.start("Container neu erstellen", work)
+
+    # ---- updates
+    def _newest(self, host, image, fresh):
+        """Digest of an image in its registry, None if that does not tell. The answer is kept for a while, because
+        registries limit the number of requests."""
+        asked, digest = host.digests.get(image, (float("-inf"), None))
+        if fresh or time.monotonic() - asked > (KEPT if digest else KEPT / 24):
+            try:
+                digest = host.call("GET", "/distribution/%s/json" % image, headers=self.auth_header(host.entry, image))["Descriptor"]["digest"]
+            except PveError:
+                digest = None
+            host.digests[image] = time.monotonic(), digest
+        return digest
+
+    def updates(self, req, user, m, _body, query):
+        """Containers with a newer version of their image, either in the registry or already on the host. names: images of
+        containers for which Docker only lists the id, because the name belongs to a newer version."""
+        host, fresh = self.host(m, req, user), truthy(dict(urllib.parse.parse_qsl(query)).get("fresh"))
+        digests = {i["Id"]: {d.rpartition("@")[2] for d in i.get("RepoDigests") or ()} for i in host.call("GET", "/images/json")}
+        outdated, groups, names = [], {}, {}
+        for c in host.call("GET", "/containers/json?all=1"):
+            if c["Id"] == OWN or "c-cloud.helper" in (c.get("Labels") or {}):
+                continue
+            image = c["Image"]
+            if IMAGE_ID.fullmatch(image):
+                with contextlib.suppress(PveError):  # the container may be gone
+                    image = names[c["Id"]] = host.call("GET", "/containers/%s/json" % c["Id"])["Config"]["Image"]
+                    if not self.fixed(image) and (self._image(host, image) or {"Id": c["ImageID"]})["Id"] != c["ImageID"]:
+                        outdated.append(c["Id"])
+                        continue
+            if not self.fixed(image) and digests.get(c["ImageID"]):  # without a digest it was built on the host
+                groups.setdefault((self.tagged(image), c["ImageID"]), []).append(c["Id"])
+        asked = sorted({image for image, _id in groups})
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            newest = dict(zip(asked, pool.map(lambda image: self._newest(host, image, fresh), asked)))
+        for (image, number), ids in groups.items():
+            if newest[image] and newest[image] not in digests[number]:
+                outdated += ids
+        return {"outdated": outdated, "failed": [n for n in asked if not newest[n]], "names": names}
+
+    def _renew(self, job, host, old, loaded):
+        """Loads the newest version of the image of a container; False if the container already uses it."""
+        image = old["Config"]["Image"]
+        if self.fixed(image):
+            raise ApiError(409, "Das Image ist auf eine bestimmte Version festgelegt (%s). Eine andere wählst du mit „Bearbeiten“." % image)
+        found = self._image(host, image)
+        newer = found and found["Id"] != old["Image"]
+        if found and not found.get("RepoDigests"):
+            if not newer:
+                raise ApiError(409, "Das Image %s wurde auf dem Host gebaut und stammt aus keiner Registry" % image)
+        elif image not in loaded:
+            try:
+                self.fetch(job, host, image)
+            except PveError as exc:
+                if not newer:
+                    raise
+                job.say("%s – verwendet wird die neuere Version, die schon auf dem Host liegt" % exc.message)
+            loaded.add(image)
+        return self._image(host, image)["Id"] != old["Image"]
+
+    def update(self, req, user, m, body, _q):
+        """Brings containers to the newest version of their images; nothing happens to those that already have it."""
+        host, wanted = self.host(m, req, user, write=True), body.get("containers")
+        if not isinstance(wanted, list) or not 0 < len(wanted) <= 500 or not all(re.fullmatch(CID, str(c)) for c in wanted):
+            raise ApiError(400, "Ungültige Angaben zum Container")
+
+        def work(job):
+            done, failed, moved, loaded, first = {"updated": [], "unchanged": []}, [], {}, set(), {}
+            for ref in wanted:
+                try:
+                    first[ref] = host.call("GET", "/containers/%s/json" % ref)
+                except PveError as exc:
+                    failed.append("%s: %s" % (ref, exc.message))
+            for before in first.values():
+                name, cid = before["Name"].lstrip("/"), before["Id"]
+                try:
+                    self.spare_own(host, cid)
+                    while cid in moved:  # it uses the network of a container that was replaced
+                        cid = moved[cid]
+                    old = host.call("GET", "/containers/%s/json" % cid)
+                    newer = self._renew(job, host, old, loaded) if old["Image"] == before["Image"] else False
+                    if newer:
+                        moved.update(self._replace(job, host, cid))
+                    else:
+                        job.say("%s: Das Image ist aktuell" % name)
+                    done["updated" if newer or old["Image"] != before["Image"] else "unchanged"].append(name)
+                except (ApiError, PveError) as exc:
+                    failed.append("%s: %s" % (name, exc.message))
+            if failed:
+                raise PveError(409, failed[0] if len(wanted) == 1 else "%d von %d Containern sind aktuell. %s" % (len(wanted) - len(failed), len(wanted), " · ".join(failed)))
+            return done
+        self.log(m, "update containers " + ", ".join(wanted), user)
+        return self.start("Container aktualisieren", work)
 
     # ---- stacks
     @contextlib.contextmanager
     def helper(self, host, folders, cmd, create=False, job=None, docker=False):
         """A container that sees folders of the host; it is only created, not started. create: also folders that do not exist yet."""
         image = HELPER
-        if not self._has(host, HELPER):
+        if not self._image(host, HELPER):
             images = [] if docker else host.call("GET", "/images/json")
             if images:  # any image will do to read files
                 image = images[0]["Id"]
@@ -977,7 +1136,7 @@ class Plugin(Registry):
         """Runs docker compose on the host and adds its output to the job. files: [{path, text, rev}] to write before."""
         logins = {"https://index.docker.io/v1/" if r["server"] == "docker.io" else r["server"]: {"auth": base64.b64encode(("%s:%s" % (r["user"], r["password"])).encode()).decode()}
                   for r in self.entry(host.entry["id"]).get("registries") or ()}
-        if not self._has(host, HELPER):
+        if not self._image(host, HELPER):
             self.fetch(job, host, HELPER)
         for old in host.call("GET", "/containers/json?all=1&filters=" + q(json.dumps({"label": ["c-cloud.helper"], "status": ["created", "exited"]}))):
             if now() - old["Created"] > 3600:  # left over, e.g. after a restart of the appliance

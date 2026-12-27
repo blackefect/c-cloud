@@ -147,8 +147,13 @@ installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
 | **Unverschlüsselt** | Docker-Dienst auf einem TCP-Port (meist 2375). Wer ihn erreicht, hat ohne Anmeldung volle Kontrolle über den Host – nur in einem abgeschotteten Netz |
 
 * **Container** erstellen, starten, stoppen, bearbeiten und duplizieren; Protokoll live, Auslastung,
-  Prozesse und eine Konsole im Browser. „Neu erstellen“ holt auf Wunsch die neueste Version des
-  Images. Startet der neue Container nicht, läuft der alte weiter.
+  Prozesse und eine Konsole im Browser. Startet ein geänderter Container nicht, läuft der alte weiter.
+* **Aktualisieren mit einem Klick**: Gibt es ein neueres Image, erscheint beim Container der Knopf
+  „Aktualisieren“. Er lädt das Image und ersetzt den Container; Einstellungen, Volumes und Netzwerke
+  bleiben. Beendet sich die neue Version gleich nach dem Start, kommt die alte zurück. Mehrere Container
+  aktualisiert die Auswahl oder „Alle aktualisieren“. Gesucht wird die neueste Fassung desselben Tags:
+  Aus `nginx:1.27` wird nicht `nginx:1.28`, das Tag ändert „Bearbeiten“. Die Registries werden höchstens
+  alle sechs Stunden gefragt, sofort mit „Auf Updates prüfen“. Alte Images entfernt „Images → Aufräumen“.
 * **Stacks**: Compose-Datei und `.env` im Browser bearbeiten und bereitstellen. Die Dateien liegen auf
   dem Docker-Host, für neue Stacks unter `/opt/stacks/<name>`. Stacks, die auf der Kommandozeile
   gestartet wurden, erscheinen ebenfalls und lassen sich in ihrem Ordner bearbeiten. Stacks aus Portainer
