@@ -192,6 +192,9 @@ API-Version ausgehandelt, höchstens die, für die das Plugin geschrieben ist.
   Fingerabdruck des Servers. **TCP**: unverschlüsselt, mit Warnung.
 * Die Oberfläche erreicht über `/cloud/docker/<id>/api/…` nur eine feste Liste von API-Aufrufen. Anlegen und
   Neuerstellen von Containern, Stacks und Images laufen als Aufträge im Backend (`/jobs/<id>`).
+* Die Seite „Docker“ (`containers.js`) fragt jeden Host im Browser für sich ab. Ein Host, der nicht antwortet,
+  hält die anderen nicht auf. Dieselbe Tabelle zeigt der Reiter „Container“ eines Hosts. Betrifft eine
+  Aktualisierung mehrere Hosts, läuft je Host ein Auftrag, alle in einem Fenster.
 * „Neu erstellen“ benennt den alten Container um, startet den neuen und löscht den alten erst danach;
   bei einem Fehler wird zurückgetauscht. „Aktualisieren“ geht denselben Weg, nachdem das Image geladen ist,
   und beobachtet den neuen Container noch fünf Sekunden. Container, die sein Netzwerk mitbenutzen

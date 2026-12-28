@@ -3,7 +3,7 @@
 import { h, mount, btn, menuButton, card, cell2, statusEl, createTable, createForm, confirmAction, alertBox, errorBox, segmented, pageHeader, toastOk } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
 import { enc } from '/assets/js/util.js';
-import { apiOf, containerHref, containerIcon, findEntry, isRunning, modify, runJob, stackHref, stateEl } from './client.js';
+import { apiOf, containerHref, containerIcon, findEntry, isRunning, markInventory, modify, runJob, stackHref, stateEl } from './client.js';
 import { imageName, sinceText } from './model.js';
 
 const run = (id, name, action, body, done) => runJob(id, cloud.post(`${apiOf(id)}/stacks/${enc(name)}/${action}`, body), { done, icon: 'layers' });
@@ -51,6 +51,7 @@ const TEMPLATE = `services:
 `;
 
 export async function stackPage(ctx) {
+  markInventory();
   const { id } = ctx.params;
   const { entry } = await findEntry(ctx);
   if (!ctx.alive) return;

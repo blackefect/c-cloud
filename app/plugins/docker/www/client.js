@@ -2,7 +2,7 @@
 
 import { h, mount, btn, alertBox, confirmAction, formDialog, icon, meter, openModal, statusEl, toast, toastError, toastOk } from '/assets/js/ui.js';
 import { can, cloud } from '/assets/js/api.js';
-import { enc, sleep } from '/assets/js/util.js';
+import { enc, groupBy, sleep, sumBy } from '/assets/js/util.js';
 import { portUrl, stateOf } from './model.js';
 
 export const modify = () => can('appliance', 'Sys.Modify');
@@ -22,6 +22,15 @@ export const engine = (id) => {
 
 export const stateEl = (c) => statusEl(...stateOf(c.state, c.status), c.state === 'restarting');
 
+/** The pages of a host belong to „Hosts & Cluster“, the entry „Docker“ of the menu to the containers. Holds until the next page. */
+export function markInventory() {
+  for (const a of document.querySelectorAll('.nav-item')) {
+    const active = a.dataset.path === '/connections';
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+}
+
 /** Selected host and the others; without one the page shows how to add it. */
 export async function findEntry(ctx) {
   const entries = await cloud.get('/cloud/docker');
@@ -29,44 +38,54 @@ export async function findEntry(ctx) {
 }
 
 /**
- * Shows the progress of a job the appliance has started and waits for its end. Resolves to its result, null if it
- * failed. The window may be closed, the job goes on.
+ * Shows the progress of jobs the appliance has started and waits for their end: [{ id, name, start }] with one per host,
+ * `start` being the request that starts it. Resolves to their results, null for one that failed. The window may be closed, the jobs go on.
  */
-export async function runJob(id, start, { done, title, icon: ic = 'container' } = {}) {
-  let job = await start;
-  title ||= job.title;
-  const [head, output] = [h('div'), h('pre', { class: 'log dk-job' })];
+async function runJobs(list, { title, icon: ic = 'container' } = {}) {
+  const several = list.length > 1;
+  const failed = (e, job = { log: '' }) => ({ ...job, state: 'error', error: e.message });
+  const jobs = await Promise.all(list.map(({ start }) => (several ? start.catch((e) => failed(e)) : start)));
+  title ||= jobs[0].title;
+  const [head, output] = [h('div', { class: 'flex-col gap-8' }), h('pre', { class: 'log dk-job' })];
   const m = openModal({ title, icon: ic, size: 'lg', dismissable: false, body: h('div', { class: 'flex-col gap-12' }, head, output) });
+  const line = (job, i) => {
+    const name = several ? list[i].name : '';
+    if (job.state === 'error') return alertBox('danger', job.error, name ? `${name}: fehlgeschlagen` : 'Fehlgeschlagen');
+    const text = [name, job.state === 'running' ? job.step || 'Wird vorbereitet …' : 'Fertig'].filter(Boolean).join(': ');
+    return h('div', { class: 'dk-step' }, job.state === 'running' ? h('span', { class: 'spinner' }) : icon('check', 16), h('strong', null, text), (job.progress ?? null) === null ? null : meter({ frac: job.progress, size: 'sm' }));
+  };
   const show = () => {
     if (m.closed) return;
-    mount(head, job.state === 'error' ? alertBox('danger', job.error, 'Fehlgeschlagen')
-      : h('div', { class: 'dk-step' }, h('span', { class: 'spinner' }), h('strong', null, job.step || 'Wird vorbereitet …'), job.progress === null ? null : meter({ frac: job.progress, size: 'sm' })));
+    mount(head, jobs.map(line));
     const atEnd = output.scrollTop + output.clientHeight >= output.scrollHeight - 30;
-    if (output.textContent !== job.log) output.textContent = job.log;
+    const log = jobs.map((job, i) => (several ? `── ${list[i].name} ──\n${job.log}\n` : job.log)).join('\n');
+    if (output.textContent !== log) output.textContent = log;
     if (atEnd) output.scrollTop = output.scrollHeight;
-    m.setButtons(btn(job.state === 'running' ? 'Im Hintergrund weiterlaufen lassen' : 'Schließen', { onClick: () => m.close() }));
+    m.setButtons(btn(jobs.some((job) => job.state === 'running') ? 'Im Hintergrund weiterlaufen lassen' : 'Schließen', { onClick: () => m.close() }));
   };
   show();
-  while (job.state === 'running') {
-    await sleep(700);
-    try { job = await cloud.get(`${apiOf(id)}/jobs/${job.id}`); } catch (e) {
-      if (e.status === 0) continue;
-      m.close();
-      throw e;
+  await Promise.all(list.map(async ({ id }, i) => {
+    while (jobs[i].state === 'running') {
+      await sleep(700);
+      try { jobs[i] = await cloud.get(`${apiOf(id)}/jobs/${jobs[i].id}`); } catch (e) { if (e.status !== 0) jobs[i] = failed(e, jobs[i]); }
+      show();
     }
-    show();
-  }
-  if (job.state === 'error') {
-    if (m.closed) toast({ kind: 'error', title: `${title}: fehlgeschlagen`, text: job.error });
-    return null;
-  }
-  m.close();
-  if (done) toastOk(typeof done === 'function' ? done(job.result) : done);
-  return job.result ?? {};
+  }));
+  const errors = jobs.filter((job) => job.state === 'error');
+  if (!errors.length) m.close();
+  else if (m.closed) errors.forEach((job) => toast({ kind: 'error', title: `${title}: fehlgeschlagen`, text: job.error }));
+  return jobs.map((job) => (job.state === 'error' ? null : job.result ?? {}));
+}
+
+/** The same for a single job; `done`: message after success, or a function that makes it from the result. */
+export async function runJob(id, start, { done, ...opts } = {}) {
+  const [result] = await runJobs([{ id, start }], opts);
+  if (result && done) toastOk(typeof done === 'function' ? done(result) : done);
+  return result;
 }
 
 /* ------------------------------------------------------------------------
-   Containers
+   Containers: rows of containerRows(), `c.host` is the entry of their host
    ------------------------------------------------------------------------ */
 const ACTIONS = {
   start: ['Starten', 'play', 'gestartet'], stop: ['Stoppen', 'stop', 'gestoppt'], restart: ['Neu starten', 'restart', 'neu gestartet'],
@@ -75,21 +94,21 @@ const ACTIONS = {
 export const isRunning = (c) => ['running', 'restarting', 'paused'].includes(c.state);
 
 /** Runs an action for one or several containers and reports the result. */
-export async function act(id, containers, action, reload) {
+export async function act(containers, action, reload) {
   const list = [containers].flat();
-  const results = await Promise.allSettled(list.map((c) => engine(id).post(`containers/${c.id}/${action}`)));
+  const results = await Promise.allSettled(list.map((c) => engine(c.host.id).post(`containers/${c.id}/${action}`)));
   const failed = results.filter((r) => r.status === 'rejected');
   failed.forEach((r) => toastError(r.reason));
   if (failed.length < list.length) toastOk(list.length === 1 ? `${list[0].name} ${ACTIONS[action][2]}` : `${list.length - failed.length} Container ${ACTIONS[action][2]}`);
   await reload();
 }
 
-export const removeContainers = (id, list, reload) => confirmAction({
+export const removeContainers = (list, reload) => confirmAction({
   title: list.length === 1 ? `Container ${list[0].name} löschen?` : `${list.length} Container löschen?`,
-  message: 'Alles, was nur im Container gespeichert ist, geht verloren. Benannte Volumes und Ordner des Hosts bleiben erhalten.',
+  message: `${list.length === 1 ? '' : `${list.map((c) => c.name).join(', ')}\n\n`}Alles, was nur im Container gespeichert ist, geht verloren. Benannte Volumes und Ordner des Hosts bleiben erhalten.`,
   checks: [{ name: 'volumes', label: 'Auch anonyme Volumes löschen', help: 'Volumes ohne Namen, die Docker für diesen Container angelegt hat.' }],
 }, async ({ volumes }) => {
-  const results = await Promise.allSettled(list.map((c) => engine(id).del(`containers/${c.id}`, { force: 1, v: volumes ? 1 : 0 })));
+  const results = await Promise.allSettled(list.map((c) => engine(c.host.id).del(`containers/${c.id}`, { force: 1, v: volumes ? 1 : 0 })));
   results.filter((r) => r.status === 'rejected').forEach((r) => toastError(r.reason));
   const ok = results.filter((r) => r.status === 'fulfilled').length;
   if (ok) toastOk(ok === 1 ? 'Container gelöscht' : `${ok} Container gelöscht`);
@@ -101,18 +120,19 @@ export const removeContainers = (id, list, reload) => confirmAction({
 export const findUpdates = (id, fresh) => cloud.get(`${apiOf(id)}/updates`, fresh ? { fresh: 1 } : undefined);
 
 /** Loads the newest images of containers and replaces the containers right away; those that are up to date stay as they are. */
-export async function updateContainers(id, containers, reload) {
+export async function updateContainers(containers, reload) {
   const list = [containers].flat();
   const name = list.length === 1 ? list[0].name : `${list.length} Container`;
-  await runJob(id, cloud.post(`${apiOf(id)}/update`, { containers: list.map((c) => c.id) }), {
-    title: `${name} aktualisieren`, icon: 'download',
-    done: ({ updated, unchanged }) => (list.length === 1 ? `${name} ${updated.length ? 'aktualisiert' : 'ist bereits aktuell'}` : [updated.length && `${updated.length} Container aktualisiert`, unchanged.length && `${unchanged.length} bereits aktuell`].filter(Boolean).join(', ')),
-  });
+  const results = (await runJobs([...groupBy(list, (c) => c.host.id)].map(([id, rows]) => ({
+    id, name: rows[0].host.name, start: cloud.post(`${apiOf(id)}/update`, { containers: rows.map((c) => c.id) }),
+  })), { title: `${name} aktualisieren`, icon: 'download' })).filter(Boolean);
+  const [updated, unchanged] = ['updated', 'unchanged'].map((key) => sumBy(results, (r) => r[key].length));
+  if (results.length) toastOk(list.length === 1 ? `${name} ${updated ? 'aktualisiert' : 'ist bereits aktuell'}` : [updated && `${updated} Container aktualisiert`, unchanged && `${unchanged} bereits aktuell`].filter(Boolean).join(', '));
   await reload();
 }
 
 /** Builds the container again with the same settings, on request with the newest image. */
-const recreate = (id, c, reload) => formDialog({
+const recreate = (c, reload) => formDialog({
   title: `${c.name} neu erstellen`, icon: 'refresh', submitText: 'Neu erstellen', values: { pull: true },
   intro: 'Der Container wird durch einen neuen mit denselben Einstellungen, Volumes und Netzwerken ersetzt. Schlägt das fehl, läuft der alte weiter.',
   fields: [
@@ -121,28 +141,28 @@ const recreate = (id, c, reload) => formDialog({
   ],
 }).then(async (v) => {
   if (!v) return;
-  const result = await runJob(id, cloud.post(`${apiOf(id)}/recreate/${c.id}`, { pull: v.pull }), { done: (r) => (r.unchanged ? 'Das Image ist bereits aktuell' : `${c.name} neu erstellt`) });
+  const result = await runJob(c.host.id, cloud.post(`${apiOf(c.host.id)}/recreate/${c.id}`, { pull: v.pull }), { done: (r) => (r.unchanged ? 'Das Image ist bereits aktuell' : `${c.name} neu erstellt`) });
   if (result) await reload();
 });
 
-const rename = (id, c, reload) => formDialog({
+const rename = (c, reload) => formDialog({
   title: `${c.name} umbenennen`, icon: 'edit', done: 'Container umbenannt', fields: [{ name: 'name', label: 'Name', required: true, value: c.name, pattern: /^[a-zA-Z0-9][\w.-]*$/, patternMsg: 'Buchstaben, Ziffern, _ . -' }],
-  onSubmit: async (v) => { await engine(id).post(`containers/${c.id}/rename`, {}, { name: v.name }); return v; },
+  onSubmit: async (v) => { await engine(c.host.id).post(`containers/${c.id}/rename`, {}, { name: v.name }); return v; },
 }).then((v) => v && reload(v.name));
 
 /** Items of the menu of a container; `reload(name)` is called after a change, `gone()` after its removal. */
-export function containerMenu(id, c, reload, gone = reload) {
-  const go = (tab) => () => { location.hash = containerHref(id, c, tab); };
-  const item = (action, disabled) => ({ label: ACTIONS[action][0], icon: ACTIONS[action][1], disabled, onClick: () => act(id, c, action, () => reload()) });
-  const form = async (copy) => (await import('./container.js')).containerDialog(id, { source: c, copy, done: reload });
+export function containerMenu(c, reload, gone = reload) {
+  const go = (tab) => () => { location.hash = containerHref(c.host.id, c, tab); };
+  const item = (action, disabled) => ({ label: ACTIONS[action][0], icon: ACTIONS[action][1], disabled, onClick: () => act(c, action, () => reload()) });
+  const form = async (copy) => (await import('./container.js')).containerDialog(c.host, { source: c, copy, done: reload });
   if (!modify()) return [{ label: 'Details', icon: 'info', onClick: go() }];
   return [
     isRunning(c) ? null : item('start'), isRunning(c) ? item('stop') : null, item('restart', !isRunning(c)),
     c.state === 'paused' ? item('unpause') : item('pause', c.state !== 'running'), item('kill', !isRunning(c)), 'sep',
     { label: 'Protokoll', icon: 'list', onClick: go('logs') }, { label: 'Konsole', icon: 'terminal', disabled: c.state !== 'running', onClick: go('console') }, 'sep',
-    { label: 'Aktualisieren', icon: 'download', onClick: () => updateContainers(id, c, () => reload()) }, { label: 'Bearbeiten', icon: 'edit', onClick: () => form(false) }, { label: 'Neu erstellen …', icon: 'refresh', onClick: () => recreate(id, c, () => reload()) },
-    { label: 'Umbenennen', icon: 'tag', onClick: () => rename(id, c, reload) }, { label: 'Duplizieren', icon: 'copy', onClick: () => form(true) }, 'sep',
-    { label: 'Löschen', icon: 'trash', danger: true, onClick: () => removeContainers(id, [c], gone) },
+    { label: 'Aktualisieren', icon: 'download', onClick: () => updateContainers(c, () => reload()) }, { label: 'Bearbeiten', icon: 'edit', onClick: () => form(false) }, { label: 'Neu erstellen …', icon: 'refresh', onClick: () => recreate(c, () => reload()) },
+    { label: 'Umbenennen', icon: 'tag', onClick: () => rename(c, reload) }, { label: 'Duplizieren', icon: 'copy', onClick: () => form(true) }, 'sep',
+    { label: 'Löschen', icon: 'trash', danger: true, onClick: () => removeContainers([c], gone) },
   ];
 }
 

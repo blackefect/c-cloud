@@ -149,7 +149,7 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
 
 | Plugin | Funktion |
 |---|---|
-| [Docker](#docker) | Docker-Hosts wie in Portainer: Container, Compose-Stacks, Images, Volumes, Netzwerke, Konsole |
+| [Docker](#docker) | alle Container mehrerer Docker-Hosts in einer Liste, die Hosts wie in Portainer: Container, Compose-Stacks, Images, Volumes, Netzwerke, Konsole |
 | [VMware](#vmware) | ESXi-Hosts und vCenter Server: VMs starten, stoppen und ändern, Snapshots, Hosts, Datastores |
 | [IP-Übersicht](#ip-übersicht) | alle Netze und IP-Adressen auf einen Blick, doppelt vergebene Adressen, nächste freie Adresse beim Erstellen |
 | [Designs](#designs) | fertige Designs für die Oberfläche und ein Editor für das eigene |
@@ -171,8 +171,8 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
 
 ## Docker
 
-Plugin „Docker“ installieren, dann **Docker → Docker-Host hinzufügen**. Auf dem Host ist nichts zu
-installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
+Plugin „Docker“ installieren, dann **Hosts & Cluster → Hinzufügen → Docker-Host**. Auf dem Host ist nichts
+zu installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
 
 | Verbindung | Voraussetzung auf dem Host |
 |---|---|
@@ -180,6 +180,11 @@ installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
 | **TLS** | Docker-Dienst mit `--tlsverify` auf einem TCP-Port (meist 2376); gebraucht werden `cert.pem` und `key.pem` eines Clients |
 | **Unverschlüsselt** | Docker-Dienst auf einem TCP-Port (meist 2375). Wer ihn erreicht, hat ohne Anmeldung volle Kontrolle über den Host – nur in einem abgeschotteten Netz |
 
+* **Docker** im Menü zeigt die Container aller Hosts in einer Liste, wie „Instanzen“ die VMs: mit Host,
+  Status, Stack, Ports, IP-Adresse und Auslastung, nach Host und Status gefiltert. Auswahl und „Alle
+  aktualisieren“ wirken über alle Hosts. Antwortet ein Host nicht, steht das über der Liste.
+* Die **Docker-Hosts** selbst stehen unter „Hosts & Cluster“ und „Hosts“. Ihre Seite enthält Übersicht,
+  Stacks, Images, Volumes und Netzwerke.
 * **Container** erstellen, starten, stoppen, bearbeiten und duplizieren; Protokoll live, Auslastung,
   Prozesse und eine Konsole im Browser. Startet ein geänderter Container nicht, läuft der alte weiter.
 * **Aktualisieren mit einem Klick**: Gibt es ein neueres Image, erscheint beim Container der Knopf

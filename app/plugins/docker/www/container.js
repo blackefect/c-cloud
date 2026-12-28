@@ -20,8 +20,9 @@ const time = (iso) => (iso && !iso.startsWith('0001') ? fmtDate(Date.parse(iso) 
 const RESTART = [['no', 'Nie'], ['unless-stopped', 'Immer, außer er wurde gestoppt'], ['always', 'Immer'], ['on-failure', 'Nur nach einem Fehler']];
 const check = (parse) => (v) => { try { parse(v); return null; } catch (e) { return e.message; } };
 
-/** Form for a new container or – with `source` – for changing (`copy`: duplicating) one; `done(name)` after success. */
-export async function containerDialog(id, { source, copy, image, done }) {
+/** Form for a new container on `host` or – with `source` – for changing (`copy`: duplicating) one; `done(name)` after success. */
+export async function containerDialog(host, { source, copy, image, done }) {
+  const { id } = host;
   const api = engine(id);
   const [networks, images, blueprint] = await Promise.all([api.get('networks'), api.get('images/json'), source ? cloud.get(`${apiOf(id)}/blueprint/${source.id}`) : null]);
   const base = blueprint && copy ? duplicate(blueprint) : blueprint;
@@ -53,7 +54,7 @@ export async function containerDialog(id, { source, copy, image, done }) {
   ];
   const values = toForm(base || { HostConfig: { RestartPolicy: { Name: 'unless-stopped' } }, Image: image });
   const result = await formDialog({
-    title: change ? `${source.name} bearbeiten` : copy ? `${source.name} duplizieren` : 'Container erstellen', icon: 'container', size: 'lg', submitText: change ? 'Neu erstellen' : 'Erstellen', values, fields,
+    title: change ? `${source.name} bearbeiten` : copy ? `${source.name} duplizieren` : `Container auf ${host.name} erstellen`, icon: 'container', size: 'lg', submitText: change ? 'Neu erstellen' : 'Erstellen', values, fields,
     intro: change ? 'Docker kann diese Einstellungen nicht im laufenden Betrieb ändern: Der Container wird durch einen neuen ersetzt. Schlägt das fehl, läuft der alte weiter.' : null,
     onSubmit: (_v, form) => {
       const v = form.getValues({ all: true });
@@ -93,7 +94,7 @@ export async function containerPage(ctx) {
     const { State: state } = data;
     const health = state.Health && state.Health.Status !== 'none' ? ` (${state.Health.Status === 'starting' ? 'health: starting' : state.Health.Status})` : '';
     const c = {
-      id: data.Id, name: data.Name.replace(/^\//, ''), image: data.Config.Image, state: state.Status, stack: data.Config.Labels?.[PROJECT] || '',
+      host: entry, id: data.Id, name: data.Name.replace(/^\//, ''), image: data.Config.Image, state: state.Status, stack: data.Config.Labels?.[PROJECT] || '',
       status: state.Status === 'exited' ? `Exited (${state.ExitCode})` : `Up${health}`, data,
     };
     if (view && shown !== c.id) { ctx.openPage(ctx.path); return; } // replaced by a new one: its log, usage and console start over
@@ -101,13 +102,13 @@ export async function containerPage(ctx) {
     ctx.setTitle(c.name);
     mount(head, pageHeader({
       title: c.name, icon: 'container', status: outdated.has(c.id) ? [stateEl(c), badge('Update verfügbar', 'info')] : stateEl(c), crumbs: crumbs(c.name),
-      subtitle: [imageName(c.image), c.stack ? [h('span', { class: 'sep' }), 'Stack ', h('a', { href: stackHref(id, c.stack) }, c.stack)] : null],
+      subtitle: [imageName(c.image), h('span', { class: 'sep' }), h('a', { href: `#/docker/${id}` }, `Host ${entry.name}`), c.stack ? [h('span', { class: 'sep' }), 'Stack ', h('a', { href: stackHref(id, c.stack) }, c.stack)] : null],
       actions: modify() ? [
-        outdated.has(c.id) ? btn('Aktualisieren', { kind: isRunning(c) ? 'primary' : '', icon: 'download', title: 'Neues Image laden und Container damit ersetzen', onClick: () => updateContainers(id, c, () => reload()) }) : null,
-        isRunning(c) ? btn('Stoppen', { icon: 'stop', onClick: () => act(id, c, 'stop', load) }) : btn('Starten', { kind: 'primary', icon: 'play', onClick: () => act(id, c, 'start', load) }),
-        isRunning(c) ? btn('Neu starten', { icon: 'restart', onClick: () => act(id, c, 'restart', load) }) : null,
-        btn('Bearbeiten', { icon: 'edit', onClick: () => containerDialog(id, { source: c, done: reload }) }),
-        menuButton('Aktionen', () => containerMenu(id, c, reload, () => { if (ctx.alive) ctx.openPage(`/docker/${id}/containers`); })),
+        outdated.has(c.id) ? btn('Aktualisieren', { kind: isRunning(c) ? 'primary' : '', icon: 'download', title: 'Neues Image laden und Container damit ersetzen', onClick: () => updateContainers(c, () => reload()) }) : null,
+        isRunning(c) ? btn('Stoppen', { icon: 'stop', onClick: () => act(c, 'stop', load) }) : btn('Starten', { kind: 'primary', icon: 'play', onClick: () => act(c, 'start', load) }),
+        isRunning(c) ? btn('Neu starten', { icon: 'restart', onClick: () => act(c, 'restart', load) }) : null,
+        btn('Bearbeiten', { icon: 'edit', onClick: () => containerDialog(entry, { source: c, done: reload }) }),
+        menuButton('Aktionen', () => containerMenu(c, reload, () => { if (ctx.alive) ctx.openPage('/docker'); })),
       ] : null,
     }), tabsNav(tabs.map(([t, label]) => ({ id: t, label, href: containerHref(id, c, t === 'details' ? '' : t) })), tab));
     if (!view) {
@@ -117,7 +118,7 @@ export async function containerPage(ctx) {
     }
     await view.update?.(c);
   }
-  const crumbs = (last) => [['Hosts & Cluster', '#/connections'], [entry.name, `#/docker/${id}/containers`], [last]];
+  const crumbs = (last) => [['Docker', '#/docker'], [last]];
   mount(ctx.el, head, problem, body);
   ctx.poll(load, 5000);
   findUpdates(id).then((found) => { outdated = new Set(found.outdated); if (ctx.alive && outdated.has(shown)) load(); }, () => {});

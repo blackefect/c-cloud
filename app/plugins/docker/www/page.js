@@ -1,21 +1,23 @@
-// Docker: overview, containers, stacks, images, volumes and networks of a host
+// Docker: page of a host with overview, containers, stacks, images, volumes and networks
 
 import {
   h, mount, btn, iconBtn, moreMenu, refreshBtn, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, errorBox, stat, meter, tabsNav,
-  kv, icon, copyInline, switchToggle, toastOk,
+  kv, icon, copyInline, toastOk,
 } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
 import { openDevice } from '/assets/js/views/devices.js';
 import { enc, fmtBytes, fmtDate, fmtPct, fmtRelative, groupBy, isCidr4, isCidr6, isIp4, isIp6, sumBy } from '/assets/js/util.js';
-import { act, apiOf, containerHref, containerIcon, containerMenu, engine, findUpdates, isRunning, modify, portLink, removeContainers, runJob, stackHref, stateEl, updateContainers } from './client.js';
+import { apiOf, containerHref, engine, markInventory, modify, runJob, stackHref, stateEl } from './client.js';
 import { docker } from './connect.js';
 import { containerDialog } from './container.js';
+import { containerTable } from './containers.js';
 import { stackMenu } from './stack.js';
-import { containerRows, imageName, isAnonymous, rates, shortId, sinceText } from './model.js';
+import { containerRows, isAnonymous, rates, shortId, sinceText } from './model.js';
 
 const TABS = [['overview', 'Übersicht'], ['containers', 'Container'], ['stacks', 'Stacks'], ['images', 'Images'], ['volumes', 'Volumes'], ['networks', 'Netzwerke']];
 
 export async function dockerPage(ctx) {
+  markInventory();
   const device = await openDevice(ctx, docker);
   if (!device) return;
   const { entry } = device;
@@ -163,79 +165,14 @@ const VIEWS = {
   },
 
   /* ---------------------------------------------------------------- containers */
-  containers({ ctx, entry, id, api, load }) {
-    let [last, usage, outdated, names, known, asked] = [null, {}, new Set(), {}, new Set(), 0];
-    const all = h('span');
-    const create = () => containerDialog(id, { done: load });
-    const menu = (c) => containerMenu(id, c, () => load());
-
-    /** Looks for newer images. Once per container the page does it by itself, then with answers the appliance has kept. */
-    async function findOutdated(fresh) {
-      const mine = ++asked;
-      const found = await findUpdates(id, fresh);
-      if (!ctx.alive || mine !== asked) return null;
-      outdated = new Set(found.outdated);
-      names = found.names;
-      const rows = list.rows.filter((c) => outdated.has(c.id)).sort((a, b) => a.name.localeCompare(b.name));
-      mount(all, modify() && rows.length > 1 ? btn(`Alle aktualisieren (${rows.length})`, { size: 'sm', icon: 'download', onClick: () => updateAll(rows) }) : null);
-      list.rerender();
-      return { count: rows.length, failed: found.failed.length };
-    }
-    const checkUpdates = async () => {
-      const found = await findOutdated(true);
-      if (found) toastOk(found.count ? `Neue Images für ${found.count} Container verfügbar` : 'Alle geprüften Images sind aktuell', found.failed ? `${found.failed} ${found.failed === 1 ? 'Image ließ' : 'Images ließen'} sich nicht prüfen.` : undefined);
-    };
-    const updateAll = (rows) => confirmAction({
-      title: `${rows.length} Container aktualisieren?`, confirmText: 'Aktualisieren', danger: false,
-      message: `Die neuen Images werden geladen und die Container nacheinander ersetzt, dabei sind sie kurz nicht erreichbar: ${rows.map((c) => c.name).join(', ')}`,
-    }, () => updateContainers(id, rows, load));
-
-    const { list, el } = table({
-      selectable: modify(), empty: 'Auf diesem Host gibt es noch keine Container.', searchPlaceholder: 'Name, Image, Stack, IP, Port …', rowMenu: menu,
-      onRowClick: (c) => { location.hash = containerHref(id, c); },
-      searchExtra: (c) => `${c.stack} ${c.ports.map((p) => p.public).join(' ')} ${c.networks.map(([name, n]) => `${name} ${n.IPAddress}`).join(' ')}`,
-      toolbar: [
-        modify() ? btn('Container erstellen', { kind: 'primary', size: 'sm', icon: 'plus', onClick: create }) : null,
-        btn('Auf Updates prüfen', { size: 'sm', icon: 'refresh', title: 'Vergleicht die Images mit ihren Registries', onClick: checkUpdates }), all,
-        switchToggle(false, (on) => list.setFilter(on ? (c) => c.state === 'running' : null), { label: 'Nur laufende' }),
-      ],
-      bulkActions: (rows) => [
-        ...[['start', 'Starten', 'play'], ['stop', 'Stoppen', 'stop'], ['restart', 'Neu starten', 'restart']].map(([action, label, ic]) => btn(label, { size: 'sm', icon: ic, onClick: () => act(id, rows, action, load) })),
-        btn('Aktualisieren', { size: 'sm', icon: 'download', title: 'Neueste Images laden und Container damit ersetzen', onClick: () => updateContainers(id, rows, load) }),
-        btn('Löschen', { size: 'sm', icon: 'trash', onClick: () => removeContainers(id, rows, load) }),
-      ],
-      columns: [
-        {
-          key: 'name', title: 'Name', sort: true, search: (c) => `${c.name} ${names[c.id] || c.image}`,
-          render: (c) => h('div', { class: 'cell-flex' }, containerIcon(), cell2(c.name, [imageName(names[c.id] || c.image), ' ', outdated.has(c.id) ? badge('Update verfügbar', 'info') : null], containerHref(id, c))),
-        },
-        { key: 'state', title: 'Status', sort: true, render: (c) => h('div', null, stateEl(c), h('div', { class: 'cell-sub' }, sinceText(c.status))) },
-        { key: 'stack', title: 'Stack', sort: true, render: (c) => (c.stack ? h('a', { href: stackHref(id, c.stack) }, c.stack) : faint()) },
-        { key: 'ports', title: 'Ports', sort: (c) => c.ports[0]?.public, render: (c) => (c.ports.length ? h('div', { class: 'dk-ports' }, c.ports.slice(0, 6).map((p) => portLink(entry, p)), c.ports.length > 6 ? faint(`+${c.ports.length - 6}`) : null) : faint()) },
-        { key: 'ip', title: 'IP-Adresse', className: 'col-lg', sort: (c) => c.networks.find(([, n]) => n.IPAddress)?.[1].IPAddress, render: (c) => h('div', { class: 'ip-list' }, c.networks.filter(([, n]) => n.IPAddress).map(([name, n]) => h('div', { title: name }, copyInline(n.IPAddress)))) },
-        { key: 'cpu', title: 'CPU', align: 'right', sort: (c) => usage[shortId(c.id)]?.share ?? -1, render: (c) => h('span', { title: 'Anteil an allen Kernen des Hosts' }, fmtPct(usage[shortId(c.id)]?.share, 1)) },
-        { key: 'memory', title: 'RAM', align: 'right', sort: (c) => usage[shortId(c.id)]?.memory ?? -1, render: (c) => fmtBytes(usage[shortId(c.id)]?.memory) },
-      ],
-      rowActions: (c) => [
-        modify() && outdated.has(c.id) ? btn('Aktualisieren', { size: 'sm', icon: 'download', title: 'Neues Image laden und Container damit ersetzen', onClick: () => updateContainers(id, c, load) }) : null,
-        !modify() ? null : isRunning(c) ? iconBtn('Stoppen', 'stop', () => act(id, c, 'stop', load)) : iconBtn('Starten', 'play', () => act(id, c, 'start', load)),
-        moreMenu(() => menu(c)),
-      ],
-    });
+  containers({ ctx, entry, id }) {
+    const create = () => containerDialog(entry, { done: () => list.load(id) });
+    const list = containerTable(ctx, [entry], { toolbar: modify() ? btn('Container erstellen', { kind: 'primary', size: 'sm', icon: 'plus', onClick: create }) : null });
     return {
-      el, every: 5000,
+      el: card({ body: list.el, flush: true }), every: 5000,
       async load() {
-        const rows = containerRows(await api.get('containers/json', { all: 1 }));
-        if (!ctx.alive) return;
-        list.setRows(rows);
-        if (rows.some((c) => !known.has(c.id))) findOutdated().catch(() => {}); // the button reports errors
-        known = new Set(rows.map((c) => c.id));
-        const running = rows.filter((c) => c.state === 'running');
-        const now = running.length ? await cloud.get(`${apiOf(id)}/stats`, { ids: running.map((c) => shortId(c.id)).join(',') }) : null;
-        if (!ctx.alive || !now) return;
-        usage = rates(last, now);
-        last = now;
-        list.rerender();
+        await list.load(id);
+        if (list.sources[0].error) throw list.sources[0].error;
       },
     };
   },
@@ -258,7 +195,7 @@ const VIEWS = {
   },
 
   /* ---------------------------------------------------------------- images */
-  images({ ctx, id, api, load }) {
+  images({ ctx, entry, id, api, load }) {
     let used = new Map();
     const tagDialog = (i) => formDialog({
       title: 'Weiteren Namen vergeben', icon: 'tag', done: 'Image benannt', fields: [{ name: 'name', label: 'Name mit Tag', required: true, placeholder: 'registry.example.com/web:1.2', pattern: /^[a-z0-9][\w./:-]*$/, patternMsg: 'Ungültiger Name' }],
@@ -282,7 +219,7 @@ const VIEWS = {
       ],
       rowActions: modify() ? (i) => [moreMenu([
         { label: 'Neueste Version laden', icon: 'download', disabled: !i.tags.length, onClick: () => runJob(id, cloud.post(`${apiOf(id)}/pull`, { image: i.tags[0] }), { done: 'Image ist aktuell', icon: 'download' }).then(load) },
-        { label: 'Container daraus erstellen', icon: 'plus', onClick: () => containerDialog(id, { image: i.tags[0] || i.Id, done: () => { location.hash = `#/docker/${id}/containers`; } }) },
+        { label: 'Container daraus erstellen', icon: 'plus', onClick: () => containerDialog(entry, { image: i.tags[0] || i.Id, done: () => { location.hash = `#/docker/${id}/containers`; } }) },
         { label: 'Weiteren Namen vergeben', icon: 'tag', onClick: () => tagDialog(i) }, 'sep',
         { label: 'Löschen', icon: 'trash', danger: true, onClick: () => drop([i]) },
       ])] : undefined,

@@ -10,9 +10,9 @@ export const isId = (name) => /^(sha256:)?[0-9a-f]{12,64}$/.test(name);
 export const isAnonymous = (volume) => ANONYMOUS.test(volume);
 export const imageName = (name) => (isId(name) ? shortId(name) : String(name).replace(/@sha256:.*$/, ''));
 
-/** Containers of `containers/json` in the form the pages use. */
-export const containerRows = (list) => list.filter((c) => !c.Labels?.[HELPER]).map((c) => ({
-  id: c.Id, name: (c.Names?.[0] || shortId(c.Id)).replace(/^\//, ''), image: c.Image, imageId: c.ImageID, state: c.State, status: c.Status || '', created: c.Created,
+/** Containers of `containers/json` in the form the pages use; `host` is the entry of their host. */
+export const containerRows = (list, host) => list.filter((c) => !c.Labels?.[HELPER]).map((c) => ({
+  host, id: c.Id, name: (c.Names?.[0] || shortId(c.Id)).replace(/^\//, ''), image: c.Image, imageId: c.ImageID, state: c.State, status: c.Status || '', created: c.Created,
   stack: c.Labels?.[PROJECT] || '', ports: portList(c.Ports), networks: Object.entries(c.NetworkSettings?.Networks || {}), mounts: c.Mounts || [],
 }));
 

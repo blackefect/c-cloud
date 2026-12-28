@@ -13,7 +13,8 @@ export default {
   routes: {
     '/docker/:id/stack/:name?': page('stack', 'stackPage'),
     '/docker/:id/container/:cid/:tab?': page('container', 'containerPage'),
-    '/docker/:id?/:tab?': page('page', 'dockerPage'),
+    '/docker/:id/:tab?': page('page', 'dockerPage'),
+    '/docker': page('containers', 'containersPage'),
   },
   hosts: async () => (await import('./connect.js')).docker,
 };
