@@ -149,7 +149,7 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
 
 | Plugin | Funktion |
 |---|---|
-| [Docker](#docker) | alle Container mehrerer Docker-Hosts in einer Liste, die Hosts wie in Portainer: Container, Compose-Stacks, Images, Volumes, Netzwerke, Konsole |
+| [Docker](#docker) | alle Stacks und Container mehrerer Docker-Hosts in einer Liste, die Hosts wie in Portainer: Container, Compose-Stacks, Images, Volumes, Netzwerke, Konsole |
 | [VMware](#vmware) | ESXi-Hosts und vCenter Server: VMs starten, stoppen und ändern, Snapshots, Hosts, Datastores |
 | [IP-Übersicht](#ip-übersicht) | alle Netze und IP-Adressen auf einen Blick, doppelt vergebene Adressen, nächste freie Adresse beim Erstellen |
 | [Designs](#designs) | fertige Designs für die Oberfläche und ein Editor für das eigene |
@@ -180,9 +180,11 @@ zu installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
 | **TLS** | Docker-Dienst mit `--tlsverify` auf einem TCP-Port (meist 2376); gebraucht werden `cert.pem` und `key.pem` eines Clients |
 | **Unverschlüsselt** | Docker-Dienst auf einem TCP-Port (meist 2375). Wer ihn erreicht, hat ohne Anmeldung volle Kontrolle über den Host – nur in einem abgeschotteten Netz |
 
-* **Docker** im Menü zeigt die Container aller Hosts in einer Liste, wie „Instanzen“ die VMs: mit Host,
-  Status, Stack, Ports, IP-Adresse und Auslastung, nach Host und Status gefiltert. Auswahl und „Alle
-  aktualisieren“ wirken über alle Hosts. Antwortet ein Host nicht, steht das über der Liste.
+* **Docker** im Menü zeigt die Stacks und Container aller Hosts in einer Liste, wie „Instanzen“ die VMs:
+  mit Art, Host, Status, Ports, IP-Adresse und Auslastung, nach Art, Status und Host gefiltert. Ein Stack
+  ist eine eigene Zeile mit blauem Symbol; der Pfeil davor klappt seine Container auf, sein Name öffnet
+  seine Seite. Die Suche findet auch Container in zugeklappten Stacks. Auswahl und „Alle aktualisieren“
+  wirken über alle Hosts. Antwortet ein Host nicht, steht das über der Liste.
 * Die **Docker-Hosts** selbst stehen unter „Hosts & Cluster“ und „Hosts“. Ihre Seite enthält Übersicht,
   Stacks, Images, Volumes und Netzwerke.
 * **Container** erstellen, starten, stoppen, bearbeiten und duplizieren; Protokoll live, Auslastung,
@@ -193,10 +195,15 @@ zu installieren; die Appliance spricht direkt mit seinem Docker-Dienst:
   aktualisiert die Auswahl oder „Alle aktualisieren“. Gesucht wird die neueste Fassung desselben Tags:
   Aus `nginx:1.27` wird nicht `nginx:1.28`, das Tag ändert „Bearbeiten“. Die Registries werden höchstens
   alle sechs Stunden gefragt, sofort mit „Auf Updates prüfen“. Alte Images entfernt „Images → Aufräumen“.
+* **Stack aktualisieren** bringt mit einem Klick alle Container eines Stacks auf den neuesten Stand. Erst
+  werden alle Images geladen; fehlt eines, bleibt der ganze Stack, wie er ist. Dann werden die Container in
+  der Reihenfolge ihrer Abhängigkeiten (`depends_on`) ersetzt. Das geht auch bei Stacks aus Portainer und
+  bei gestoppten Stacks, die dabei gestoppt bleiben. Selbst gebaute und auf einen Digest festgelegte
+  Images werden übersprungen. Änderungen an der Compose-Datei übernimmt erst „Stack bereitstellen“.
 * **Stacks**: Compose-Datei und `.env` im Browser bearbeiten und bereitstellen. Die Dateien liegen auf
   dem Docker-Host, für neue Stacks unter `/opt/stacks/<name>`. Stacks, die auf der Kommandozeile
   gestartet wurden, erscheinen ebenfalls und lassen sich in ihrem Ordner bearbeiten. Stacks aus Portainer
-  lassen sich starten, stoppen und entfernen; ihre Dateien verwaltet Portainer selbst.
+  lassen sich aktualisieren, starten, stoppen und entfernen; ihre Dateien verwaltet Portainer selbst.
 * **Images, Volumes, Netzwerke**: laden, anlegen, löschen, aufräumen. Anmeldungen für private
   Registries stehen auf der Seite „Übersicht“ des Hosts.
 * Lesen darf, wer `Sys.Audit` auf „Gesamt“ hat, aber ohne Werte von Umgebungsvariablen. Protokolle,

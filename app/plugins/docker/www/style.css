@@ -5,9 +5,17 @@
 .dk-ports { display: flex; flex-wrap: wrap; gap: 2px 10px; max-width: 220px; font-family: var(--mono); font-size: 12.5px; }
 .dk-name > div { min-width: 130px; }
 .dk-name .cell-sub { white-space: normal; overflow-wrap: anywhere; }
+.dk-update { margin-top: 5px; }
+.dk-arrow, .dk-arrow.btn { width: 20px; flex: none; margin: 0 -6px 0 -10px; padding: 0; }
+/* containers without a stack line up with the stacks, those of a stack stand further inside */
+.dk-tree .dk-row .dk-name { padding-left: 14px; }
+.dk-tree .dk-stack .dk-name { padding-left: 0; }
+.dk-tree .dk-child .dk-name { padding-left: 36px; }
+.dk-child:not(:hover, .selected) > td { background: var(--surface-2); }
 .dk-host { max-width: 150px; }
 .dk-tight .dk-host { max-width: 120px; }
-.dk-tight .dk-update { display: none; }
+.dk-tight .table :is(th, td) { padding-left: 8px; padding-right: 8px; }
+.dk-narrow .table .col-lg { display: none; }
 .dk-log { height: calc(100vh - 330px); min-height: 360px; }
 .dk-log mark { background: #f5c26b; color: #0b0f14; }
 .dk-log .time { color: #7f8b9b; user-select: none; }

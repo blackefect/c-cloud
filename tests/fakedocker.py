@@ -65,6 +65,7 @@ class FakeDocker(fakepve.FakePve):
     def __init__(self, tls=False):
         self.name, self.number, self.calls, self.auth = "docker", 0, [], None
         self.api, self.broken, self.crash = "1.60", None, None  # environment variable of containers that do not start; image whose containers end at once
+        self.once, self.health, self.gone = 0, "healthy", None  # exit code of containers that only prepare something; result of the first health check; image that cannot be pulled any more
         self.images = {"docker:cli": self.image(1), "nginx:alpine": self.image(2, Env=["PATH=/bin"], Cmd=["nginx"], Labels={"maintainer": "x"})}
         self.registry = {"nginx:alpine": 2, "redis:7": 3, "privat.example.com/web:1": 4}
         self.containers, self.files, self.volumes = {}, {}, set()
@@ -127,6 +128,10 @@ class FakeDocker(fakepve.FakePve):
         if c["Image"] == self.crash:
             c["State"].update(Running=False, Status="exited", ExitCode=3)
             c["log"].append((2, "Datenbank ist zu alt"))
+        if "ONCE=1" in c["Config"]["Env"]:  # only prepares something
+            c["State"].update(Running=False, Status="exited", ExitCode=self.once)
+        if "HEALTH=1" in c["Config"]["Env"]:
+            c["State"]["Health"], c["asks"] = {"Status": "starting"}, 0
         if c["Config"].get("Labels", {}).get("c-cloud.helper"):
             c["State"].update(Running=False, Status="exited", ExitCode=self.helper(c))
 
@@ -204,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
     def pull(self, fake, query, _b):
         image, fake.auth = query["fromImage"], self.headers.get("X-Registry-Auth")
         rows = [{"status": "Pulling", "id": "7"}, {"status": "Downloading", "id": "l1", "progressDetail": {"current": 5, "total": 10}}, {"status": "Pull complete", "id": "l1", "progressDetail": {}}]
-        if image in fake.registry:
+        if image in fake.registry and image != fake.gone:
             fake.images[image] = dict(fake.images.get(image) or fake.image(0), Id="sha256:%064x" % fake.registry[image])
         else:
             rows.append({"error": "pull access denied for " + image})
@@ -227,7 +232,11 @@ class Handler(BaseHTTPRequestHandler):
         return {"Id": fake.create(query.get("name", ""), body)}
 
     def inspect(self, fake, _q, _b, ref):
-        return {k: v for k, v in fake.find(ref).items() if k != "log"}
+        c = fake.find(ref)
+        if c["State"].get("Health"):  # the result takes a while
+            c["asks"] += 1
+            c["State"]["Health"] = {"Status": fake.health if c["asks"] > 5 else "starting"}
+        return {k: v for k, v in c.items() if k != "log"}
 
     def act(self, fake, query, _b, ref, action):
         c = fake.find(ref)

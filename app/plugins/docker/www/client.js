@@ -8,7 +8,8 @@ import { portUrl, stateOf } from './model.js';
 export const modify = () => can('appliance', 'Sys.Modify');
 export const apiOf = (id) => `/cloud/docker/${id}`;
 export const containerHref = (id, c, tab) => `#/docker/${id}/container/${enc(c.name)}${tab ? `/${tab}` : ''}`;
-export const stackHref = (id, name) => `#/docker/${id}/stack/${enc(name)}`;
+/** Page of a stack, without a name the one that creates a stack. */
+export const stackHref = (id, name) => `#/docker/${id}/stack${name ? `/${enc(name)}` : ''}`;
 
 /** The API of Docker; `path` like "containers/json". */
 export const engine = (id) => {
@@ -119,15 +120,24 @@ export const removeContainers = (list, reload) => confirmAction({
 /** Containers with a newer image: { outdated: [ids], failed: [images], names: { id: image } }. `fresh` asks the registries again. */
 export const findUpdates = (id, fresh) => cloud.get(`${apiOf(id)}/updates`, fresh ? { fresh: 1 } : undefined);
 
-/** Loads the newest images of containers and replaces the containers right away; those that are up to date stay as they are. */
-export async function updateContainers(containers, reload) {
+/**
+ * Loads the newest images of containers and replaces the containers right away; those that are up to date stay as they are.
+ * The appliance treats containers of the same stack as one: first all images, then one container after the other.
+ */
+export async function updateContainers(containers, reload, name) {
   const list = [containers].flat();
-  const name = list.length === 1 ? list[0].name : `${list.length} Container`;
+  const verb = name || list.length === 1 ? 'ist' : 'sind';
+  name ||= list.length === 1 ? list[0].name : `${list.length} Container`;
   const results = (await runJobs([...groupBy(list, (c) => c.host.id)].map(([id, rows]) => ({
     id, name: rows[0].host.name, start: cloud.post(`${apiOf(id)}/update`, { containers: rows.map((c) => c.id) }),
   })), { title: `${name} aktualisieren`, icon: 'download' })).filter(Boolean);
   const [updated, unchanged] = ['updated', 'unchanged'].map((key) => sumBy(results, (r) => r[key].length));
-  if (results.length) toastOk(list.length === 1 ? `${name} ${updated ? 'aktualisiert' : 'ist bereits aktuell'}` : [updated && `${updated} Container aktualisiert`, unchanged && `${unchanged} bereits aktuell`].filter(Boolean).join(', '));
+  const skipped = results.flatMap((r) => r.skipped);
+  if (results.length) {
+    const text = [`${updated} Container aktualisiert`, unchanged && `${unchanged} bereits aktuell`].filter(Boolean).join(', ');
+    toastOk(!updated ? `${name} ${verb} bereits aktuell` : list.length === 1 ? `${name} aktualisiert` : verb === 'ist' ? `${name}: ${text}` : text,
+      skipped.length ? `Übersprungen, weil es dafür keine neuere Version geben kann: ${skipped.join(', ')}` : undefined);
+  }
   await reload();
 }
 
@@ -137,7 +147,7 @@ const recreate = (c, reload) => formDialog({
   intro: 'Der Container wird durch einen neuen mit denselben Einstellungen, Volumes und Netzwerken ersetzt. Schlägt das fehl, läuft der alte weiter.',
   fields: [
     { name: 'pull', type: 'checkbox', label: 'Neueste Version des Images laden', help: 'Ist das Image schon aktuell, bleibt der Container, wie er ist.' },
-    c.stack ? { type: 'info', content: `Der Container gehört zum Stack „${c.stack}“. Alle seine Images aktualisiert „Stack bereitstellen“ mit der Option „Images neu laden“.` } : null,
+    c.stack ? { type: 'info', content: `Der Container gehört zum Stack „${c.stack}“. Alle seine Container zusammen bringt „Stack aktualisieren“ auf den neuesten Stand.` } : null,
   ],
 }).then(async (v) => {
   if (!v) return;
@@ -166,6 +176,42 @@ export function containerMenu(c, reload, gone = reload) {
   ];
 }
 
+/* ------------------------------------------------------------------------
+   Stacks: rows of treeRows() with `host` and `containers`
+   ------------------------------------------------------------------------ */
+/** Runs an action of the appliance for a stack; `done` is the message after success. */
+export const stackJob = (id, name, action, body, done) => runJob(id, cloud.post(`${apiOf(id)}/stacks/${enc(name)}/${action}`, body), { done, icon: 'layers' });
+
+export const actStack = async (s, action, reload) => { await stackJob(s.host.id, s.name, action, {}, `Stack ${s.name} ${ACTIONS[action][2]}`); await reload(); };
+
+/** Brings all containers of a stack to the newest version of their images. */
+export const updateStack = (s, reload) => updateContainers(s.containers, reload, `Stack ${s.name}`);
+
+function removeStack(s, gone) {
+  let answer = null;
+  return confirmAction({
+    title: `Stack ${s.name} löschen?`, message: 'Alle Container und Netzwerke des Stacks werden entfernt.', typeToConfirm: s.name,
+    checks: [
+      { name: 'volumes', label: 'Auch die Volumes löschen', help: 'Die Daten des Stacks gehen endgültig verloren.' },
+      s.dir === `/opt/stacks/${s.name}` ? { name: 'folder', label: `Auch den Ordner ${s.dir} auf dem Host löschen`, help: 'Mit Compose-Datei, .env und allem, was sonst darin liegt.' } : null,
+    ].filter(Boolean),
+  }, (a) => { answer = a; }).then(async (ok) => { if (ok && await stackJob(s.host.id, s.name, 'remove', answer, `Stack ${s.name} gelöscht`)) await gone(); });
+}
+
+/** Items of the menu of a stack; `gone()` is called after its removal, `open` leaves out the link to its page. */
+export function stackMenu(s, reload, gone = reload, { open } = {}) {
+  const item = (action, disabled) => ({ label: ACTIONS[action][0], icon: ACTIONS[action][1], disabled, onClick: () => actStack(s, action, reload) });
+  const running = s.containers.some(isRunning);
+  const page = open ? null : { label: 'Stack öffnen', icon: 'layers', onClick: () => { location.hash = stackHref(s.host.id, s.name); } };
+  if (!modify()) return [page];
+  return [
+    page, { label: 'Stack aktualisieren', icon: 'download', disabled: !s.containers.length, onClick: () => updateStack(s, reload) }, 'sep',
+    item('start', !s.containers.length || s.containers.every(isRunning)), item('stop', !running), item('restart', !running), 'sep',
+    { label: 'Stack löschen', icon: 'trash', danger: true, onClick: () => removeStack(s, gone) },
+  ];
+}
+
+export const stackIcon = () => h('span', { class: 'cell-icon vm' }, icon('layers', 16));
 export const containerIcon = () => h('span', { class: 'cell-icon' }, icon('container', 16));
 
 /** Published port as a link that opens it in the browser. */

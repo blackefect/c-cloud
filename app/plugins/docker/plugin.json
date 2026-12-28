@@ -1,9 +1,9 @@
 {
   "id": "docker",
   "name": "Docker",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "requires": "2.9.0",
   "icon": "container",
   "data": "docker",
-  "description": "Alle Container mehrerer Docker-Hosts in einer Liste und die Hosts selbst wie in Portainer verwalten: Container, Compose-Stacks, Images, Volumes und Netzwerke, mit Protokollen, Auslastung und Konsole im Browser. Verbindung per SSH oder TLS, ohne Agent auf dem Host."
+  "description": "Alle Stacks und Container mehrerer Docker-Hosts in einer Liste, mit einem Klick aktualisiert, und die Hosts selbst wie in Portainer verwalten: Container, Compose-Stacks, Images, Volumes und Netzwerke, mit Protokollen, Auslastung und Konsole im Browser. Verbindung per SSH oder TLS, ohne Agent auf dem Host."
 }

@@ -2,6 +2,8 @@
 
 const MIB = 1024 ** 2;
 export const PROJECT = 'com.docker.compose.project';
+const SERVICE = 'com.docker.compose.service';
+const DEPENDS = 'com.docker.compose.depends_on';
 const HELPER = 'c-cloud.helper';
 const ANONYMOUS = /^[0-9a-f]{64}$/;
 
@@ -13,8 +15,19 @@ export const imageName = (name) => (isId(name) ? shortId(name) : String(name).re
 /** Containers of `containers/json` in the form the pages use; `host` is the entry of their host. */
 export const containerRows = (list, host) => list.filter((c) => !c.Labels?.[HELPER]).map((c) => ({
   host, id: c.Id, name: (c.Names?.[0] || shortId(c.Id)).replace(/^\//, ''), image: c.Image, imageId: c.ImageID, state: c.State, status: c.Status || '', created: c.Created,
-  stack: c.Labels?.[PROJECT] || '', ports: portList(c.Ports), networks: Object.entries(c.NetworkSettings?.Networks || {}), mounts: c.Mounts || [],
+  stack: c.Labels?.[PROJECT] || '', service: c.Labels?.[SERVICE] || '', needs: (c.Labels?.[DEPENDS] || '').split(','), ports: portList(c.Ports), networks: Object.entries(c.NetworkSettings?.Networks || {}), mounts: c.Mounts || [],
 }));
+
+/** Rows of a host for the table: each stack, followed by its containers, and the containers without one. A container has its stack in `parent`. */
+export function treeRows(containers, stacks, host) {
+  const rows = [...containers].sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true }));
+  const tree = stacks.flatMap((s) => {
+    const stack = { ...s, host, isStack: true, id: `stack ${s.name}`, containers: rows.filter((c) => c.stack === s.name) };
+    stack.containers.forEach((c) => { c.parent = stack; });
+    return [stack, ...stack.containers];
+  });
+  return [...tree, ...rows.filter((c) => !c.parent)];
+}
 
 const UNITS = { second: 's', minute: 'Min', hour: 'Std', day: 'T', week: 'Wo', month: 'Mon', year: 'J' };
 
@@ -31,6 +44,18 @@ export function stateOf(state, status = '') {
   const code = Number(/Exited \((\d+)\)/.exec(status)?.[1]);
   if (state === 'exited' && code && ![130, 137, 143].includes(code)) return [`Beendet mit Code ${code}`, 'err'];
   return { paused: ['Pausiert', 'warn'], restarting: ['Startet neu', 'warn'], removing: ['Wird entfernt', 'warn'], dead: ['Defekt', 'err'], created: ['Erstellt', ''] }[state] || ['Gestoppt', ''];
+}
+
+/** Ran only to prepare something for others of its stack, and has done so. */
+const isDone = (c) => /^Exited \(0\)/.test(c.status) && c.parent.containers.some((x) => x.needs.some((need) => need.startsWith(`${c.service}:service_completed_successfully`)));
+
+/** [label, kind] of the state of a stack: how many of its containers are running. */
+export function stackState({ containers }) {
+  if (!containers.length) return ['Nicht gestartet', ''];
+  const running = containers.filter((c) => c.state === 'running').length;
+  const all = containers.length - (running ? containers.filter(isDone).length : 0);
+  const bad = containers.some((c) => stateOf(c.state, c.status)[1] === 'err');
+  return [`${running} von ${all} aktiv`, bad ? 'err' : running === all ? 'ok' : running ? 'warn' : ''];
 }
 
 /** Published ports once each, although Docker lists them for IPv4 and IPv6. */

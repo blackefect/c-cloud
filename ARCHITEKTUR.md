@@ -193,14 +193,22 @@ API-Version ausgehandelt, höchstens die, für die das Plugin geschrieben ist.
 * Die Oberfläche erreicht über `/cloud/docker/<id>/api/…` nur eine feste Liste von API-Aufrufen. Anlegen und
   Neuerstellen von Containern, Stacks und Images laufen als Aufträge im Backend (`/jobs/<id>`).
 * Die Seite „Docker“ (`containers.js`) fragt jeden Host im Browser für sich ab. Ein Host, der nicht antwortet,
-  hält die anderen nicht auf. Dieselbe Tabelle zeigt der Reiter „Container“ eines Hosts. Betrifft eine
-  Aktualisierung mehrere Hosts, läuft je Host ein Auftrag, alle in einem Fenster.
+  hält die anderen nicht auf. Dieselbe Tabelle zeigen die Reiter „Container“ und „Stacks“ eines Hosts und die
+  Seite eines Stacks. Betrifft eine Aktualisierung mehrere Hosts, läuft je Host ein Auftrag, alle in einem
+  Fenster. Ein Stack und seine Container sind gewöhnliche Zeilen (`treeRows` in `model.js`): Die Container
+  sortieren mit den Werten ihres Stacks und bleiben so in jeder Reihenfolge unter ihm.
 * „Neu erstellen“ benennt den alten Container um, startet den neuen und löscht den alten erst danach;
   bei einem Fehler wird zurückgetauscht. „Aktualisieren“ geht denselben Weg, nachdem das Image geladen ist,
   und beobachtet den neuen Container noch fünf Sekunden. Container, die sein Netzwerk mitbenutzen
   (`network_mode: service:…`), werden mit ersetzt, weil sie die Kennung des alten enthalten. Bei Containern
   eines Stacks wird die Kennung des Images im Label von Compose nachgeführt, sonst würde das nächste
   `docker compose up` sie erneut ersetzen.
+* `POST …/update` behandelt Container mit demselben `com.docker.compose.project` als Einheit: Erst alle Images
+  laden, dann in der Reihenfolge von `com.docker.compose.depends_on` ersetzen. Wie bei `docker compose up`
+  wartet ein laufender Container vorher auf `service_healthy` und lässt Vorbereitungen
+  (`service_completed_successfully`) mit der neuen Version laufen; scheitert das, bleibt er unverändert.
+  Compose selbst kommt dabei nicht zum Einsatz, denn es bräuchte die Dateien und Variablen, mit denen der
+  Stack gestartet wurde, und würde inzwischen geänderte Dateien mit übernehmen.
 * `GET …/updates` vergleicht die Digests der Images auf dem Host mit denen der Registries. Deren Antworten
   werden sechs Stunden behalten, weil zum Beispiel Docker Hub die Zahl der Anfragen begrenzt. Images ohne
   Digest (auf dem Host gebaut) und auf einen Digest festgelegte bleiben außen vor.

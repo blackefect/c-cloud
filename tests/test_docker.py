@@ -133,11 +133,11 @@ def run(check, admin, tenant):
     check("docker update found", found == {"outdated": [vpn["Id"]], "failed": [], "names": {}} and questions() > before)
     done = job(admin("POST", base + "/update", {"containers": ["vpn"]}))
     newer = dock.find("vpn")
-    check("docker update", done["result"] == {"updated": ["vpn"], "unchanged": []} and newer["Id"] != vpn["Id"] and newer["Image"].endswith("d") and newer["State"]["Running"]
+    check("docker update", done["result"] == {"updated": ["vpn"], "unchanged": [], "skipped": []} and newer["Id"] != vpn["Id"] and newer["Image"].endswith("d") and newer["State"]["Running"]
           and newer["Config"]["Labels"]["com.docker.compose.image"] == newer["Image"] and admin("GET", base + "/updates")[1]["outdated"] == [])
     follower = dock.find("gast")
     check("docker update keeps shared networks", follower["Id"] != guest["Id"] and follower["HostConfig"]["NetworkMode"] == "container:" + newer["Id"] and follower["State"]["Running"])
-    check("docker update without a newer image", job(admin("POST", base + "/update", {"containers": ["vpn"]}))["result"] == {"updated": [], "unchanged": ["vpn"]} and dock.find("vpn")["Id"] == newer["Id"])
+    check("docker update without a newer image", job(admin("POST", base + "/update", {"containers": ["vpn"]}))["result"] == {"updated": [], "unchanged": ["vpn"], "skipped": []} and dock.find("vpn")["Id"] == newer["Id"])
 
     # a new version that ends right after its start must not replace the old one
     dock.registry["redis:7"], dock.crash = 14, "sha256:%064x" % 14
@@ -168,6 +168,39 @@ def run(check, admin, tenant):
           and dock.find("gast")["HostConfig"]["NetworkMode"] == "container:" + dock.find("vpn")["Id"] and len(dock.containers) == 6)
     for name in ("vpn", "lokal", "gast", "fest", "fremd"):
         del dock.containers[dock.find(name)["Id"]]
+
+    # a stack is updated as a whole: all images first, then in the order of the dependencies
+    dock.registry.update({"db:1": 71, "app:1": 72})
+    dock.images.update({"db:1": dock.image(71), "app:1": dock.image(72)})
+    for service, image, env, needs in (("web", "app:1", [], "app:service_started:false"), ("app", "app:1", [], "init:service_completed_successfully:false,db:service_healthy:false"),
+                                       ("init", "app:1", ["ONCE=1"], "db:service_healthy:false"), ("db", "db:1", ["HEALTH=1"], ""), ("bau", "eigen:1", [], "")):
+        job(admin("POST", base + "/containers", {"container": {"name": "s-" + service, "Image": image, "Env": env, "Labels": {
+            fakedocker.PROJECT: "s", "com.docker.compose.service": service, "com.docker.compose.depends_on": needs}, "HostConfig": {}}}))
+
+    def update():
+        return job(admin("POST", base + "/update", {"containers": [c["id"] for c in next(s for s in admin("GET", base + "/stacks")[1] if s["name"] == "s")["containers"]]}))
+
+    def state(*names):
+        return [int(dock.find("s-" + n)["Image"][-4:], 16) for n in names or ("db", "init", "app", "web")]
+    check("docker stack is up to date", update()["result"] == {"updated": [], "unchanged": ["s-db", "s-init", "s-app", "s-web"], "skipped": ["s-bau"]})
+    dock.registry["app:1"], dock.gone = 82, "db:1"
+    done = update()
+    check("docker stack stays as it is if an image is missing", done["state"] == "error" and done["error"].startswith("s-db: ") and done["error"].endswith("am Stack s wurde nichts geändert") and state() == [71, 72, 72, 72])
+    dock.registry["db:1"], dock.gone, start = 81, None, len(dock.calls)
+    done = update()
+    steps = [c[2]["fromImage"] if c[1] == "/images/create" else c[2]["name"] for c in dock.calls[start:] if c[0] == "POST" and c[1] in ("/images/create", "/containers/create")]
+    check("docker stack updated", done["result"] == {"updated": ["s-db", "s-init", "s-app", "s-web"], "unchanged": [], "skipped": ["s-bau"]} and state() == [81, 82, 82, 82]
+          and steps == ["db:1", "app:1", "s-db", "s-init", "s-app", "s-web"] and done["log"].index("s-app: warten auf s-init") > done["log"].index("s-init: warten auf s-db") > 0 and dock.find("s-init")["State"]["Status"] == "exited" and dock.find("s-app")["State"]["Running"])
+    # what others depend on fails: they stay as they are
+    dock.registry["app:1"], dock.once = 83, 4
+    done = update()
+    check("docker stack whose preparation fails", done["state"] == "error" and "s-app: s-init ist fehlgeschlagen (Code 4)" in done["error"] and "3 von 4" in done["error"] and state() == [81, 83, 82, 83] and dock.find("s-app")["State"]["Running"])
+    dock.registry.update({"db:1": 91, "app:1": 84})
+    dock.once, dock.health = 0, "unhealthy"
+    done = update()
+    check("docker stack with an unhealthy container", "s-app: s-db ist nicht gesund" in done["error"] and state("db", "app") == [91, 82] and dock.find("s-app")["State"]["Running"])
+    for name in ("web", "app", "init", "db", "bau"):
+        del dock.containers[dock.find("s-" + name)["Id"]]
 
     new["log"] = [(1, "2026-01-01T00:00:01Z eins"), (2, "2026-01-01T00:00:02Z zwei ä")]
     check("docker logs", admin("GET", base + "/logs/web?tail=5&since=17.000000001")[1]["text"].splitlines()[1].endswith("zwei ä") and new["asked"]["since"] == "17.000000001" and new["asked"]["tail"] == "5")

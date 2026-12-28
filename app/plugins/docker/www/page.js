@@ -1,7 +1,7 @@
 // Docker: page of a host with overview, containers, stacks, images, volumes and networks
 
 import {
-  h, mount, btn, iconBtn, moreMenu, refreshBtn, card, cell2, faint, badge, statusEl, createTable, formDialog, confirmAction, errorBox, stat, meter, tabsNav,
+  h, mount, btn, iconBtn, moreMenu, refreshBtn, card, cell2, faint, badge, createTable, formDialog, confirmAction, errorBox, stat, meter, tabsNav,
   kv, icon, copyInline, toastOk,
 } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
@@ -11,7 +11,6 @@ import { apiOf, containerHref, engine, markInventory, modify, runJob, stackHref,
 import { docker } from './connect.js';
 import { containerDialog } from './container.js';
 import { containerTable } from './containers.js';
-import { stackMenu } from './stack.js';
 import { containerRows, isAnonymous, rates, shortId, sinceText } from './model.js';
 
 const TABS = [['overview', 'Übersicht'], ['containers', 'Container'], ['stacks', 'Stacks'], ['images', 'Images'], ['volumes', 'Volumes'], ['networks', 'Netzwerke']];
@@ -41,6 +40,13 @@ const table = (opts) => {
   const list = createTable({ search: true, defaultSort: { key: 'name', dir: 'asc' }, ...opts });
   return { list, el: card({ body: list.el, flush: true }) };
 };
+const tree = (list, id) => ({
+  el: card({ body: list.el, flush: true }), every: 5000,
+  async load() {
+    await list.load(id);
+    if (list.sources[0].error) throw list.sources[0].error;
+  },
+});
 const mono = (text) => h('span', { class: 'mono small' }, text);
 
 /** Containers that use an image, a volume or a network, as links. */
@@ -164,35 +170,13 @@ const VIEWS = {
     };
   },
 
-  /* ---------------------------------------------------------------- containers */
+  /* ---------------------------------------------------------------- containers and stacks */
   containers({ ctx, entry, id }) {
     const create = () => containerDialog(entry, { done: () => list.load(id) });
     const list = containerTable(ctx, [entry], { toolbar: modify() ? btn('Container erstellen', { kind: 'primary', size: 'sm', icon: 'plus', onClick: create }) : null });
-    return {
-      el: card({ body: list.el, flush: true }), every: 5000,
-      async load() {
-        await list.load(id);
-        if (list.sources[0].error) throw list.sources[0].error;
-      },
-    };
+    return tree(list, id);
   },
-
-  /* ---------------------------------------------------------------- stacks */
-  stacks({ ctx, id, load }) {
-    const running = (s) => s.containers.filter((c) => c.state === 'running').length;
-    const { list, el } = table({
-      rowKey: (s) => s.name, searchPlaceholder: 'Stack, Dienst, Image …', searchExtra: (s) => s.containers.map((c) => `${c.name} ${c.image}`).join(' '), onRowClick: (s) => { location.hash = stackHref(id, s.name); },
-      empty: 'Auf diesem Host gibt es noch keine Stacks. Ein Stack fasst mehrere Container in einer Compose-Datei zusammen.',
-      toolbar: modify() ? btn('Stack erstellen', { kind: 'primary', size: 'sm', icon: 'plus', href: `#/docker/${id}/stack` }) : null,
-      columns: [
-        { key: 'name', title: 'Stack', sort: true, render: (s) => h('div', { class: 'cell-flex' }, h('span', { class: 'cell-icon' }, icon('layers', 16)), cell2(s.name, s.dir ? mono(s.dir) : null, stackHref(id, s.name))) },
-        { key: 'state', title: 'Status', sort: (s) => running(s) / (s.containers.length || 1), render: (s) => (!s.containers.length ? statusEl('Nicht gestartet', '') : statusEl(`${running(s)} von ${s.containers.length} aktiv`, running(s) === s.containers.length ? 'ok' : running(s) ? 'warn' : '')) },
-        { key: 'containers', title: 'Dienste', render: (s) => h('div', { class: 'dk-chips' }, s.containers.map((c) => h('a', { href: containerHref(id, c), title: c.image }, c.service || c.name))) },
-      ],
-      rowActions: modify() ? (s) => [btn('Öffnen', { size: 'sm', href: stackHref(id, s.name) }), moreMenu(() => stackMenu(id, s, load))] : undefined,
-    });
-    return { el, async load() { const rows = await cloud.get(`${apiOf(id)}/stacks`); if (ctx.alive) list.setRows(rows); } };
-  },
+  stacks: ({ ctx, entry, id }) => tree(containerTable(ctx, [entry], { kind: 'stacks', toolbar: modify() ? btn('Stack erstellen', { kind: 'primary', size: 'sm', icon: 'plus', href: stackHref(id) }) : null }), id),
 
   /* ---------------------------------------------------------------- images */
   images({ ctx, entry, id, api, load }) {

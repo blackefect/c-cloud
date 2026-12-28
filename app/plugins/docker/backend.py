@@ -44,10 +44,13 @@ MAX_FILE = 512 << 10
 API = (1, 51)  # newest version of the API this plugin was written for
 PORTS = {"ssh": 22, "tls": 2376, "tcp": 2375}
 SETTLE = 5  # seconds a container has to keep running after its image was renewed
+PATIENCE = 900  # seconds others of its stack may take to get ready before a container is replaced
 KEPT = 6 * 3600  # seconds the answer of a registry about its newest image is kept
 IDLE = 25  # seconds a connection is kept for the next request
 PROJECT = "com.docker.compose.project"
 COMPOSE_IMAGE = "com.docker.compose.image"
+SERVICE = "com.docker.compose.service"
+DEPENDS = "com.docker.compose.depends_on"
 SHELL = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash; else exec /bin/sh; fi"]
 
 ONE = "/cloud/docker/([0-9a-f]+)"
@@ -996,7 +999,7 @@ class Plugin(Registry):
         return {"outdated": outdated, "failed": [n for n in asked if not newest[n]], "names": names}
 
     def _renew(self, job, host, old, loaded):
-        """Loads the newest version of the image of a container; False if the container already uses it."""
+        """Loads the newest version of the image of a container."""
         image = old["Config"]["Image"]
         if self.fixed(image):
             raise ApiError(409, "Das Image ist auf eine bestimmte Version festgelegt (%s). Eine andere wählst du mit „Bearbeiten“." % image)
@@ -1013,38 +1016,113 @@ class Plugin(Registry):
                     raise
                 job.say("%s – verwendet wird die neuere Version, die schon auf dem Host liegt" % exc.message)
             loaded.add(image)
-        return self._image(host, image)["Id"] != old["Image"]
+
+    @staticmethod
+    def _needs(container):
+        """{service: condition} a container of a stack waits for before it starts; docker compose keeps that in a label."""
+        text = (container["Config"].get("Labels") or {}).get(DEPENDS) or ""
+        return dict(row.split(":")[:2] for row in text.split(",") if ":" in row)
+
+    def _ordered(self, containers):
+        """Containers of a stack, each after those it depends on."""
+        todo, out = list(containers), []
+        while todo:
+            waiting = {(c["Config"].get("Labels") or {}).get(SERVICE) for c in todo}
+            free = [c for c in todo if not waiting.intersection(self._needs(c))] or todo
+            out += free
+            todo = [c for c in todo if c not in free]
+        return out
+
+    def _await(self, job, host, old):
+        """Waits like `docker compose up` for the containers this one depends on: until they are healthy or, for those that
+        only prepare something, until they have done so. Raises if that fails; the container then stays as it is."""
+        for service, condition in self._needs(old).items():
+            if condition not in ("service_healthy", "service_completed_successfully"):
+                continue
+            labels = ["%s=%s" % (PROJECT, old["Config"]["Labels"].get(PROJECT)), "%s=%s" % (SERVICE, service)]
+            for c in host.call("GET", "/containers/json?all=1&filters=" + q(json.dumps({"label": labels}))):
+                name, end, told, started = c["Names"][0].lstrip("/"), time.monotonic() + PATIENCE, False, False
+                while True:
+                    found = host.call("GET", "/containers/%s/json" % c["Id"])
+                    state = found["State"]
+                    if condition == "service_healthy":
+                        health = (state.get("Health") or {}).get("Status") if state["Running"] else None
+                        if health == "unhealthy":
+                            raise PveError(409, "%s ist nicht gesund" % name)
+                        if health != "starting":
+                            break
+                    elif not state["Running"]:
+                        if state["Status"] != "created" and not state["ExitCode"]:
+                            break
+                        if started:
+                            job.log += plain_log(host.call("GET", "/containers/%s/logs?stdout=1&stderr=1&tail=50" % c["Id"], raw=True)).splitlines()
+                            raise PveError(409, "%s ist fehlgeschlagen (Code %s)" % (name, state["ExitCode"]))
+                        self._await(job, host, found)
+                        host.call("POST", "/containers/%s/start" % c["Id"])
+                        started = True
+                    if time.monotonic() > end:
+                        raise PveError(409, "%s ist nach %d Minuten noch nicht bereit" % (name, PATIENCE // 60))
+                    if not told:
+                        job.say("%s: warten auf %s" % (old["Name"].lstrip("/"), name))
+                        told = True
+                    time.sleep(min(0.7, SETTLE))
 
     def update(self, req, user, m, body, _q):
-        """Brings containers to the newest version of their images; nothing happens to those that already have it."""
+        """Brings containers to the newest version of their images; nothing happens to those that already have it. Containers
+        of the same stack belong together: none is replaced before all their images are loaded, and each follows those it
+        depends on. Of several containers those that cannot have a newer version are skipped."""
         host, wanted = self.host(m, req, user, write=True), body.get("containers")
         if not isinstance(wanted, list) or not 0 < len(wanted) <= 500 or not all(re.fullmatch(CID, str(c)) for c in wanted):
             raise ApiError(400, "Ungültige Angaben zum Container")
 
         def work(job):
-            done, failed, moved, loaded, first = {"updated": [], "unchanged": []}, [], {}, set(), {}
+            done, failed, lost, moved, loaded, groups = {"updated": [], "unchanged": [], "skipped": []}, [], 0, {}, set(), {}
             for ref in wanted:
                 try:
-                    first[ref] = host.call("GET", "/containers/%s/json" % ref)
+                    found = host.call("GET", "/containers/%s/json" % ref)
+                    groups.setdefault((found["Config"].get("Labels") or {}).get(PROJECT) or found["Id"], {})[found["Id"]] = found
                 except PveError as exc:
                     failed.append("%s: %s" % (ref, exc.message))
-            for before in first.values():
-                name, cid = before["Name"].lstrip("/"), before["Id"]
+                    lost += 1
+            for stack, group in groups.items():
+                rows = []
                 try:
-                    self.spare_own(host, cid)
-                    while cid in moved:  # it uses the network of a container that was replaced
-                        cid = moved[cid]
-                    old = host.call("GET", "/containers/%s/json" % cid)
-                    newer = self._renew(job, host, old, loaded) if old["Image"] == before["Image"] else False
-                    if newer:
-                        moved.update(self._replace(job, host, cid))
-                    else:
-                        job.say("%s: Das Image ist aktuell" % name)
-                    done["updated" if newer or old["Image"] != before["Image"] else "unchanged"].append(name)
+                    for old in self._ordered(group.values()):
+                        name = old["Name"].lstrip("/")
+                        try:
+                            self.spare_own(host, old["Id"])
+                            self._renew(job, host, old, loaded)
+                            rows.append(old)
+                        except ApiError as exc:
+                            if len(wanted) == 1:
+                                raise
+                            job.say("%s: übersprungen – %s" % (name, exc.message))
+                            done["skipped"].append(name)
                 except (ApiError, PveError) as exc:
-                    failed.append("%s: %s" % (name, exc.message))
+                    failed.append("%s: %s" % (name, exc.message) if len(group) == 1 else "%s: %s – am Stack %s wurde nichts geändert" % (name, exc.message.rstrip("."), stack))
+                    lost += len(group)
+                    continue
+                for before in rows:
+                    name, cid = before["Name"].lstrip("/"), before["Id"]
+                    try:
+                        while cid in moved:  # it uses the network of a container that was replaced
+                            cid = moved[cid]
+                        old = host.call("GET", "/containers/%s/json" % cid)
+                        if self._image(host, old["Config"]["Image"])["Id"] != old["Image"]:
+                            if old["State"]["Running"]:
+                                self._await(job, host, old)
+                            moved.update(self._replace(job, host, cid))
+                        elif old["Image"] == before["Image"]:
+                            job.say("%s: Das Image ist aktuell" % name)
+                            done["unchanged"].append(name)
+                            continue
+                        done["updated"].append(name)
+                    except (ApiError, PveError) as exc:
+                        failed.append("%s: %s" % (name, exc.message))
+                        lost += 1
             if failed:
-                raise PveError(409, failed[0] if len(wanted) == 1 else "%d von %d Containern sind aktuell. %s" % (len(wanted) - len(failed), len(wanted), " · ".join(failed)))
+                good = len(done["updated"]) + len(done["unchanged"])
+                raise PveError(409, failed[0] if len(failed) == 1 and not good else "%d von %d Containern sind aktuell. %s" % (good, good + lost, " · ".join(failed)))
             return done
         self.log(m, "update containers " + ", ".join(wanted), user)
         return self.start("Container aktualisieren", work)
@@ -1113,7 +1191,7 @@ class Plugin(Registry):
             files = [f for f in labels.get(PROJECT + ".config_files", "").split(",") if f.startswith("/")]
             folder = labels.get(PROJECT + ".working_dir", "")
             stack = out.setdefault(labels[PROJECT], {"name": labels[PROJECT], "dir": folder if folder.startswith("/") else "", "files": files, "containers": [], "own": False})
-            stack["containers"].append({"id": c["Id"], "name": c["Names"][0].lstrip("/") if c.get("Names") else c["Id"][:12], "service": labels.get("com.docker.compose.service", ""), "state": c["State"], "status": c["Status"], "image": c["Image"]})
+            stack["containers"].append({"id": c["Id"], "name": c["Names"][0].lstrip("/") if c.get("Names") else c["Id"][:12], "service": labels.get(SERVICE, ""), "state": c["State"], "status": c["Status"], "image": c["Image"]})
         return out
 
     def stacks(self, req, user, m, _body, _q):

@@ -1,33 +1,11 @@
 // Docker: Compose stacks – files on the host, deployment, containers
 
-import { h, mount, btn, menuButton, card, cell2, statusEl, createTable, createForm, confirmAction, alertBox, errorBox, segmented, pageHeader, toastOk } from '/assets/js/ui.js';
+import { h, mount, btn, menuButton, card, badge, statusEl, createForm, alertBox, errorBox, segmented, pageHeader, toastOk } from '/assets/js/ui.js';
 import { cloud } from '/assets/js/api.js';
 import { enc } from '/assets/js/util.js';
-import { apiOf, containerHref, containerIcon, findEntry, isRunning, markInventory, modify, runJob, stackHref, stateEl } from './client.js';
-import { imageName, sinceText } from './model.js';
-
-const run = (id, name, action, body, done) => runJob(id, cloud.post(`${apiOf(id)}/stacks/${enc(name)}/${action}`, body), { done, icon: 'layers' });
-
-/** Items of the menu of a stack; `gone()` is called after its removal. */
-export function stackMenu(id, s, reload, gone = reload) {
-  const item = (action, label, icon, done, disabled) => ({ label, icon, disabled, onClick: () => run(id, s.name, action, {}, `Stack ${s.name} ${done}`).then(reload) });
-  const running = s.containers.some(isRunning);
-  return [
-    item('start', 'Starten', 'play', 'gestartet', !s.containers.length || s.containers.every(isRunning)), item('stop', 'Stoppen', 'stop', 'gestoppt', !running), item('restart', 'Neu starten', 'restart', 'neu gestartet', !running), 'sep',
-    { label: 'Löschen', icon: 'trash', danger: true, onClick: () => remove(id, s, gone) },
-  ];
-}
-
-const remove = (id, s, gone) => {
-  let answer = null;
-  return confirmAction({
-    title: `Stack ${s.name} löschen?`, message: 'Alle Container und Netzwerke des Stacks werden entfernt.', typeToConfirm: s.name,
-    checks: [
-      { name: 'volumes', label: 'Auch die Volumes löschen', help: 'Die Daten des Stacks gehen endgültig verloren.' },
-      s.dir === `/opt/stacks/${s.name}` ? { name: 'folder', label: `Auch den Ordner ${s.dir} auf dem Host löschen`, help: 'Mit Compose-Datei, .env und allem, was sonst darin liegt.' } : null,
-    ].filter(Boolean),
-  }, (a) => { answer = a; }).then(async (ok) => { if (ok && await run(id, s.name, 'remove', answer, `Stack ${s.name} gelöscht`)) await gone(); });
-};
+import { actStack, apiOf, findEntry, isRunning, modify, stackHref, stackJob, stackMenu, updateStack } from './client.js';
+import { containerTable } from './containers.js';
+import { stackState } from './model.js';
 
 /** Text field for a file: the tab key indents, Ctrl+S deploys. */
 function editor(text, { env, label, save, readOnly }) {
@@ -51,50 +29,45 @@ const TEMPLATE = `services:
 `;
 
 export async function stackPage(ctx) {
-  markInventory();
   const { id } = ctx.params;
   const { entry } = await findEntry(ctx);
   if (!ctx.alive) return;
-  if (!entry || !modify()) { ctx.openPage(entry ? `/docker/${id}/stacks` : '/docker'); return; }
   const name = ctx.params.name && decodeURIComponent(ctx.params.name);
-  const crumbs = [['Hosts & Cluster', '#/connections'], [entry.name, `#/docker/${id}/stacks`], [name || 'Neuer Stack']];
+  if (!entry || (!name && !modify())) { ctx.openPage('/docker'); return; }
+  const crumbs = [['Docker', '#/docker'], [name || 'Neuer Stack']];
   ctx.setTitle(name || 'Neuer Stack');
-  if (!name) { newStack(ctx, id, crumbs); return; }
+  if (!name) { newStack(ctx, entry, crumbs); return; }
 
-  const [head, body, containers, problem] = [h('div'), h('div', { class: 'mt-16' }), h('div'), h('div')];
-  const list = createTable({
-    footer: false, empty: 'Der Stack ist nicht gestartet.', defaultSort: { key: 'service', dir: 'asc' },
-    columns: [
-      { key: 'service', title: 'Dienst', sort: true, render: (c) => h('div', { class: 'cell-flex' }, containerIcon(), cell2(c.service || c.name, c.name, containerHref(id, c))) },
-      { key: 'state', title: 'Status', render: (c) => h('div', null, stateEl(c), h('div', { class: 'cell-sub' }, sinceText(c.status))) }, { key: 'image', title: 'Image', render: (c) => imageName(c.image) },
-      { key: 'x', className: 'col-actions', render: (c) => h('div', { class: 'row-actions' }, btn('Protokoll', { size: 'sm', href: containerHref(id, c, 'logs') }), btn('Konsole', { size: 'sm', href: containerHref(id, c, 'console') })) },
-    ],
-  });
-  const show = (s) => {
-    const running = s.containers.filter((c) => c.state === 'running').length;
-    list.setRows(s.containers);
+  const [head, problem, containers, body] = [h('div'), h('div'), h('div'), h('div')];
+  const subtitle = (s) => ['Stack', h('span', { class: 'sep' }), h('a', { href: `#/docker/${id}` }, `Host ${entry.name}`), s?.dir ? [h('span', { class: 'sep' }), h('span', { class: 'mono small' }, s.dir)] : null];
+  let started = false;
+  const list = containerTable(ctx, [entry], { stack: name, onLoad([{ rows, outdated, error }]) {
+    const s = rows.find((r) => r.isStack && r.name === name);
+    mount(problem, error ? errorBox(error, reload) : s ? null : alertBox('warning', 'Auf diesem Host gibt es keinen Stack mit diesem Namen mehr.', null, [btn('Zur Liste', { size: 'sm', href: '#/docker' })]));
+    problem.classList.toggle('mb-16', !!error || !s);
+    containers.classList.toggle('hidden', !s);
+    body.classList.toggle('hidden', !s);
+    const update = s?.containers.some((c) => outdated.has(c.id));
+    const running = s?.containers.some(isRunning);
     mount(head, pageHeader({
-      title: s.name, icon: 'layers', crumbs, subtitle: s.dir ? h('span', { class: 'mono small' }, s.dir) : null,
-      status: s.containers.length ? statusEl(`${running} von ${s.containers.length} aktiv`, running === s.containers.length ? 'ok' : running ? 'warn' : '') : statusEl('Nicht gestartet', ''),
-      actions: menuButton('Aktionen', stackMenu(id, s, refresh, () => { if (ctx.alive) ctx.openPage(`/docker/${id}/stacks`); })),
+      title: name, icon: 'layers', crumbs, subtitle: subtitle(s), status: s ? [statusEl(...stackState(s)), update ? badge('Update verfügbar', 'info') : null] : null,
+      actions: !s || error || !modify() ? null : [
+        s.containers.length ? btn('Stack aktualisieren', { kind: update ? 'primary' : '', icon: 'download', title: 'Neueste Images aller Container laden und die Container damit ersetzen', onClick: () => updateStack(s, reload) }) : null,
+        !s.containers.length ? null : running ? btn('Stoppen', { icon: 'stop', onClick: () => actStack(s, 'stop', reload) }) : btn('Starten', { icon: 'play', onClick: () => actStack(s, 'start', reload) }),
+        menuButton('Aktionen', () => stackMenu(s, reload, () => { if (ctx.alive) ctx.openPage('/docker'); }, { open: true })),
+      ],
     }));
-  };
-  const refresh = async () => {
-    const s = (await cloud.get(`${apiOf(id)}/stacks`)).find((x) => x.name === name);
-    if (ctx.alive && s) show(s);
-  };
-  const load = async () => {
+    if (s && !started && modify()) { started = true; loadFiles(); }
+  } });
+  const reload = () => list.load(id);
+  async function loadFiles() {
     try {
       const s = await cloud.get(`${apiOf(id)}/stacks/${enc(name)}`);
-      if (!ctx.alive) return;
-      mount(problem);
-      show(s);
-      mount(containers, card({ title: 'Container', body: list.el, flush: true }));
-      mount(body, s.error ? alertBox('info', `${s.error}. Container starten, stoppen und löschen ist trotzdem möglich.`, 'Die Compose-Datei lässt sich hier nicht bearbeiten') : files(s));
+      if (ctx.alive) mount(body, s.error ? alertBox('info', `${s.error}. Aktualisieren, starten, stoppen und löschen ist trotzdem möglich.`, 'Die Compose-Datei lässt sich hier nicht bearbeiten') : files(s));
     } catch (e) {
-      if (ctx.alive) mount(problem, pageHeader({ title: name, crumbs }), errorBox(e, load));
+      if (ctx.alive) mount(body, errorBox(e, loadFiles));
     }
-  };
+  }
 
   function files(s) {
     const edited = s.contents.map((f) => ({ ...f, now: f.text }));
@@ -113,15 +86,15 @@ export async function stackPage(ctx) {
       { name: 'build', type: 'checkbox', label: 'Images bauen', help: 'Für Dienste mit „build“ in der Compose-Datei.' },
     ]);
     const deploy = btn('Stack bereitstellen', { kind: 'primary', icon: 'play', onClick: async () => {
-      const result = await run(id, s.name, 'deploy', { files: edited.map((f) => ({ path: f.path, text: f.now, rev: f.rev })), ...options.getValues() }, `Stack ${s.name} bereitgestellt`);
+      const result = await stackJob(id, s.name, 'deploy', { files: edited.map((f) => ({ path: f.path, text: f.now, rev: f.rev })), ...options.getValues() }, `Stack ${s.name} bereitgestellt`);
       if (!ctx.alive) return;
-      if (result) await load();
+      if (result) await Promise.all([loadFiles(), reload()]);
       else {
         // the files may have been saved although the start failed
         const current = await cloud.get(`${apiOf(id)}/stacks/${enc(s.name)}`);
         for (const f of edited) { const c = current.contents.find((x) => x.path === f.path); if (c && c.text === f.now) Object.assign(f, c); }
         mark();
-        await refresh();
+        await reload();
       }
     } });
     ctx.onCleanup(() => { if (changed()) sessionStorage.setItem(draftKey(id, s.name), JSON.stringify(edited.map((f) => [f.path, f.now, f.rev]))); });
@@ -134,17 +107,18 @@ export async function stackPage(ctx) {
     mark();
     return card({
       title: 'Dateien', actions: segmented(names, names[0][0], open, { size: 'sm' }), body: h('div', { class: 'flex-col gap-12' }, box, options.el),
-      footer: h('div', { class: 'flex', style: { width: '100%', justifyContent: 'flex-end' } }, state, btn('Verwerfen', { onClick: () => { edited.forEach((f) => { f.now = f.text; }); load(); } }), deploy),
+      footer: h('div', { class: 'flex', style: { width: '100%', justifyContent: 'flex-end' } }, state, btn('Verwerfen', { onClick: () => { edited.forEach((f) => { f.now = f.text; }); return loadFiles(); } }), deploy),
     });
   }
-  mount(ctx.el, problem, head, containers, body);
-  await load();
-  ctx.poll(refresh, 6000);
+  mount(containers, card({ title: 'Container', body: list.el, flush: true }));
+  mount(ctx.el, head, problem, h('div', { class: 'flex-col gap-16' }, containers, body));
+  ctx.poll(reload, 5000);
 }
 
 const draftKey = (id, name) => `docker-draft-${id}-${name}`;
 
-function newStack(ctx, id, crumbs) {
+function newStack(ctx, entry, crumbs) {
+  const { id } = entry;
   let folder = '';
   const compose = editor(TEMPLATE, { label: 'compose.yaml', save: () => deploy.click() });
   const env = editor('', { env: true, label: '.env', save: () => deploy.click() });
@@ -160,16 +134,16 @@ function newStack(ctx, id, crumbs) {
     const path = dir.replace(/\/+$/, '');
     try {
       const files = [{ path: `${path}/compose.yaml`, text: compose.value, rev: '' }, ...(env.value.trim() ? [{ path: `${path}/.env`, text: env.value, rev: '' }] : [])];
-      const result = await run(id, name, 'deploy', { new: true, dir: path, files }, `Stack ${name} bereitgestellt`);
+      const result = await stackJob(id, name, 'deploy', { new: true, dir: path, files }, `Stack ${name} bereitgestellt`);
       if (!ctx.alive) return;
       if (result) { ctx.openPage(`/docker/${id}/stack/${enc(name)}`); return; }
       const saved = await cloud.get(`${apiOf(id)}/stacks/${enc(name)}`).catch(() => null);
       if (ctx.alive && saved?.contents.length) mount(problem, alertBox('warning', 'Der Stack wurde gespeichert, ließ sich aber nicht starten.', null, [btn('Stack öffnen', { size: 'sm', href: stackHref(id, name) })]));
     } catch (e) { form.setErrors(e.errors); mount(problem, errorBox(e)); }
   } });
-  mount(ctx.el, pageHeader({ title: 'Stack erstellen', icon: 'layers', crumbs }), h('div', { class: 'flex-col gap-16' }, problem, card({
+  mount(ctx.el, pageHeader({ title: 'Stack erstellen', icon: 'layers', crumbs, subtitle: h('a', { href: `#/docker/${id}` }, `Host ${entry.name}`) }), h('div', { class: 'flex-col gap-16' }, problem, card({
     body: h('div', { class: 'flex-col gap-16 dk-editor' }, form.el, h('div', null, h('div', { class: 'field-label' }, 'compose.yaml'), compose),
       h('div', null, h('div', { class: 'field-label' }, '.env ', h('span', { class: 'opt' }, '(optional)')), env)),
-    footer: [btn('Abbrechen', { href: `#/docker/${id}/stacks` }), deploy],
+    footer: [btn('Abbrechen', { href: '#/docker' }), deploy],
   })));
 }

@@ -101,8 +101,8 @@ export async function containerPage(ctx) {
     shown = c.id;
     ctx.setTitle(c.name);
     mount(head, pageHeader({
-      title: c.name, icon: 'container', status: outdated.has(c.id) ? [stateEl(c), badge('Update verfügbar', 'info')] : stateEl(c), crumbs: crumbs(c.name),
-      subtitle: [imageName(c.image), h('span', { class: 'sep' }), h('a', { href: `#/docker/${id}` }, `Host ${entry.name}`), c.stack ? [h('span', { class: 'sep' }), 'Stack ', h('a', { href: stackHref(id, c.stack) }, c.stack)] : null],
+      title: c.name, icon: 'container', status: outdated.has(c.id) ? [stateEl(c), badge('Update verfügbar', 'info')] : stateEl(c), crumbs: crumbs(c.name, c.stack),
+      subtitle: ['Container', h('span', { class: 'sep' }), imageName(c.image), h('span', { class: 'sep' }), h('a', { href: `#/docker/${id}` }, `Host ${entry.name}`), c.stack ? [h('span', { class: 'sep' }), 'Stack ', h('a', { href: stackHref(id, c.stack) }, c.stack)] : null],
       actions: modify() ? [
         outdated.has(c.id) ? btn('Aktualisieren', { kind: isRunning(c) ? 'primary' : '', icon: 'download', title: 'Neues Image laden und Container damit ersetzen', onClick: () => updateContainers(c, () => reload()) }) : null,
         isRunning(c) ? btn('Stoppen', { icon: 'stop', onClick: () => act(c, 'stop', load) }) : btn('Starten', { kind: 'primary', icon: 'play', onClick: () => act(c, 'start', load) }),
@@ -118,7 +118,7 @@ export async function containerPage(ctx) {
     }
     await view.update?.(c);
   }
-  const crumbs = (last) => [['Docker', '#/docker'], [last]];
+  const crumbs = (last, stack) => [['Docker', '#/docker'], ...(stack ? [[stack, stackHref(id, stack)]] : []), [last]];
   mount(ctx.el, head, problem, body);
   ctx.poll(load, 5000);
   findUpdates(id).then((found) => { outdated = new Set(found.outdated); if (ctx.alive && outdated.has(shown)) load(); }, () => {});
