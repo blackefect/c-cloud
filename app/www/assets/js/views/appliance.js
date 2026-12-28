@@ -5,6 +5,7 @@ import { h, mount, btn, card, pageHeader, toastOk, alertBox, kv, loading, errorB
 import { cloud, can } from '../api.js';
 import { download, fmtUptime, fmtDate } from '../util.js';
 import { certName } from './common.js';
+import { updateCard } from './updates.js';
 
 const RUNTIME = { docker: 'Docker-Container', host: 'direkt auf dem Host (Entwicklung)' };
 
@@ -56,8 +57,8 @@ export default async function appliancePage(ctx) {
   mount(ctx.el, pageHeader({ title: 'Appliance', icon: 'settings', subtitle: 'Zustand, Einstellungen und Sicherung der PVE Cloud Appliance' }), body);
   const modify = can('appliance', 'Sys.Modify');
   const load = async () => {
-    let info;
-    try { info = await cloud.get('/cloud/appliance'); } catch (e) { mount(body, errorBox(e, load)); return; }
+    let info; let updates;
+    try { [info, updates] = await Promise.all([cloud.get('/cloud/appliance'), cloud.get('/cloud/updates')]); } catch (e) { mount(body, errorBox(e, load)); return; }
     if (!ctx.alive) return;
     const cert = info.certificate || {};
     const setup = info.setup || {};
@@ -72,6 +73,7 @@ export default async function appliancePage(ctx) {
             ['Ersteinrichtung', setup.completed ? `${fmtDate(setup.completed)}${setup.by ? ` durch ${setup.by}` : ''}` : 'nicht abgeschlossen'],
           ]),
         }),
+        updateCard(updates, modify, load),
         card({
           title: 'Konfigurationssicherung',
           subtitle: 'Alles, was die Appliance weiß, liegt im Daten-Volume des Containers',
@@ -88,6 +90,7 @@ export default async function appliancePage(ctx) {
           title: 'Übersicht',
           body: kv([
             ['Version', info.version],
+            updates.image && updates.image !== info.version ? ['Container-Image', updates.image] : null,
             ['Betrieb', RUNTIME[info.runtime] || info.runtime],
             ['Container', info.hostname],
             ['Laufzeit', fmtUptime(info.uptime)],

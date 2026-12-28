@@ -714,6 +714,10 @@ class Plugin(Registry):
             self.jobs[job.id] = job
         return job.public()
 
+    def busy(self):
+        running = next((j for j in list(self.jobs.values()) if j.state == "running"), None)
+        return running and "Docker: „%s“ läuft noch – bitte erst abwarten" % running.title
+
     def job(self, req, user, m, _body, _q):
         req.need(user, "Sys.Modify")
         job = self.jobs.get(m.group(2))

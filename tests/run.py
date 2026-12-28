@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -15,6 +16,7 @@ import tenancy as T  # noqa: E402
 import appliance as A  # noqa: E402
 import integration  # noqa: E402
 import test_plugins  # noqa: E402
+import test_updates  # noqa: E402
 from common import ApiError  # noqa: E402
 
 FAILED = []
@@ -239,8 +241,14 @@ with tempfile.TemporaryDirectory() as td:
 # ---- plugin store
 test_plugins.store(check)
 
+# ---- updates; the processes of the container run next to the other tests
+test_updates.choice(check)
+container = threading.Thread(target=test_updates.container, args=(check,))
+container.start()
+
 # ---- the whole appliance against simulated hosts
 integration.run(check)
+container.join()
 
 shutil.rmtree(tempfile.tempdir, ignore_errors=True)
 print("%d test(s) failed" % len(FAILED) if FAILED else "all appliance tests passed")

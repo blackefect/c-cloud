@@ -14,6 +14,8 @@ services:
     environment:
       PVE_CLOUD_PUBLIC_PORT: ${PVE_CLOUD_PUBLIC_PORT:-443}
       TZ: ${TZ:-Europe/Berlin}
+      # setzt deploy.sh: danach läuft die Version des Images, nicht eine früher über die Oberfläche installierte
+      PVE_CLOUD_DEPLOYED: ${PVE_CLOUD_DEPLOYED:-}
     volumes:
       - data:/data
     read_only: true

@@ -167,7 +167,7 @@ passt. Installierte Pakete aus dem Katalog liegen in `/data/plugins`.
 | Route | |
 |---|---|
 | `GET /cloud/plugins` | was die Oberfläche beim Start laden muss; mit `?all=1` der ganze Store |
-| `POST /cloud/plugins` | Online-Katalog laden |
+| `POST /cloud/plugins` | Online-Katalog laden (dieselbe Suche wie `POST /cloud/updates/check`) |
 | `POST /cloud/plugins/<id>` | installieren oder aktualisieren |
 | `DELETE /cloud/plugins/<id>[?data=1]` | entfernen, auf Wunsch samt gespeicherter Daten |
 
@@ -177,6 +177,8 @@ passt. Installierte Pakete aus dem Katalog liegen in `/data/plugins`.
   Version nicht laden, bleibt die mitgelieferte in Betrieb.
 * Beim ersten Start mit Plugin-Store (`plugins.json` fehlt) wird installiert, wofür schon Daten
   vorliegen. Das gilt auch nach der Wiederherstellung einer älteren Sicherung.
+* `busy()` eines Plugins nennt laufende Arbeit, die eine Aktualisierung nicht unterbrechen darf (z. B. ein
+  Container, den das Docker-Plugin gerade neu erstellt).
 
 ### Docker
 
@@ -292,6 +294,46 @@ Schlüssel wird nie an den Browser gegeben.
    `/data/settings.json` als abgeschlossen. Danach erscheint der Assistent nie wieder – auch nicht
    nach Neustarts oder Updates, solange das Volume erhalten bleibt.
 
+## Aktualisierung
+
+Das Archiv des Online-Katalogs ist das ganze Repository und enthält damit auch die aktuelle Version der
+Appliance. Das Image ist schreibgeschützt und der Container hat keinen Zugriff auf Docker; neue
+Versionen liegen deshalb im Volume:
+
+```
+launcher.py (aus dem Image) ──▶ /app/server.py                      Version des Images
+                            └─▶ /data/software/<version>/server.py  über die Oberfläche installiert
+```
+
+1. **Suchen** (`updates.py`): Archiv laden (TLS geprüft, Obergrenzen wie beim Katalog), Katalog
+   erneuern. Ist `VERSION` in `server.py` höher als die laufende, werden die Dateien unter `app/` nach
+   `/data/software/<version>/` ausgepackt. Am laufenden Programm ändert sich nichts.
+2. **Probestart**: `server.py --check` der neuen Version lädt eine Kopie der Konfiguration samt Plugins. Bei
+   einem Fehler bleibt alles, wie es war.
+3. **Umschalten**: `state.json` nennt die neue Version, der Prozess ersetzt sich durch `launcher.py`, und
+   der startet sie. Docker sieht keinen Neustart.
+4. **Rückfall**: `launcher.py` zählt die Startversuche, der Server setzt den Zähler zurück, sobald er
+   Verbindungen annimmt. Nach zwei vergeblichen Versuchen läuft wieder die vorherige Version, sonst die
+   des Images. Eine Version, die beim Start hängt, beendet nach zwei Minuten ein Alarm (`SIGALRM`
+   überdauert `exec`); den Neustart übernimmt die Restart-Policy des Containers.
+
+* Die Version des Images läuft, wenn sie gleich alt oder neuer ist oder wenn `deploy.sh` den Container neu
+  erstellt hat (`PVE_CLOUD_DEPLOYED` ändert sich). Aufgehoben werden nur die laufende, die vorherige und
+  die angebotene Version.
+* Braucht eine Version mehr als das vorhandene Image (Pakete, Python-Version), werden `IMAGE` in
+  `server.py` und `PVE_CLOUD_IMAGE` im `Dockerfile` erhöht. Ältere Images bieten sie dann nicht zur
+  Installation an, sondern nennen den Befehl für den Docker-Host. `launcher.py` kommt immer aus dem Image:
+  Ändert sich das Format von `state.json`, muss `IMAGE` ebenfalls steigen.
+* Vertrauen: Wie bei `deploy.sh` gilt, was im Zweig `main` steht; abgesichert ist der Abruf durch TLS. Wer
+  installieren darf (`Sys.Modify` auf `/`), bestimmt damit den Code der Appliance.
+
+| Route | |
+|---|---|
+| `GET /cloud/updates` | installierte und angebotene Versionen, letzter Fehlschlag |
+| `POST /cloud/updates/check` | suchen |
+| `POST /cloud/updates/software`, `…/back` | angebotene bzw. vorherige Version starten |
+| `POST /cloud/updates/plugins` | alle installierten Plugins aktualisieren |
+
 ## Betrieb und Sicherung
 
 * Image: `python:3.13-alpine` + openssl + tini, Prozess als UID 10001, schreibgeschütztes
@@ -322,6 +364,7 @@ Schlüssel wird nie an den Browser gegeben.
   session.key          Schlüssel für Sitzungen (0600), instance.key: Kennung der Appliance
   tenants.json, ssh-keys.json, instance-folders.json
   plugins.json         installierte Plugins; plugins/, plugin-catalog/: Pakete aus dem Online-Katalog
+  software/            über die Oberfläche installierte Versionen, state.json: welche läuft
   tls/cert.pem, key.pem  Zertifikat (über die Oberfläche änderbar)
   config.json          optionale Einstellungen für Fortgeschrittene (Größen, Anmeldelimits, Plugin-Katalog …)
 ```
@@ -337,6 +380,7 @@ Schlüssel wird nie an den Browser gegeben.
 │   ├── networks.py              benannte Netze, gerade vergebene Adressen
 │   ├── appliance.py, common.py  Einstellungen, Zertifikat, Sicherung; gemeinsame Hilfen
 │   ├── pluginstore.py           Plugin-Store: Pakete, Online-Katalog, Installation
+│   ├── updates.py, launcher.py  Aktualisierung über die Oberfläche; Einstiegspunkt des Containers
 │   ├── registry.py, firewalls.py  gemeinsame Teile für Plugins mit Geräten bzw. Firewalls
 │   ├── plugins/                 mitgelieferte Plugins: designs, docker, netmap, opnsense, pbs, pfsense, vmware
 │   └── www/                     Oberfläche: ES-Module ohne Build-Schritt
@@ -346,7 +390,8 @@ Schlüssel wird nie an den Browser gegeben.
 ├── deploy.sh                    Image bauen und Container starten/aktualisieren (Docker-Host)
 ├── deploy/create-docker-host.sh Docker-Host als LXC auf einem Proxmox-VE-Host anlegen
 ├── deploy/register-host.sh      Einmal-Token zum Hinzufügen eines Hosts ohne Passwort
-└── tests/                       python3 -I tests/run.py: Unit-Tests (run.py, test_plugins.py) und Integrationstests
+└── tests/                       python3 -I tests/run.py: Unit-Tests (run.py, test_plugins.py), Aktualisierung
+                                 mit echten Prozessen (test_updates.py) und Integrationstests
                                  (integration.py und die übrigen test_*.py) der laufenden Appliance gegen
                                  simulierte Gegenstellen (fake*.py): Proxmox VE und Backup Server, pfSense,
                                  OPNsense, VMware, Docker

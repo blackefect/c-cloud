@@ -72,12 +72,30 @@ Danach erscheint der Assistent nicht mehr; alle Einstellungen lassen sich unter 
 
 ## Aktualisieren
 
+Oberfläche → **Verwaltung → Appliance → Aktualisierung**: „Nach Updates suchen“ lädt den aktuellen Stand
+aus dem GitHub-Repository dieses Projekts (Zweig `main`), „Jetzt aktualisieren“ installiert ihn. Die
+Appliance und ihre Plugins werden zusammen aktualisiert; gibt es nur neue Plugins, läuft die Appliance
+dabei weiter.
+
+* Es ändert sich nichts von selbst. Gesucht und installiert wird nur auf Knopfdruck, und nur mit
+  `Sys.Modify` auf „Gesamt“.
+* Die neue Version startet zuerst zur Probe mit einer Kopie der Daten. Danach startet die Appliance neu,
+  das dauert wenige Sekunden. Instanzen laufen weiter; Uploads und offene Konsolen werden unterbrochen.
+* Startet die neue Version trotzdem nicht, läuft automatisch wieder die bisherige. Mit „Zurück zu …“
+  kommen Sie auch später zur vorherigen Version.
+* Ohne Internetzugang oder mit `{"plugin_catalog": ""}` in `/data/config.json` bleibt der Weg über
+  `deploy.sh`.
+
+Auf dem Docker-Host geht es weiterhin so. Dabei wird das Image neu gebaut und der Container neu erstellt;
+Volume, Benutzer, Hosts und Einstellungen bleiben erhalten:
+
 ```sh
 cd c-cloud && git pull && ./deploy.sh --update
 ```
 
-Das Image wird neu gebaut und der Container neu erstellt; Volume, Benutzer, Hosts und Einstellungen
-bleiben erhalten, die Ersteinrichtung läuft nicht erneut.
+Nötig ist das nur in zwei Fällen: einmal, um von einer Version vor 2.10.0 zu kommen, und wenn eine neue
+Version ein neues Container-Image braucht. Dann steht der Befehl in der Oberfläche. Nach `deploy.sh`
+läuft immer die Version des Images, auch wenn vorher eine andere über die Oberfläche installiert war.
 
 ## Weitere Hosts und Cluster
 
@@ -141,9 +159,11 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
 
 * Alle sind Teil der Appliance und brauchen **keinen Internetzugang**. „Nach Updates suchen“
   lädt zusätzlich den Online-Katalog aus dem GitHub-Repository dieses Projekts (Zweig `main`).
-  Installierte Plugins ändern sich dabei nicht, sondern erst mit **Auf … aktualisieren**.
+  Installierte Plugins ändern sich dabei nicht, sondern erst mit **Auf … aktualisieren** oder
+  **Alle aktualisieren**. Dieselbe Suche findet auch neue Versionen der [Appliance](#aktualisieren).
 * Plugins sind Programmcode mit den Rechten der Appliance. Installieren darf nur, wer `Sys.Modify`
-  auf „Gesamt“ hat. Online-Katalog abschalten: `{"plugin_catalog": ""}` in `/data/config.json`.
+  auf „Gesamt“ hat. Online-Katalog und
+  Aktualisierung über die Oberfläche abschalten: `{"plugin_catalog": ""}` in `/data/config.json`.
 * Beim Entfernen bleiben gespeicherte Zugangsdaten und Zuordnungen erhalten, außer man wählt ihr
   Löschen mit aus. Nach einer erneuten Installation ist dann alles wieder da.
 * War vor der Aktualisierung auf 2.5.0 schon ein Backup Server eingetragen, ist dessen Plugin
@@ -329,7 +349,7 @@ ihre eigene Oberfläche (Port 8006) erreichbar.
 
 | | |
 | --- | --- |
-| Container | `pve-cloud`, Image `pve-cloud-appliance:<version>` (Alpine, Python 3.13, ~50 MB) |
+| Container | `pve-cloud`, Image `pve-cloud-appliance:<version>` (Alpine, Python 3.13, ~50 MB); nach einer Aktualisierung über die Oberfläche ist die laufende Version neuer als das Image |
 | Daten | Volume `pve-cloud-data` → `/data` |
 | Ports | 443 → 8443 (HTTPS), 80 → 8080 (Weiterleitung) |
 | Protokoll | `docker logs pve-cloud` |

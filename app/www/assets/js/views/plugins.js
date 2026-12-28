@@ -4,6 +4,7 @@ import { h, mount, btn, card, pageHeader, badge, confirmAction, alertBox, errorB
 import { cloud, can } from '../api.js';
 import { extensions } from '../plugins.js';
 import { fmtDate } from '../util.js';
+import { updatePlugins } from './updates.js';
 
 const url = (p) => `/cloud/plugins/${p.id}`;
 
@@ -52,14 +53,18 @@ export default async function pluginsPage(ctx) {
   const body = h('div', { class: 'flex-col gap-16' }, loading());
   const show = (store) => {
     const { plugins, checked } = store;
-    refresh.classList.toggle('hidden', !store.online || !modify);
+    const updates = plugins.filter((p) => p.installed && p.update).length;
+    mount(actions,
+      modify && updates ? btn(`Alle aktualisieren (${updates})`, { kind: 'primary', icon: 'download', onClick: () => updatePlugins() }) : null,
+      modify && store.online ? btn('Nach Updates suchen', { icon: 'refresh', onClick: async () => show(await cloud.post('/cloud/plugins')) }) : null);
     mount(body,
+      store.offer ? alertBox('info', h('span', null, `Version ${store.offer} der Appliance ist verfügbar und bringt die neuesten Plugins mit. `, h('a', { href: '#/appliance' }, 'Zur Aktualisierung'))) : null,
       h('div', { class: 'grid grid-3' }, plugins.map((p) => pluginCard(p, modify))),
       h('div', { class: 'small muted' }, 'Mitgelieferte Plugins lassen sich ohne Internetzugang installieren. ',
-        store.online ? `„Nach Updates suchen“ lädt den Online-Katalog von GitHub${checked ? `, zuletzt am ${fmtDate(checked, true)}` : ''}. Installierte Plugins ändern sich erst mit „Aktualisieren“.` : null));
+        store.online ? `„Nach Updates suchen“ lädt den Stand von GitHub, für Plugins und Appliance${checked ? `, zuletzt am ${fmtDate(checked, true)}` : ''}. Installierte Plugins ändern sich erst mit „Aktualisieren“.` : null));
   };
-  const refresh = btn('Nach Updates suchen', { icon: 'refresh', className: 'hidden', onClick: async () => show(await cloud.post('/cloud/plugins')) });
-  mount(ctx.el, pageHeader({ title: 'Plugins', icon: 'package', subtitle: 'Funktionen, die sich bei Bedarf nachladen lassen', actions: [refresh] }), body);
+  const actions = h('div', { class: 'flex flex-wrap' });
+  mount(ctx.el, pageHeader({ title: 'Plugins', icon: 'package', subtitle: 'Funktionen, die sich bei Bedarf nachladen lassen', actions }), body);
   const load = async () => {
     try { show(await cloud.get('/cloud/plugins', { all: 1 })); } catch (e) { mount(body, errorBox(e, load)); }
   };

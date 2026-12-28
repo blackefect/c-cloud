@@ -6,7 +6,8 @@ A package is a folder <id>/ with
                   user interface loads the plugin for users without rights for the inventory, too
     backend.py    class Plugin(app) with `routes`: (method, path pattern, name of a method);
                   the methods are called like the handlers of server.py: (req, user, m, body, query);
-                  public(), if there is one, adds to the configuration every visitor receives
+                  public(), if there is one, adds to the configuration every visitor receives;
+                  busy(), if there is one, says why the plugin must not be interrupted by an update now
     www/          files served at /plugins/<id>/; main.js describes pages and menu entries
 
 Packages come with the appliance (app/plugins) or from the online catalogue: the same folder of the
@@ -29,20 +30,16 @@ import threading
 import urllib.error
 import urllib.request
 
-from common import ApiError, JsonFile, now, write_file
+from common import ApiError, JsonFile, now, version_key, write_file
 
 log = logging.getLogger("pve-cloud")
 
 ID = r"[a-z][a-z0-9-]{1,31}"
 VERSION_RE = re.compile(r"\d{1,4}(\.\d{1,4}){1,3}")
-MEMBER_RE = re.compile(r"[^/]+/app/plugins/(%s)/(plugin\.json|backend\.py|www/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)" % ID)
+MEMBER_RE = re.compile(r"[^/]+/app/plugins/(%s/(?:plugin\.json|backend\.py|www/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+))" % ID)
 MAX_DOWNLOAD = 16 << 20
 MAX_UNPACKED = 64 << 20
 MAX_FILE = 1 << 20
-
-
-def version_key(text):
-    return tuple(int(n) for n in str(text).split("."))
 
 
 def read_manifest(folder):
@@ -87,8 +84,8 @@ def download(url, limit=MAX_DOWNLOAD):
     return data
 
 
-def unpack(blob, target):
-    """Writes the plugin packages of a repository archive (tar.gz) below `target`; nothing else is unpacked."""
+def unpack(blob, target, wanted=MEMBER_RE):
+    """Writes the wanted files of a repository archive (tar.gz) below `target`: by default the plugin packages, nothing else."""
     total = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(blob), mode="r|gz") as tar:
@@ -96,12 +93,12 @@ def unpack(blob, target):
                 total += member.size
                 if total > MAX_UNPACKED:
                     raise ValueError("archive too large")
-                m = MEMBER_RE.fullmatch(member.name)
+                m = wanted.fullmatch(member.name)
                 if not m or not member.isreg():
                     continue
                 if member.size > MAX_FILE:
                     raise ValueError("%s too large" % member.name)
-                write_file(os.path.join(target, m.group(1), *m.group(2).split("/")), tar.extractfile(member).read(), 0o600)
+                write_file(os.path.join(target, *m.group(1).split("/")), tar.extractfile(member).read(), 0o600)
     except (tarfile.TarError, EOFError, OSError, ValueError) as exc:
         raise ApiError(502, "Der Online-Katalog ist beschädigt (%s)" % exc) from exc
 
@@ -132,11 +129,10 @@ class PluginStore:
         self.file.save({"installed": installed, "checked": None})
 
     # ------------------------------------------------------------ packages
-    def _fits(self, manifest):
-        return version_key(manifest["requires"]) <= version_key(self.version)
-
-    def _newest(self, pid, *sources):
-        fitting = [s[pid] for s in sources if pid in s and self._fits(s[pid])]
+    def _newest(self, pid, *sources, version=None):
+        """The newest package that fits the appliance (or another version of it)."""
+        limit = version_key(version or self.version)
+        fitting = [s[pid] for s in sources if pid in s and version_key(s[pid]["requires"]) <= limit]
         return max(fitting, key=lambda m: version_key(m["version"]), default=None)  # equal versions: the first source
 
     def _start(self, pid):
@@ -179,6 +175,35 @@ class PluginStore:
                     online=pid not in self.bundled, entries=len(data.get(info.get("data")) or {})))
             return {"plugins": rows, "checked": state["checked"], "online": bool(self.url)}
 
+    def updates(self, version=None):
+        """Installed plugins and the version each of them can have now or with another version of the appliance."""
+        with self.lock:
+            catalog, rows = packages(self.catalog), []
+            for pid in sorted(self.file.load()["installed"]):
+                running = self.active.get(pid, {}).get("manifest")
+                offer = self._newest(pid, self.bundled, catalog, version=version)
+                newer = offer and (not running or version_key(offer["version"]) > version_key(running["version"]))
+                rows.append({"id": pid, "name": (running or offer or {}).get("name") or pid, "version": running and running["version"], "update": offer["version"] if newer else None})
+            return rows
+
+    def update_all(self, actor):
+        """Updates every installed plugin; messages of those that keep their version."""
+        failed = {}
+        for row in self.updates():
+            if row["update"]:
+                try:
+                    self.install(row["id"], actor)
+                except ApiError as exc:
+                    failed[row["name"]] = exc.message
+        return failed
+
+    def need_idle(self, *pids):
+        """Plugins (default: all) must not be replaced or stopped in the middle of their work."""
+        for pid, entry in list(self.active.items()):
+            text = (not pids or pid in pids) and hasattr(entry["plugin"], "busy") and entry["plugin"].busy()
+            if text:
+                raise ApiError(409, text)
+
     def installed(self, audit=True):
         """What the user interface has to load; without `audit` only plugins that are made for everyone."""
         return [{"id": pid, "version": entry["manifest"]["version"]} for pid, entry in sorted(self.active.items()) if audit or entry["manifest"]["everyone"]]
@@ -199,7 +224,7 @@ class PluginStore:
         return os.path.join(entry["manifest"]["folder"], "www") if entry else None
 
     def refresh(self):
-        """Reads the online catalogue. Installed plugins only change with install()."""
+        """Reads the online catalogue and returns the archive. Installed plugins only change with install()."""
         if not self.url:
             raise ApiError(409, "Der Online-Katalog ist in der Konfiguration abgeschaltet")
         blob = download(self.url)
@@ -216,6 +241,7 @@ class PluginStore:
                 shutil.rmtree(fresh, ignore_errors=True)
             with self.file.lock:
                 self.file.save(dict(self.file.load(), checked=now()))
+        return blob
 
     def install(self, pid, actor):
         """Installs a plugin or updates it to the newest known version."""
@@ -223,6 +249,7 @@ class PluginStore:
             offer = self._newest(pid, self.bundled, packages(self.catalog))
             if not offer:
                 raise ApiError(404, "Dieses Plugin gibt es nicht oder es braucht eine neuere Version der Appliance")
+            self.need_idle(pid)
             target = os.path.join(self.dir, pid)
             loaded = offer is not self.bundled.get(pid)
             if loaded:

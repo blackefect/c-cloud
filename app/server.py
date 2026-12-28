@@ -38,7 +38,8 @@ import urllib.parse
 from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.9.0"
+VERSION = "2.10.0"
+IMAGE = 1  # with PVE_CLOUD_IMAGE in the Dockerfile: raise both if this version needs a new image (packages, Python)
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
@@ -50,6 +51,7 @@ import pluginstore  # noqa: E402
 import pve  # noqa: E402
 import sso as sso_mod  # noqa: E402
 import tenancy  # noqa: E402
+import updates as updates_mod  # noqa: E402
 from common import ApiError, JsonFile, latin1, now, q, read_secret_file, truthy, write_file  # noqa: E402
 from pve import PveError  # noqa: E402
 
@@ -73,7 +75,7 @@ DEFAULT_CONFIG = {
     "public_port": 443,
     "webroot": os.path.join(APP_DIR, "www"),
     "plugin_dir": os.path.join(APP_DIR, "plugins"),
-    "plugin_catalog": "https://codeload.github.com/blackefect/c-cloud/tar.gz/refs/heads/main",  # "": no online catalogue
+    "plugin_catalog": "https://codeload.github.com/blackefect/c-cloud/tar.gz/refs/heads/main",  # also the source of updates.py; "": no online catalogue
     "state_dir": os.environ.get("STATE_DIRECTORY", "/var/lib/pve-cloud"),
     "setup_code_file": "",
     "brand": "PVE Cloud",
@@ -1417,12 +1419,12 @@ class Handler(BaseHTTPRequestHandler):
         if qs_get(query, "all") != "1":
             return self.plugins.installed(self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify"))
         self.need(user, "Sys.Audit", "Sys.Modify")
-        return self.plugins.list()
+        return dict(self.plugins.list(), offer=self.updates.status()["offer"])
 
     def h_plugins_refresh(self, user, _m, _body, _q):
         self.need(user, "Sys.Modify")
-        self.plugins.refresh()
-        return self.plugins.list()
+        self.updates.check()
+        return self.h_plugins(user, None, None, "all=1")
 
     def h_plugin_install(self, user, m, _body, _q):
         self.need(user, "Sys.Modify")
@@ -1433,6 +1435,24 @@ class Handler(BaseHTTPRequestHandler):
         self.need(user, "Sys.Modify")
         self.plugins.remove(m.group(1), qs_get(query, "data") == "1", user)
         return self.plugins.list()
+
+    def h_updates(self, user, m, _body, _q):
+        """State of the appliance and its plugins (GET), search (POST) or one of the actions."""
+        if self.method == "GET":
+            self.need(user, "Sys.Audit", "Sys.Modify")
+            return self.updates.status()
+        self.need(user, "Sys.Modify")
+        action = m.group(1)
+        if action == "check":
+            self.updates.check()
+            return self.updates.status()
+        if action == "plugins":
+            return {"failed": self.plugins.update_all(user)}
+        if self.maintenance_jobs:
+            raise ApiError(409, "Eine Wartungsmigration läuft noch – bitte erst abwarten")
+        version = self.updates.install(user) if action == "software" else self.updates.back(user)
+        threading.Timer(1.0, restart_process).start()
+        return {"version": version, "restart": True}
 
     def attachable(self, user):
         """test(place, vlan): may the user attach instances to this network? (place: see networks.py)"""
@@ -1950,6 +1970,8 @@ Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), getattr(Handler, nam
     ("POST", "/cloud/plugins", "h_plugins_refresh", True),
     ("POST", "/cloud/plugins/(" + pluginstore.ID + ")", "h_plugin_install", True),
     ("DELETE", "/cloud/plugins/(" + pluginstore.ID + ")", "h_plugin_remove", True),
+    ("GET", "/cloud/updates", "h_updates", True),
+    ("POST", "/cloud/updates/(check|software|plugins|back)", "h_updates", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
     ("GET", "/cloud/networks", "h_networks", True),
     ("GET", "/cloud/networks/used", "h_networks_used", True),
@@ -2006,6 +2028,7 @@ def build(state_dir=None):
     Handler.limiter = LoginLimiter(CFG["login_max_failures"], CFG["login_window"])
     Handler.files = StaticFiles(CFG["webroot"])
     Handler.plugins = pluginstore.PluginStore(Handler, CFG["plugin_dir"], state, VERSION, CFG["plugin_catalog"])
+    Handler.updates = updates_mod.Updates(Handler.plugins, state, VERSION)
     Handler.pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="gw")
     return sso, inv
 
@@ -2025,10 +2048,10 @@ def ensure_setup_code(sso):
 
 
 def restart_process():
-    """Re-executes the server (after a restore); the PID stays, Docker sees no restart."""
+    """Starts again in the same process (after a restore or an update); Docker sees no restart."""
     log.warning("restarting")
     logging.shutdown()
-    os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
+    os.execv(sys.executable, [sys.executable, "-I", os.environ.get("PVE_CLOUD_LAUNCHER") or os.path.abspath(__file__)] + sys.argv[1:])
 
 
 class RedirectHandler(BaseHTTPRequestHandler):
@@ -2071,6 +2094,9 @@ def make_server(listen, port, handler):
 def main():
     logging.basicConfig(level=logging.DEBUG if CFG.get("debug") else logging.INFO,
                         format="%(levelname)s: %(message)s", stream=sys.stderr)
+    if sys.argv[1:] == ["--check"]:  # updates.py: does this version start with a copy of the data?
+        build()
+        return
     ensure_certificate(CFG["cert"], CFG["key"], CFG.get("tls_san"))
     Handler.tls = TLSManager(CFG["cert"], CFG["key"])
     sso, inv = build()
@@ -2094,6 +2120,7 @@ def main():
     log.info("PVE Cloud Appliance %s (%s) listening on https port %d%s (%d connection(s))", VERSION,
              appliance_mod.runtime(), int(CFG["port"]),
              ", http port %d (redirect)" % int(CFG["http_port"]) if redirect else "", len(inv.specs()))
+    Handler.updates.ready()
     srv.serve_forever(poll_interval=1.0)
     srv.server_close()
 

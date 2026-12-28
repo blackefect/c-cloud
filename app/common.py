@@ -41,6 +41,11 @@ def truthy(value):
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def version_key(text):
+    """Sort key of a version number."""
+    return tuple(int(n) for n in str(text).split("."))
+
+
 def write_file(path, data, mode=0o600):
     """Replaces a file atomically (a crash leaves the old or the new content, never a mix)."""
     folder = os.path.dirname(path)

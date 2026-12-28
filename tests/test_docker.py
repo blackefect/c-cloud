@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import socket
+import threading
 import time
 import types
 
@@ -82,6 +83,12 @@ def run(check, admin, tenant):
     done = job(admin("POST", base + "/pull", {"image": "privat.example.com/web:1"}))
     login = json.loads(base64.urlsafe_b64decode(dock.auth))
     check("docker pull with login", done["state"] == "success" and (login["username"], login["password"]) == ("neu", "geheim") and "privat.example.com/web:1" in dock.images)
+    plugin, finish = server.Handler.plugins.active["docker"]["plugin"], threading.Event()
+    running = plugin.start("Langer Vorgang", lambda _job: finish.wait(10))
+    refused = [admin("POST", "/cloud/plugins/docker"), admin("POST", "/cloud/updates/plugins")]
+    finish.set()
+    check("docker work is not interrupted by an update", refused[0][0] == 409 and "Langer Vorgang" in refused[0][1] and refused[1] == (200, {"failed": {}})
+          and job((200, running))["state"] == "success" and plugin.busy() is None)
     done = job(admin("POST", base + "/pull", {"image": "gibts/nicht"}))
     check("docker pull refused", done["state"] == "error" and "denied" in done["error"] and dock.calls[-1][2]["fromImage"] == "gibts/nicht:latest" and dock.auth is None and job(admin("POST", base + "/pull", {"image": "a b"}))["state"] == "error")
 

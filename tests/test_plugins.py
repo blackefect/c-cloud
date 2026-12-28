@@ -142,6 +142,16 @@ def store(check):
     check("plugins: newer version of the appliance wins", hello(fresh(), "neu") == "1.11.0")
     write(bundled, {"neu": package("neu")})
 
+    # a plugin that is working is not replaced
+    write(bundled, {"neu": package("neu", "1.11.0", backend=BACKEND % ("neu", "1.11.0") + "\n    def busy(self):\n        return 'laeuft'\n")})
+    s = fresh()
+    web.blob = archive({"neu": package("neu", "1.12.0"), "extra": package("extra", "1.5.0")})
+    s.refresh()
+    check("plugins: all at once", s.update_all("admin") == {"Neu": "laeuft"} and hello(s, "neu") == "1.11.0" and hello(s, "extra") == "1.5.0")
+    check("plugins: what is left to update", [(r["id"], r["version"], r["update"]) for r in s.updates()] == [("extra", "1.5.0", None), ("neu", "1.11.0", "1.12.0")] and error(s.need_idle) == (409, "laeuft"))
+    check("plugins: other version of the appliance", next(r["update"] for r in fresh("2.4.0").updates("2.5.0") if r["id"] == "neu") == "1.12.0")
+    write(bundled, {"neu": package("neu")})
+
     # faulty update: the running version stays
     s = fresh()
     web.blob = archive({"neu": package("neu", "2.0.0", backend="raise RuntimeError('kaputt')"), "extra": package("extra", "2.0.0", backend="class Plugin: pass")})

@@ -9,7 +9,8 @@
 #     https://raw.githubusercontent.com/blackefect/c-cloud/main/deploy.sh \
 #     | bash -s -- --token-file /root/.github-token
 #
-# Aktualisieren (neues Image bauen, Container neu erstellen; Daten und Einstellungen bleiben):
+# Aktualisieren geht in der Weboberfläche (Appliance → Aktualisierung) oder hier (neues Image bauen,
+# Container neu erstellen; Daten und Einstellungen bleiben):
 #   ./deploy.sh --update
 #
 # Netzwerk: Die Appliance verwendet die IP-Adresse des Docker-Hosts (HTTPS 443, HTTP 80 → HTTPS).
@@ -48,7 +49,7 @@ main() {
       --ssh-key) SSH_KEY="$2"; shift 2 ;;
       --local) LOCAL=1; shift ;;
       -h|--help)
-        if [ -f "${BASH_SOURCE[0]:-}" ]; then sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; fi
+        if [ -f "${BASH_SOURCE[0]:-}" ]; then sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; fi
         exit 0 ;;
       *) die "unbekannte Option: $1 (siehe --help)" ;;
     esac
@@ -155,8 +156,9 @@ KEYS
       echo "TZ=$(cat /etc/timezone 2>/dev/null || timedatectl show -p Timezone --value 2>/dev/null || echo Europe/Berlin)"
     } > "$DIR/.env"
   else
-    sed -i "s/^PVE_CLOUD_TAG=.*/PVE_CLOUD_TAG=${VERSION}/" "$DIR/.env"
+    sed -i -e "s/^PVE_CLOUD_TAG=.*/PVE_CLOUD_TAG=${VERSION}/" -e '/^PVE_CLOUD_DEPLOYED=/d' -e '$a\' "$DIR/.env"
   fi
+  echo "PVE_CLOUD_DEPLOYED=$(date +%s)" >> "$DIR/.env"   # this image runs, not a version installed in the web GUI
   info "Starte den Container"
   "${COMPOSE[@]}" --project-directory "$DIR" -f "$DIR/docker-compose.yml" up -d --force-recreate --remove-orphans >/dev/null
 
