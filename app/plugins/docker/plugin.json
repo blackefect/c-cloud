@@ -1,8 +1,8 @@
 {
   "id": "docker",
   "name": "Docker",
-  "version": "1.2.0",
-  "requires": "2.7.0",
+  "version": "1.3.0",
+  "requires": "2.9.0",
   "icon": "container",
   "data": "docker",
   "description": "Docker-Hosts verwalten wie in Portainer: Container, Compose-Stacks, Images, Volumes und Netzwerke, mit Protokollen, Auslastung und Konsole im Browser. Verbindung per SSH oder TLS, ohne Agent auf dem Host."

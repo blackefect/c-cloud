@@ -1,11 +1,11 @@
 // IP overview: all networks with their address maps, all addresses, one network in detail
 
 import {
-  h, mount, btn, iconBtn, refreshBtn, card, cell2, faint, badge, createTable, formDialog, alertBox, errorBox, emptyState, stat, tabsNav, pageHeader, kv, copyInline, loading,
+  h, mount, btn, iconBtn, menuButton, refreshBtn, card, cell2, faint, badge, createTable, formDialog, alertBox, errorBox, emptyState, stat, switchToggle, tabsNav, pageHeader, kv, copyInline, loading,
 } from '/assets/js/ui.js';
 import { can, cloud, connectionName } from '/assets/js/api.js';
-import { extensions } from '/assets/js/plugins.js';
-import { debounce, download, enc, guestUrl, isCidr4, isCidr6, isIp4, isIp6, num, uniq } from '/assets/js/util.js';
+import { debounce, download, enc, guestUrl, isIp4, isIp6, num, uniq } from '/assets/js/util.js';
+import { netDialog } from '/assets/js/views/nets.js';
 import { build, capacity, ipText, KINDS, nextFree, usable } from './model.js';
 import { addressGrid, legend, miniMap } from './map.js';
 
@@ -17,35 +17,39 @@ const netHref = (net) => `#/netmap/net/${enc(net.key)}`;
 /* ------------------------------------------------------------------------
    Data
    ------------------------------------------------------------------------ */
-let last = null; // { at, raw: { scan, parts } }
+let last = null; // { at, scan }
 
-/** Rows of the appliance with links and texts. */
-function own(scan) {
+/** Rows of a scan with links and texts. */
+function linked(scan) {
   const guest = (row) => ({
     ...row, href: guestUrl(row.guest),
     detail: [`${row.kind === 'ct' ? 'CT' : 'VM'} ${row.guest.vmid} auf ${row.guest.node}`, row.detail, row.vlan && `VLAN ${row.vlan}`, row.running === false && 'gestoppt'].filter(Boolean).join(' · '),
   });
   return {
-    networks: scan.networks, errors: scan.errors,
-    hosts: scan.hosts.map((row) => (row.guest ? guest(row) : { ...row, detail: `Proxmox VE · ${row.detail}`, href: `#/node/${enc(row.node)}` })),
+    ...scan,
+    hosts: scan.hosts.map((row) => (row.guest ? guest(row) : !row.node ? row : { ...row, detail: `Proxmox VE · ${row.detail}`, href: `#/node/${enc(row.node)}` })),
     silent: scan.silent.map((row) => ({ ...row, href: guestUrl(row.guest), cards: row.cards.map(guest) })),
     inner: scan.inner.map((row) => ({ ...row, href: guestUrl(row.guest) })),
   };
 }
 
 async function read(fresh) {
-  if (!fresh && last && Date.now() - last.at < KEEP) return last.raw;
-  const [scan, ...parts] = await Promise.all([
-    cloud.get('/cloud/netmap', fresh ? { fresh: 1 } : null),
-    ...extensions('networks').map((part) => Promise.resolve(part).catch((e) => ({ networks: [], hosts: [], errors: [e.message] }))),
-  ]);
-  last = { at: Date.now(), raw: { scan, own: own(scan), parts: parts.filter(Boolean) } };
-  return last.raw;
+  if (fresh || !last || Date.now() - last.at > KEEP) last = { at: Date.now(), scan: linked(await cloud.get('/cloud/netmap', fresh ? { fresh: 1 } : null)) };
+  return last.scan;
 }
 
-const joined = ({ scan, own: mine, parts }) => ({
-  ...build({ parts: [mine, ...parts], silent: mine.silent, notes: scan.notes }), inner: mine.inner, errors: [mine, ...parts].flatMap((p) => p.errors || []),
-});
+/* Networks inside of Docker hosts are nothing anybody can reach from outside; they are only shown on request. */
+const DOCKER = 'pvecloud-netmap-docker';
+const showsDocker = () => localStorage.getItem(DOCKER) === '1';
+const isDocker = (iface) => /^(docker\d+|docker_gwbridge|br-[0-9a-f]{12})$/.test(iface || '');
+
+/** The data without what belongs to Docker networks; `hidden`: how many there are. */
+function visible(data) {
+  const hidden = data.nets.filter((net) => net.scope).length + new Set(data.inner.filter((r) => isDocker(r.detail)).map((r) => `${r.id} ${r.detail}`)).size;
+  return showsDocker() ? { ...data, hidden } : {
+    ...data, hidden, nets: data.nets.filter((net) => !net.scope), entries: data.entries.filter((e) => !e.net.scope), conflicts: data.conflicts.filter((e) => !e.net.scope), inner: data.inner.filter((r) => !isDocker(r.detail)),
+  };
+}
 
 /** Page that shows the data: `render(data)` fills it at the start, after changes and every minute. */
 function dataPage(ctx, el, render) {
@@ -53,34 +57,40 @@ function dataPage(ctx, el, render) {
   mount(el, loading('Adressen werden gelesen …'));
   const load = async (fresh) => {
     try {
-      const raw = await read(fresh === true);
+      const scan = await read(fresh === true);
       if (!ctx.alive) return;
-      const data = joined(raw);
+      const data = { ...scan, ...build(scan) };
       mount(problem, data.errors.length ? h('div', { class: 'mb-16' }, alertBox('warning', data.errors.join('\n'), 'Nicht alle Quellen haben geantwortet')) : null);
       render(data);
     } catch (e) {
       if (ctx.alive) mount(problem, h('div', { class: 'mb-16' }, errorBox(e, () => load(true))));
     }
   };
-  const edit = async (key) => {
-    const saved = await noteDialog(key, last?.raw.scan.notes || {});
-    if (saved) load();
+  const edit = async (key) => { if (await noteDialog(key, last?.scan.notes || {})) load(); };
+  /** Names a network, changes its details or, without `net`, adds one. */
+  const name = async (net) => {
+    const { tag } = net?.places[0] || {};
+    const values = net && { name: net.names[0], vlan: net.places.length ? tag : net.vlans[0], cidr: net.cidr, gateway: net.gateway, places: uniq(net.places.filter((row) => row.tag === tag).map((row) => row.place)) };
+    if (!await netDialog(net?.named[0], values)) return;
+    last = null;
+    load();
   };
+  const add = () => menuButton('Eintragen', [{ label: 'Netz anlegen', icon: 'network', onClick: () => name() }, { label: 'Adresse eintragen', icon: 'edit', onClick: () => edit() }], { icon: 'plus', kind: 'primary' });
   ctx.poll(load, 60000);
-  return { problem, load, edit, refresh: refreshBtn(() => load(true)) };
+  return { problem, load, edit, name, add, refresh: refreshBtn(() => load(true)) };
 }
 
-/** Name and note of an address or a network; without `key` for a new entry. */
+/** Name and note of an address; without `key` for a new entry. */
 const noteDialog = (key, notes) => formDialog({
-  title: key ? `${key} benennen` : 'Netz oder Adresse eintragen', icon: 'edit', done: 'Eintrag gespeichert',
-  intro: key ? null : 'Für alles, was keine Quelle von selbst meldet: zum Beispiel Drucker, Switches oder das Gäste-WLAN.',
+  title: key ? `${key} benennen` : 'Adresse eintragen', icon: 'edit', done: 'Eintrag gespeichert',
+  intro: key ? null : 'Für alles, was keine Quelle von selbst meldet: zum Beispiel Drucker, Switches oder Access Points. Solche Adressen werden auch nicht mehr als frei vorgeschlagen.',
   fields: [
-    ...(key ? [] : [{ name: 'key', label: 'IP-Adresse oder Netz', required: true, placeholder: '10.0.0.5 oder 10.0.0.0/24', validate: (v) => ([isIp4, isIp6, isCidr4, isCidr6].some((ok) => ok(v.trim())) ? null : 'z. B. 10.0.0.5 oder 10.0.0.0/24') }]),
+    ...(key ? [] : [{ name: 'key', label: 'IP-Adresse', required: true, placeholder: '10.0.0.5', validate: (v) => (isIp4(v) || isIp6(v) ? null : 'z. B. 10.0.0.5') }]),
     { name: 'name', label: 'Name', value: notes[key]?.name, optional: !!key, required: !key, placeholder: 'z. B. Drucker Büro', pattern: /^.{0,80}$/, patternMsg: 'Höchstens 80 Zeichen' },
     { name: 'note', label: 'Notiz', type: 'textarea', rows: 3, value: notes[key]?.note, optional: true, help: key ? 'Beides leer lassen, um den Eintrag zu entfernen.' : null },
   ],
   onSubmit: async (v) => {
-    const { key: saved, ...entry } = await cloud.put('/cloud/netmap/notes', { key: key || v.key.trim(), name: v.name || '', note: v.note || '' });
+    const { key: saved, ...entry } = await cloud.put('/cloud/netmap/notes', { key: key || v.key, name: v.name || '', note: v.note || '' });
     delete notes[saved];
     if (entry.name || entry.note) notes[saved] = entry;
     return true;
@@ -143,14 +153,18 @@ export async function overviewPage(ctx) {
   ctx.setTitle('IP-Übersicht');
   const tab = ['addresses', 'silent'].includes(ctx.params.tab) ? ctx.params.tab : 'nets';
   const [tabs, stats, body] = [h('div'), h('div', { class: 'grid grid-4 mb-16' }), h('div')];
+  let all = null;
   let data = null;
   let kind = '';
-  const page = dataPage(ctx, body, (d) => { data = d; render(); });
+  const page = dataPage(ctx, body, (d) => { all = d; render(); });
+  const docker = h('div', { class: 'flex small' });
+  const dockerSwitch = switchToggle(showsDocker(), (on) => { localStorage.setItem(DOCKER, on ? '1' : '0'); render(); }, { label: 'Docker-Netze anzeigen' });
 
   const search = h('input', { class: 'input', type: 'search', placeholder: 'IP, Name, MAC, Netz …', 'aria-label': 'Netze filtern', oninput: debounce(() => renderNets(), 150) });
   const nets = h('div', { class: 'flex-col gap-16' });
-  const kinds = h('select', { class: 'input', style: { width: 'auto' }, 'aria-label': 'Art', onchange: () => { kind = kinds.value; table.setFilter((e) => !kind || (kind === 'conflict' ? e.conflict : e.kind === kind)); } });
-  const table = addressTable({ edit: page.edit, toolbar: kinds, empty: 'Keine Adressen bekannt.' });
+  const kinds = h('select', { class: 'input', style: { width: 'auto' }, 'aria-label': 'Art', onchange: () => filterKind() });
+  const table = addressTable({ edit: page.edit, toolbar: h('div', { class: 'flex flex-wrap gap-12' }, kinds, docker), empty: 'Keine Adressen bekannt.' });
+  const filterKind = () => { kind = kinds.value; table.setFilter((e) => !kind || (kind === 'conflict' ? e.conflict : e.kind === kind)); };
   const inner = createTable({
     rowKey: (r) => `${r.id} ${r.ip}`, search: true, defaultSort: { key: 'name', dir: 'asc' },
     columns: [{ key: 'name', title: 'Instanz', sort: true, render: (r) => h('a', { href: r.href }, r.name) }, { key: 'detail', title: 'Schnittstelle', sort: true, render: (r) => mono(r.detail) }, { key: 'ip', title: 'IP-Adresse', sort: true, render: (r) => mono(`${r.ip}${r.bits ? `/${r.bits}` : ''}`) }],
@@ -163,7 +177,7 @@ export async function overviewPage(ctx) {
       { key: 'macs', title: 'Netzwerkkarten', search: (r) => r.cards.map((c) => c.mac).join(' '), render: (r) => h('div', null, r.cards.map((c) => h('div', { class: 'small' }, mono(c.mac || '–'), ' ', c.net))) },
     ],
   });
-  const view = { nets: [h('div', { class: 'nm-bar' }, search, h('div', { class: 'spacer' }), legend()), nets], addresses: [card({ body: table.el, flush: true })], silent: [card({ body: silent.el, flush: true })] }[tab];
+  const view = tab === 'nets' ? [h('div', { class: 'nm-bar' }, search, docker, h('div', { class: 'spacer' }), legend()), nets] : [card({ body: (tab === 'addresses' ? table : silent).el, flush: true })];
 
   function renderNets() {
     if (!data) return;
@@ -181,12 +195,14 @@ export async function overviewPage(ctx) {
     more.setRows(others);
     mount(nets,
       maps.length ? h('div', { class: 'nm-nets' }, maps.map((net) => netCard(net, hit))) : null,
-      others.length ? card({ title: 'Weitere Netze', subtitle: 'IPv6 und Netze, die nur innerhalb eines Docker-Hosts bestehen', body: more.el, flush: true }) : null,
+      others.length ? card({ title: 'Weitere Netze', subtitle: others.some((net) => net.scope) ? 'IPv6 und Netze, die nur innerhalb eines Docker-Hosts bestehen' : 'IPv6', body: more.el, flush: true }) : null,
       shown.length ? null : card({ body: term ? emptyState({ icon: 'search', title: 'Nichts gefunden' }) : emptyState({ icon: 'map', title: 'Noch keine Netze bekannt', text: 'Hier erscheinen die Netze der Hosts und Instanzen sowie die der verbundenen Firewalls, VMware- und Docker-Hosts.' }) }));
   }
 
   function render() {
+    data = visible(all);
     const { conflicts, entries } = data;
+    mount(docker, data.hidden ? [dockerSwitch, faint(`(${num(data.hidden)})`)] : null);
     const devices = entries.filter((e) => e.kind !== 'gateway');
     const plain = data.nets.filter((net) => net.cidr && !net.scope);
     const running = data.silent.filter((r) => r.running);
@@ -204,7 +220,8 @@ export async function overviewPage(ctx) {
     if (tab === 'addresses') {
       const present = uniq(entries.map((e) => e.kind)).sort((a, b) => KINDS[a].localeCompare(KINDS[b]));
       mount(kinds, h('option', { value: '' }, 'Alle Arten'), present.map((k) => h('option', { value: k }, KINDS[k])), conflicts.length ? h('option', { value: 'conflict' }, 'Doppelt vergeben') : null);
-      kinds.value = kind;
+      kinds.value = [...kinds.options].some((o) => o.value === kind) ? kind : '';
+      if (kinds.value !== kind) filterKind(); // for example containers, which are hidden by now
       table.setRows(entries);
       inner.setRows(data.inner);
       if (view.length > 1) view.pop().remove();
@@ -216,7 +233,7 @@ export async function overviewPage(ctx) {
   const alerts = h('div');
   mount(ctx.el, pageHeader({
     title: 'IP-Übersicht', icon: 'map', subtitle: 'Alle Netze und Adressen von Instanzen, Hosts, Firewalls, VMware und Docker',
-    actions: [page.refresh, btn('Als CSV', { icon: 'download', onClick: () => data && exportCsv(data.entries) }), modify() ? btn('Eintragen', { icon: 'plus', kind: 'primary', onClick: () => page.edit() }) : null],
+    actions: [page.refresh, btn('Als CSV', { icon: 'download', onClick: () => data && exportCsv(data.entries) }), modify() ? page.add() : null],
   }), page.problem, alerts, stats, tabs, h('div', { class: 'mt-16' }, body));
 }
 
@@ -246,8 +263,8 @@ export async function netPage(ctx) {
     ctx.setTitle(net?.cidr || cidr);
     mount(head, pageHeader({
       crumbs: [['IP-Übersicht', '#/netmap'], [net?.cidr || cidr]], title: net ? net.cidr || net.title : cidr, subtitle: net?.cidr ? h('span', { class: 'flex nm-name' }, net.title, netBadges(net)) : null,
-      actions: [page.refresh, net && btn('Als CSV', { icon: 'download', onClick: () => exportCsv(net.entries) }), net?.cidr && !net.scope && modify() ? btn('Benennen', { icon: 'edit', onClick: () => page.edit(net.cidr) }) : null,
-        modify() ? btn('Eintragen', { icon: 'plus', kind: 'primary', onClick: () => page.edit() }) : null],
+      actions: [page.refresh, net && btn('Als CSV', { icon: 'download', onClick: () => exportCsv(net.entries) }), net?.cidr && !net.scope && modify() ? btn(net.named.length ? 'Netz bearbeiten' : 'Benennen', { icon: 'edit', onClick: () => page.name(net) }) : null,
+        modify() ? page.add() : null],
     }));
     if (!net) return mount(body, card({ body: emptyState({ icon: 'map', title: 'Dieses Netz gibt es nicht mehr', action: btn('Zur IP-Übersicht', { href: '#/netmap' }) }) }));
     if (!body.contains(parts)) mount(body, parts);
@@ -259,7 +276,8 @@ export async function netPage(ctx) {
       ['Nächste freie Adresse', net.size !== 32 ? null : free ? [copyInline(free), h('div', { class: 'small muted' }, 'Außerhalb der DHCP-Bereiche. Geräte, die keine Quelle kennt, können sie trotzdem verwenden.')] : 'Alle Adressen sind vergeben oder gehören zu einem DHCP-Bereich'],
       ['Gateway', net.gateway && copyInline(net.gateway)], ['Bereich', mono(`${from} – ${to}`)],
       net.pools.length ? ['DHCP-Bereich', net.pools.map((p) => h('div', null, mono(p.join(' – '))))] : null, net.vlans.length ? ['VLAN', net.vlans.join(', ')] : null,
-      ['Gemeldet von', net.where.length ? net.where.map((w) => h('div', null, w)) : net.derived && !net.note ? 'Adressen und Netzmasken der Instanzen' : null], net.note?.note ? ['Notiz', h('span', { style: { whiteSpace: 'pre-line' } }, net.note.note)] : null,
+      ['Gemeldet von', net.where.length ? net.where.map((w) => h('div', null, w)) : net.derived ? 'Adressen und Netzmasken der Instanzen' : null], net.range ? ['Adressen für Instanzen', mono(net.range.join(' – '))] : null,
+      net.named.some((n) => n.note) ? ['Notiz', h('span', { style: { whiteSpace: 'pre-line' } }, net.named.map((n) => n.note).filter(Boolean).join('\n'))] : null,
     ].filter((p) => p && p[1])) }) : null);
     table.setRows(net.entries);
     return null;

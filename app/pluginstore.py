@@ -2,7 +2,8 @@
 
 A package is a folder <id>/ with
     plugin.json   id, name, version, description, icon, requires (version of the appliance) and
-                  data (section of secrets.json that belongs to the plugin)
+                  data (section of secrets.json that belongs to the plugin); "everyone": true if the
+                  user interface loads the plugin for users without rights for the inventory, too
     backend.py    class Plugin(app) with `routes`: (method, path pattern, name of a method);
                   the methods are called like the handlers of server.py: (req, user, m, body, query);
                   public(), if there is one, adds to the configuration every visitor receives
@@ -55,7 +56,7 @@ def read_manifest(folder):
                 or not VERSION_RE.fullmatch(texts["version"]) or not VERSION_RE.fullmatch(texts["requires"])
                 or not re.fullmatch(ID, data["data"]) or not os.path.isfile(os.path.join(folder, "backend.py"))):
             raise ValueError("invalid manifest")
-        return dict(texts, id=pid, data=data["data"], folder=folder)
+        return dict(texts, id=pid, data=data["data"], everyone=data.get("everyone") is True, folder=folder)
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -178,9 +179,9 @@ class PluginStore:
                     online=pid not in self.bundled, entries=len(data.get(info.get("data")) or {})))
             return {"plugins": rows, "checked": state["checked"], "online": bool(self.url)}
 
-    def installed(self):
-        """What the user interface has to load."""
-        return [{"id": pid, "version": entry["manifest"]["version"]} for pid, entry in sorted(self.active.items())]
+    def installed(self, audit=True):
+        """What the user interface has to load; without `audit` only plugins that are made for everyone."""
+        return [{"id": pid, "version": entry["manifest"]["version"]} for pid, entry in sorted(self.active.items()) if audit or entry["manifest"]["everyone"]]
 
     def public(self):
         """What the plugins add to config.json, which is also read before the login."""

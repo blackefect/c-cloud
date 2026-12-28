@@ -12,7 +12,9 @@ Rules also carry `key`, an identifier that survives changes; the instances a rul
 """
 
 import concurrent.futures
+import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import re
@@ -23,6 +25,7 @@ import urllib.parse
 
 import pve
 from common import ApiError, latin1
+from networks import interface
 from registry import Registry
 
 log = logging.getLogger("pve-cloud")
@@ -186,6 +189,45 @@ class Firewalls(Registry):
             else:
                 res[part] = value
         return res
+
+    def known(self, entry):
+        """For the plugin "netmap": the networks of the firewall with their DHCP ranges, its addresses and its DHCP clients."""
+        def rows(name):
+            try:
+                return self.read(entry, name)
+            except (ApiError, pve.PveError):
+                if name == "interfaces":
+                    raise
+                return []
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            ifs, servers, mappings, leases, vlans = pool.map(rows, ("interfaces", "dhcp", "mappings", "leases", "vlans"))
+        ifs, current = [i for i in ifs if i.get("enable")], []
+        if any(i.get("dialin") or i.get("typev4") not in ("static", "none") for i in ifs):
+            with contextlib.suppress(ApiError, pve.PveError):
+                current = self.overview(entry["id"]).get("interfaces") or []
+
+        def ipv4(text):
+            return isinstance(text, str) and re.fullmatch(r"\d+(\.\d+){3}", text)
+
+        link, networks, hosts = "#/%s/%s/" % (self.id, entry["id"]), [], []
+        for i in ifs:
+            fixed = i.get("typev4") == "static" and i.get("ipaddr")
+            address = interface("%s/%s" % (i["ipaddr"], i.get("subnet")) if fixed else next((c.get("address") for c in current if c.get("if") == i.get("if")), None))
+            if not address or not ipv4(address[0]):
+                continue
+            net = ipaddress.ip_network("%s/%s" % address, strict=False)
+            dhcp = [s for s in servers if s.get("enable") and interface(s.get("range_from")) and ipaddress.ip_address(s["range_from"]) in net]
+            tag = next((v.get("tag") for v in vlans if v.get("name") == i.get("if")), None) or next(iter(re.findall(r"\.(\d+)$", str(i.get("if")))), None)
+            vlan, where = int(tag) if tag else None, "%s · %s" % (self.title, entry["name"])
+            if net.num_addresses > 1:
+                own = dhcp or fixed and not i.get("gateway") and i.get("id") != "wan"  # no way out here: the firewall is the way out
+                networks.append({"cidr": str(net), "name": i.get("descr"), "where": where, "vlan": vlan, "pool": [[s["range_from"], s.get("range_to") or s["range_from"]] for s in dhcp],
+                                 "gateway": next((s["gateway"] for s in dhcp if ipv4(s.get("gateway"))), address[0] if own else None)})
+            hosts.append({"ip": address[0], "name": entry["name"], "kind": "firewall", "id": "%s/%s" % (self.id, entry["id"]), "detail": "%s · %s" % (self.title, i.get("descr")), "vlan": vlan, "href": link + "interfaces"})
+        for kind, text, found in (("reservation", "Reservierung", [(m.get("ipaddr"), m) for m in mappings]), ("lease", "DHCP", [(x.get("ip"), x) for x in leases if x.get("state") == "active"])):
+            hosts += [{"ip": ip, "mac": row.get("mac"), "name": row.get("hostname") or row.get("descr") or row.get("mac") or "", "kind": kind, "detail": "%s · %s" % (text, entry["name"]),
+                       "href": link + "dhcp"} for ip, row in found if ip]
+        return networks, hosts
 
     # ------------------------------------------------------------ objects
     def kind(self, name, write=False):

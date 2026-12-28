@@ -1,11 +1,12 @@
-// Networks: host interfaces (bridges, bonds, VLANs) and SDN (zones, VNets, subnets)
+// Networks: named networks, host interfaces (bridges, bonds, VLANs) and SDN (zones, VNets, subnets)
 
 import {
   h, mount, btn, card, cell2, faint, pageHeader, createTable, menuButton, moreMenu, refreshBtn, formDialog, confirmAction, toast, alertBox, badge, emptyState, tabsNav, statusEl,
 } from '../ui.js';
 import { api, cloud, context } from '../api.js';
-import { hostView as scope, onlineNodes, trackTask } from '../store.js';
-import { enc, isCidr4, isCidr6, isIp4, isIp6, parsePropString, updateParams } from '../util.js';
+import { connectionOfNode, hostView as scope, onlineNodes, trackTask } from '../store.js';
+import { enc, isCidr4, isCidr6, isIp4, isIp6, num, parsePropString, updateParams } from '../util.js';
+import { attachments, findNet, linuxVlans, mayName, nameChoice, namedNets, netChoice, netDialog, parsePlace, placeText } from './nets.js';
 
 const IF_TYPES = {
   bridge: 'Linux Bridge', bond: 'Bond', eth: 'Netzwerkkarte', vlan: 'VLAN', alias: 'Alias', unknown: 'Unbekannt',
@@ -13,6 +14,64 @@ const IF_TYPES = {
 };
 const BOND_MODES = [['active-backup', 'active-backup (Ausfallsicherheit)'], ['802.3ad', '802.3ad / LACP'], 'balance-rr', 'balance-xor', 'broadcast', 'balance-tlb', 'balance-alb'];
 const mono = (text) => h('span', { class: 'mono small' }, text);
+
+/* ------------------------------------------------------------------------
+   Named networks and everything instances can be attached to that has no name yet
+   ------------------------------------------------------------------------ */
+/** Rows: named networks, then bridges, VLANs and VNets without a name; `count`: instances that use it. */
+function netRows(nets, points, used) {
+  const rows = nets.map((net) => ({ ...net, key: net.id, count: 0 }));
+  const unnamed = new Map();
+  const rowOf = ({ place, vlan, node }) => {
+    const { cid, name } = parsePlace(place);
+    const net = findNet(nets, cid, node, name, vlan);
+    if (net) return rows.find((r) => r.id === net.id);
+    const key = `${place}#${vlan || ''}`;
+    if (!unnamed.has(key)) unnamed.set(key, { key, places: [place], vlan, node, choice: netChoice(name, vlan), count: 0 });
+    return unnamed.get(key);
+  };
+  for (const p of points) {
+    const row = rowOf(p);
+    if (!row.id) Object.assign(row, { label: p.label, comment: p.comment, cidr: p.cidr, gateway: p.gateway });
+  }
+  for (const u of used) {
+    const at = points.map((p) => parsePlace(p.place)).filter((p) => p.cid === u.connection && p.name === u.bridge);
+    const { zone } = at[0] || {};
+    const alone = at.some((p) => p.node === u.node);
+    rowOf({ ...u, place: zone ? `${u.connection}/${zone}/${u.bridge}` : `${u.connection}/${u.bridge}${alone ? `@${u.node}` : ''}` }).count += u.count;
+  }
+  return [...rows, ...unnamed.values()].filter((r) => !context.id || !r.places.length || r.places.some((p) => parsePlace(p).cid === context.id));
+}
+
+function netsView(el) {
+  const change = async (dialog) => { if (await dialog) load(); };
+  const open = (r) => change(r.id ? netDialog(r) : nameChoice(r.node, r.choice));
+  const table = createTable({
+    rowKey: (r) => r.key, search: true, searchPlaceholder: 'Name, VLAN, Bridge, Subnetz …', defaultSort: { key: 'name', dir: 'asc' },
+    empty: () => emptyState({ icon: 'network', title: 'Keine Netze', text: 'Es ist kein Host online, der eine Bridge oder ein virtuelles Netz hat.' }),
+    searchExtra: (r) => [r.name, r.label, r.comment, r.vlan && `VLAN ${r.vlan}`, r.cidr, r.note, ...r.places.map(placeText)].join(' '),
+    columns: [
+      { key: 'name', title: 'Name', sort: (r) => `${r.name ? 0 : 1} ${r.name || r.label || `~${r.places[0]}`} ${String(r.vlan || '').padStart(4, '0')}`, render: (r) => (r.name ? cell2(mayName() ? h('button', { type: 'button', class: 'btn btn-link', onclick: () => open(r) }, r.name) : r.name, r.note) : cell2(r.label || faint('Ohne Namen'), r.comment)) },
+      { key: 'vlan', title: 'VLAN', sort: true, render: (r) => (r.vlan ? badge(`VLAN ${r.vlan}`) : faint('–')) },
+      { key: 'places', title: 'Verfügbar über', render: (r) => (r.places.length ? h('div', { class: 'small' }, r.places.slice(0, 4).map((p) => h('div', null, placeText(p))), r.places.length > 4 ? faint(`und ${r.places.length - 4} weitere`) : null) : faint('nur in der IP-Übersicht')) },
+      { key: 'cidr', title: 'Subnetz', render: (r) => (r.cidr ? cell2(mono(r.cidr), r.gateway && `Gateway ${r.gateway}`) : faint('–')) },
+      { key: 'count', title: 'Instanzen', align: 'right', sort: true, render: (r) => num(r.count) },
+    ],
+    rowActions: mayName() ? (r) => (r.id ? moreMenu([
+      { label: 'Bearbeiten', icon: 'edit', onClick: () => open(r) }, 'sep',
+      { label: 'Löschen', icon: 'trash', danger: true, onClick: () => change(confirmAction({ title: `Netz „${r.name}“ löschen?`, message: 'Nur der Name und die Angaben zum Netz werden gelöscht. Bridges und Instanzen bleiben, wie sie sind.', done: 'Netz gelöscht' }, () => cloud.del(`/cloud/networks/${enc(r.id)}`))) },
+    ]) : btn('Benennen', { size: 'sm', icon: 'edit', onClick: () => open(r) })) : undefined,
+  });
+  const load = () => table.load(async () => {
+    const [nets, points, used] = await Promise.all([cloud.get('/cloud/networks'), attachments(), cloud.get('/cloud/networks/used').catch(() => [])]);
+    return netRows(nets, points, used);
+  });
+  mount(el, card({
+    title: 'Netze', subtitle: 'Unter diesen Namen werden Netze beim Erstellen von Instanzen ausgewählt',
+    actions: [refreshBtn(load), mayName() ? btn('Netz anlegen', { kind: 'primary', size: 'sm', icon: 'plus', onClick: () => change(netDialog()) }) : null], body: table.el, flush: true,
+  }));
+  load();
+}
 
 /* ------------------------------------------------------------------------
    Host network
@@ -59,9 +118,16 @@ function hostNetwork(el, ctx, nodes) {
   let node = nodes.includes(ctx.query.get('node')) ? ctx.query.get('node') : nodes[0];
   let ifaces = [];
   let labels = {};
-  const labelOf = (i) => labels[node]?.[i.iface];
+  let nets = [];
+  /** What instances select for this interface: bridges and the VLANs on them; undefined for others. */
+  const choiceOf = (i) => {
+    const v = i.type === 'vlan' && linuxVlans(ifaces).find((x) => x.iface === i.iface);
+    return v ? netChoice(v.bridge, v.tag) : ['bridge', 'OVSBridge'].includes(i.type) ? i.iface : undefined;
+  };
+  const netOf = (i) => { const [bridge, tag] = (choiceOf(i) || '').split('/'); return bridge && findNet(nets, connectionOfNode(node), node, bridge, tag); };
+  const labelOf = (i) => netOf(i)?.name || labels[node]?.[i.iface];
   const banner = h('div');
-  const nodeSel = h('select', { class: 'input', style: { width: 'auto' }, 'aria-label': 'Host', value: node, onchange: () => { node = nodeSel.value; ctx.setQuery({ node }); load(); } },
+  const nodeSel = h('select', { class: 'input', style: { width: 'auto' }, 'aria-label': 'Host', value: node, onchange: () => { node = nodeSel.value; ctx.setQuery({ tab: 'host', node }); load(); } },
     nodes.map((n) => h('option', { value: n }, n)));
 
   const table = createTable({
@@ -80,30 +146,29 @@ function hostNetwork(el, ctx, nodes) {
       { key: 'flags', title: '', render: (i) => h('span', { class: 'tags' }, Number(i.bridge_vlan_aware) ? badge('VLAN-fähig') : null, i.pending ? badge('geändert', 'warning') : null) },
       { key: 'comments', title: 'Kommentar', render: (i) => h('span', { class: 'small' }, i.comments?.trim()) },
     ],
-    rowActions: (i) => (['bridge', 'bond', 'vlan', 'eth'].includes(i.type) ? moreMenu([
+    rowActions: (i) => (['bridge', 'OVSBridge', 'bond', 'vlan', 'eth'].includes(i.type) ? moreMenu([
       { label: labelOf(i) ? 'Netzwerk umbenennen' : 'Netzwerk benennen', icon: 'edit', onClick: () => renameNetwork(i) },
-      'sep',
-      { label: 'Bearbeiten', icon: 'edit', onClick: () => edit(i) },
-      ...(i.type === 'eth' ? [] : ['sep', { label: 'Löschen', icon: 'trash', danger: true, onClick: () => remove(i) }]),
+      ...(i.type === 'OVSBridge' ? [] : ['sep', { label: 'Bearbeiten', icon: 'edit', onClick: () => edit(i) }]),
+      ...(['eth', 'OVSBridge'].includes(i.type) ? [] : ['sep', { label: 'Löschen', icon: 'trash', danger: true, onClick: () => remove(i) }]),
     ]) : null),
   });
 
-  const renameNetwork = (i) => formDialog({
+  const renameNetwork = async (i) => (choiceOf(i) ? await nameChoice(node, choiceOf(i)) && load() : formDialog({
     title: 'Netzwerk benennen', icon: 'network', done: 'Netzwerkname gespeichert',
-    intro: `Der Anzeigename gilt für ${node} und wird bei der Instanzerstellung als Auswahl angezeigt.`,
+    intro: `Der Anzeigename gilt für ${node}. An diese Schnittstelle werden keine Instanzen angeschlossen.`,
     fields: [{ name: 'name', label: 'Anzeigename', value: labelOf(i), placeholder: 'z. B. Produktion', optional: true, pattern: /^.{1,80}$/, patternMsg: 'Höchstens 80 Zeichen', help: 'Leer lassen, um den Namen zu entfernen.' }],
     onSubmit: async (v) => {
       labels = await cloud.put('/cloud/network-labels', { labels: { ...labels, [node]: { ...labels[node], [i.iface]: v.name || undefined } } });
       table.rerender();
     },
-  });
+  }));
 
   async function load() {
     const loading = node;
     await table.load(async () => {
-      const [names, res] = await Promise.all([cloud.get('/cloud/network-labels').catch(() => null), api.get(`/nodes/${enc(loading)}/network`, null, { full: true })]);
+      const [names, named, res] = await Promise.all([cloud.get('/cloud/network-labels').catch(() => null), namedNets(), api.get(`/nodes/${enc(loading)}/network`, null, { full: true })]);
       if (loading !== node) return ifaces; // another host was selected meanwhile
-      labels = names || {};
+      [labels, nets] = [names || {}, named];
       ifaces = res.data || [];
       mount(banner, res.changes ? h('div', { class: 'mb-16' }, alertBox('warning',
         h('div', null,
@@ -325,17 +390,19 @@ function sdnView(el) {
    ------------------------------------------------------------------------ */
 export default async function networkPage(ctx) {
   ctx.setTitle('Netzwerke');
-  const tab = ctx.query.get('tab') || 'host';
+  const tab = ['host', 'sdn'].includes(ctx.query.get('tab')) ? ctx.query.get('tab') : 'nets';
   const nodes = (await onlineNodes()).filter((name) => !scope.node || name === scope.node);
   const body = h('div');
   mount(ctx.el,
-    pageHeader({ title: 'Netzwerke', subtitle: 'Bridges und virtuelle Netze, an die Instanzen angeschlossen werden' }),
+    pageHeader({ title: 'Netzwerke', subtitle: 'Netze, an die Instanzen angeschlossen werden' }),
     tabsNav([
-      { id: 'host', label: 'Host-Netzwerk', href: '#/networks' },
+      { id: 'nets', label: 'Netze', href: '#/networks' },
+      { id: 'host', label: 'Host-Netzwerk', href: '#/networks?tab=host' },
       { id: 'sdn', label: 'SDN (virtuelle Netze)', href: '#/networks?tab=sdn' },
     ], tab),
     body);
-  if (tab === 'sdn') sdnView(body);
+  if (tab === 'nets') netsView(body);
+  else if (tab === 'sdn') sdnView(body);
   else if (!nodes.length) mount(body, alertBox('info', 'Kein Host in dieser Auswahl ist online.'));
   else hostNetwork(body, ctx, nodes);
 }

@@ -35,16 +35,17 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections import deque
+from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)  # python3 -I does not add the script directory
 
 # pylint: disable=wrong-import-position
 import appliance as appliance_mod  # noqa: E402
 import inventory as inventory_mod  # noqa: E402
+import networks as networks_mod  # noqa: E402
 import pluginstore  # noqa: E402
 import pve  # noqa: E402
 import sso as sso_mod  # noqa: E402
@@ -407,7 +408,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 120
     disable_nagle_algorithm = True  # header and body are sent separately; otherwise 40 ms pause per answer
 
-    tls = files = limiter = keys = sso = inv = tenants = guard = settings = plugins = None
+    tls = files = limiter = keys = sso = inv = tenants = guard = settings = plugins = networks = None
     pool = None
     cap_cache = {}
     cap_lock = threading.Lock()
@@ -1412,10 +1413,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- plugins --------------------------------------------------------------------------
     def h_plugins(self, user, _m, _body, query):
-        """What the page has to load; with ?all=1 the whole store. Plugins extend the administration only."""
-        audit = self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify")
+        """What the page has to load; with ?all=1 the whole store."""
         if qs_get(query, "all") != "1":
-            return self.plugins.installed() if audit else []
+            return self.plugins.installed(self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify"))
         self.need(user, "Sys.Audit", "Sys.Modify")
         return self.plugins.list()
 
@@ -1433,6 +1433,47 @@ class Handler(BaseHTTPRequestHandler):
         self.need(user, "Sys.Modify")
         self.plugins.remove(m.group(1), qs_get(query, "data") == "1", user)
         return self.plugins.list()
+
+    def attachable(self, user):
+        """test(place, vlan): may the user attach instances to this network? (place: see networks.py)"""
+        tenants = self.tenants.all()
+        mine = {entry for tid, _role in self.guard.snapshot(tenants).memberships(user) for entry in tenants[tid].get("bridges", []) + tenants[tid].get("vnets", [])}
+        return lambda place, vlan: networks_mod.released(place, vlan) in mine or self.priv(user, "SDN.Use", networks_mod.acl_path(place, vlan))
+
+    def h_networks(self, user, _m, _body, _q):
+        """All named networks; users without rights for the whole inventory see those they may use."""
+        nets = sorted(self.networks.all().items(), key=lambda n: n[1]["name"].casefold())
+        if self.priv(user, "Sys.Audit") or self.priv(user, "Sys.Modify"):
+            return [dict(net, id=key) for key, net in nets]
+        out, allowed = [], self.attachable(user)
+        for key, net in nets:
+            places = [p for p in net["places"] if allowed(p, net["vlan"])]
+            if places:
+                out.append(dict({k: net[k] for k in ("name", "vlan", "cidr", "gateway")}, id=key, places=places))
+        return out
+
+    def h_networks_used(self, user, _m, _body, _q):
+        """How many instances use which bridge and VLAN."""
+        self.need(user, "Sys.Audit", "Sys.Modify")
+
+        def read(g):
+            path = "/nodes/%s/%s/%s/config" % (q(g["node"]), g["type"], g["vmid"])
+            try:
+                config = self.inv.connection(g["connection"]).call("GET", path, node=g["node"], timeout=20)
+            except (PveError, ApiError):
+                return ()
+            return {(g["connection"], g["node"], card["bridge"], card["tag"]) for card in networks_mod.cards(config or {}) if card["bridge"]}
+
+        count = Counter(place for places in self.pool.map(read, [g for g in self.inv.guests() if not g.get("template")]) for place in places)
+        return [dict(zip(("connection", "node", "bridge", "vlan"), place), count=n) for place, n in count.items()]
+
+    def h_network_write(self, user, m, body, _q):
+        self.need(user, "Sys.Modify")
+        key = m.group(1) or None
+        if self.method == "DELETE":
+            self.networks.remove(key)
+            return {"removed": True}
+        return self.networks.save(key, body)
 
     def h_network_labels(self, user, _m, body, _q):
         if self.method == "GET":
@@ -1623,6 +1664,10 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if gate is not None:
                 gate.finish(resp is not None and 200 <= resp.status < 300)
+        if self.command in ("POST", "PUT") and (create or guest_op) and 200 <= resp.status < 300:
+            with contextlib.suppress(ApiError):
+                params = tenancy.parse_params(query, body, ctype)
+                self.networks.given(cid, params.get("vmid") if create else guest_op.group(3), params)
         try:
             self._relay(resp)
         except (OSError, http.client.HTTPException):
@@ -1906,6 +1951,11 @@ Handler.ROUTES = [(method, re.compile("^" + pattern + "$"), getattr(Handler, nam
     ("POST", "/cloud/plugins/(" + pluginstore.ID + ")", "h_plugin_install", True),
     ("DELETE", "/cloud/plugins/(" + pluginstore.ID + ")", "h_plugin_remove", True),
     ("GET", "/cloud/appliance", "h_appliance", True),
+    ("GET", "/cloud/networks", "h_networks", True),
+    ("GET", "/cloud/networks/used", "h_networks_used", True),
+    ("POST", "/cloud/networks()", "h_network_write", True),
+    ("PUT", "/cloud/networks/([0-9a-f]+)", "h_network_write", True),
+    ("DELETE", "/cloud/networks/([0-9a-f]+)", "h_network_write", True),
     ("GET", "/cloud/network-labels", "h_network_labels", True),
     ("PUT", "/cloud/network-labels", "h_network_labels", True),
     ("PUT", "/cloud/appliance/settings", "h_appliance_settings", True),
@@ -1949,6 +1999,7 @@ def build(state_dir=None):
     sso.on_change = inv.request_sync
     inv.on_synced = Handler.clear_caps
     Handler.sso, Handler.inv = sso, inv
+    Handler.networks = networks_mod.Networks(Handler.settings, inv)
     Handler.tenants = tenancy.TenantStore(state)
     Handler.guard = tenancy.Guard(Handler.tenants, inv, sso)
     Handler.keys = KeyStore(state)

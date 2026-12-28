@@ -6,9 +6,7 @@
 //   firewall: { … }                                                 kind of firewall, see firewallPlugin in firewalls/client.js
 //   hosts: async () => kind                                         devices for the pages „Hosts & Cluster“ and „Hosts“, see deviceKinds in views/devices.js
 //   backupActions: () => [button]                                   buttons for the page „Backups“
-//   networks: async () => collect(devices, read)                    networks and addresses for the plugin „IP-Übersicht“:
-//     networks [{ cidr, name, where, gateway, vlan, pool, scope }]  pool: [[first, last]] of the DHCP; `scope`: closed network inside of a host
-//     hosts [{ ip, name, kind, detail, href, mac, scope }]          kind: vm, ct, node, firewall, lease, reservation, vmware, docker
+//   freeAddress: ({ node, bridge, tag, ip, vmid, card }) => answer   subnet and next free address of a network, see Scan.free of netmap
 // }
 
 import { cloud } from './api.js';
@@ -49,19 +47,4 @@ export function extensions(point, ...args) {
       return [];
     }
   });
-}
-
-/** For the extension point „networks“: joins what `read(device)` returns; devices that do not answer are named in `errors`. */
-export async function collect(devices, read) {
-  const out = { networks: [], hosts: [], errors: [] };
-  await Promise.all(devices.map(async (device) => {
-    try {
-      const { networks, hosts } = await read(device);
-      out.networks.push(...networks);
-      out.hosts.push(...hosts);
-    } catch (e) {
-      out.errors.push(`${device.name}: ${e.message}`);
-    }
-  }));
-  return out;
 }

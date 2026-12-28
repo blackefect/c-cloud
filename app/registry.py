@@ -30,6 +30,10 @@ class Registry:
     def forget(self, key):
         """Called after an entry was removed."""
 
+    def known(self, _entry):
+        """Networks and addresses a device knows, for the plugin "netmap" (rows: see its backend.py)."""
+        return [], []
+
     def handle(self, req, user, m, body, _q):
         """Handler for the registered devices; without an id: list or add."""
         req.need(user, *(("Sys.Audit", "Sys.Modify") if req.method == "GET" else ("Sys.Modify",)))

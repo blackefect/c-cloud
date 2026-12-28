@@ -108,18 +108,32 @@ sich die Limits nicht mehr über Port 8006 umgehen.
 * **Linux-VLANs**: Eine VLAN-Schnittstelle des Hosts wie `vmbr0.21` (Raw-Device `vmbr0` oder ein
   Port von `vmbr0`) wird als `<cid>/vmbr0/21` freigegeben → ACL `PVESDNUser` auf
   `/sdn/zones/localnetwork/vmbr0/21` ohne Vererbung. Mandanten-Benutzer wählen beim Erstellen das
-  VLAN direkt als Netzwerk; die Netzwerkkarte erhält `bridge=vmbr0,tag=21`. Freie VLAN-Tags können
-  sie nicht setzen. VLANs ohne Schnittstelle auf dem Host lassen sich weiterhin von Hand eintragen.
+  VLAN direkt als Netzwerk; die Netzwerkkarte erhält `bridge=vmbr0,tag=21`. VLANs ohne Schnittstelle
+  auf dem Host stehen zur Auswahl, sobald es dafür ein benanntes Netz gibt.
 
-## Wartungsmodus, Ordner, Netzwerknamen
+## Netze
+
+`networks.py` verwaltet benannte Netze (`/cloud/networks`, Abschnitt `networks` der `settings.json`): Name, VLAN,
+Orte, Subnetz, Gateway, Adressbereich, Notiz. Ein Ort ist `<cid>/<bridge>` (auf allen Hosts der Verbindung),
+`<cid>/<bridge>@<host>` (nur auf einem, etwa bei Bridges ohne Anschluss nach außen) oder `<cid>/<zone>/<vnet>`.
+Zu Ort und VLAN gehört höchstens ein Netz.
+
+* Die Oberfläche (`views/nets.js`) bietet überall dieselbe Auswahl: die Bridges, VLANs und VNets des Hosts und
+  die benannten Netze darauf. Vorausgewählt ist die erste Bridge. An Proxmox VE gehen wie bisher `bridge` und `tag`.
+* Benutzer ohne `Sys.Audit` und `Sys.Modify` sehen nur Netze, die ihr Mandant verwenden darf (Freigabe oder
+  `SDN.Use`), ohne Notiz und Adressbereich.
+* Das Gateway merkt sich 15 Minuten lang jede feste Adresse, die es in einer Netzwerkkarte setzt. Bis die
+  Instanz in der IP-Übersicht erscheint, gilt die Adresse dadurch schon als vergeben.
+* Ältere Namen je Host und Schnittstelle (`/cloud/network-labels`) werden weiter angezeigt und beim Benennen
+  als Vorschlag übernommen.
+
+## Wartungsmodus, Ordner
 
 * **Wartungsmodus** (`/cloud/maintenance/<knoten>`): Die Appliance verschiebt die Instanzen eines Hosts
   nacheinander auf den Zielhost und verfolgt die Aufgaben. Solange er aktiv ist, lehnt das Gateway
   Erstellen, Klonen, Wiederherstellen und Migration auf diesen Host ab, und die Platzierung lässt ihn aus.
 * **Instanzordner** (`/cloud/instance-folders`) sind eine persönliche Ansicht je Benutzer und haben
   keine Wirkung auf Rechte oder Hosts.
-* **Netzwerknamen** (`/cloud/network-labels`) sind Anzeigenamen je Host und Schnittstelle, z. B.
-  „Office-LAN“ für `vmbr0`.
 
 ## Plugins
 
@@ -127,7 +141,7 @@ Ein Plugin ist ein Ordner `<id>/` und erweitert die laufende Appliance um API-Ro
 
 | Datei | Inhalt |
 |---|---|
-| `plugin.json` | `id`, `name`, `version`, `description`, `icon`, `requires` (kleinste Version der Appliance), `data` (Abschnitt der `secrets.json`, der dem Plugin gehört) |
+| `plugin.json` | `id`, `name`, `version`, `description`, `icon`, `requires` (kleinste Version der Appliance), `data` (Abschnitt der `secrets.json`, der dem Plugin gehört), `everyone` (`true`: die Oberfläche lädt das Plugin auch für Benutzer ohne Rechte auf das Inventar) |
 | `backend.py` | Klasse `Plugin(app)` mit `routes`: Methode, Pfadmuster, Name der aufgerufenen Funktion |
 | `www/main.js` | Menüeinträge, Seiten und Erweiterungen vorhandener Seiten; ausgeliefert unter `/plugins/<id>/`. Aufbau: Kommentar in `assets/js/plugins.js` |
 
@@ -140,7 +154,9 @@ Gemeinsame Teile für Plugins:
   `hosts` (Name, Symbol, Dialog, Statusabfrage, zusätzliche Aktionen). Tabelle, Menü, Kopfzeile und Status
   sind für alle Geräte und für Proxmox-VE-Verbindungen dieselben.
 * `public()` eines Plugins ergänzt `config.json`, das auch die Anmeldeseite liest (z. B. das Design).
-* Der Erweiterungspunkt `networks` in `main.js` meldet Netze und Adressen an die IP-Übersicht.
+* `known(entry)` einer `Registry` meldet Netze und Adressen eines Geräts an die IP-Übersicht.
+* Der Erweiterungspunkt `freeAddress` in `main.js` nennt Subnetz, Gateway und nächste freie Adresse eines
+  Netzes; die IP-Übersicht stellt ihn bereit.
 
 `pluginstore.py` kennt zwei Quellen: die mitgelieferten Pakete (`app/plugins`) und den Online-Katalog,
 das Archiv des GitHub-Repositorys (`plugin_catalog`, leer = aus). Der Katalog wird nur auf Anforderung
@@ -200,8 +216,8 @@ warten auf das Ende der Aufgabe in vSphere und melden deren Fehler.
 ### IP-Übersicht
 
 `GET /cloud/netmap` liest mit dem Token des Benutzers Netzwerke der Hosts, SDN, Konfigurationen und Adressen
-der Instanzen (Gast-Agent, Container) und hält das Ergebnis 45 Sekunden. Im Browser führt `model.js` das mit
-den Meldungen der anderen Plugins zusammen:
+der Instanzen (Gast-Agent, Container), dazu die Meldungen der Firewalls, VMware- und Docker-Hosts, und hält das
+Ergebnis 45 Sekunden. Im Browser fasst `model.js` alles zusammen:
 
 * Eine Adresse gehört zum kleinsten passenden Netz. Unbekannte Netze ergeben sich aus der Netzmaske der
   Instanzen.
@@ -209,7 +225,12 @@ den Meldungen der anderen Plugins zusammen:
   sind keine Überschneidung.
 * Doppelt vergeben ist eine Adresse, wenn verschiedene Geräte sie melden, erkennbar an Instanz oder
   MAC-Adresse. Firewall, Host und Instanz können dasselbe Gerät sein.
-* Namen und Notizen stehen in `secrets.json`, Abschnitt `netmap`.
+* Namen und Notizen von Adressen stehen in `secrets.json`, Abschnitt `netmap`, die der Netze in
+  `settings.json`.
+
+`GET /cloud/netmap/free` nennt für Host, Bridge und VLAN die nächste freie Adresse. Grundlage ist ein Durchlauf
+mit dem Dienstkonto, damit auch Adressen zählen, die der Benutzer nicht sehen darf. Fragen darf nur, wer das Netz
+verwenden darf; wem eine belegte Adresse gehört, erfahren nur Benutzer mit Rechten auf das Inventar.
 
 ### Designs
 
@@ -294,7 +315,7 @@ Schlüssel wird nie an den Browser gegeben.
 ```
 /app/                  Programm (server.py, Module, www/)
 /data/                 Docker-Volume pve-cloud-data – alles, was die Appliance weiß:
-  settings.json        Name, Adressen, Status der Ersteinrichtung, Netzwerknamen, Wartungsmodus
+  settings.json        Name, Adressen, Status der Ersteinrichtung, Netze, Wartungsmodus
   sso.json             Benutzer, Gruppen, Rollen, Berechtigungen
   connections.json     Verbindungen, Endpunkte, Fingerabdrücke
   secrets.json         Token-Geheimnisse (0600)
@@ -313,6 +334,7 @@ Schlüssel wird nie an den Browser gegeben.
 │   ├── inventory.py, pve.py     Verbindungen, Synchronisation, Platzierung; HTTP-Client mit Pinning
 │   ├── sso.py, pveroles.py      Benutzer, Gruppen, Rollen, Berechtigungen, TOTP
 │   ├── tenancy.py               Mandanten: Freigaben, Limits, Prüfung der Anfragen
+│   ├── networks.py              benannte Netze, gerade vergebene Adressen
 │   ├── appliance.py, common.py  Einstellungen, Zertifikat, Sicherung; gemeinsame Hilfen
 │   ├── pluginstore.py           Plugin-Store: Pakete, Online-Katalog, Installation
 │   ├── registry.py, firewalls.py  gemeinsame Teile für Plugins mit Geräten bzw. Firewalls

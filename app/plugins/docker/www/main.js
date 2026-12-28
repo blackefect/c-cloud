@@ -1,7 +1,7 @@
 // Docker: what the plugin adds to the appliance
 
-import { can, cloud } from '/assets/js/api.js';
-import { collect, loadStyle } from '/assets/js/plugins.js';
+import { can } from '/assets/js/api.js';
+import { loadStyle } from '/assets/js/plugins.js';
 
 const page = (file, name) => async () => {
   await loadStyle('/plugins/docker/style.css');
@@ -16,9 +16,4 @@ export default {
     '/docker/:id?/:tab?': page('page', 'dockerPage'),
   },
   hosts: async () => (await import('./connect.js')).docker,
-  async networks() {
-    if (!can('appliance', 'Sys.Audit')) return null;
-    const { addresses } = await import('./model.js');
-    return collect(await cloud.get('/cloud/docker'), async (e) => addresses(e, ...await Promise.all(['networks', 'containers/json'].map((path) => cloud.get(`/cloud/docker/${e.id}/api/${path}`)))));
-  },
 };

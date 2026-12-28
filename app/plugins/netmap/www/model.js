@@ -1,4 +1,4 @@
-// IP overview: joins the rows of the appliance and of other plugins to networks with their addresses
+// IP overview: joins the rows of a scan (see backend.py) to networks with their addresses
 
 import { groupBy, inNet, ipNumber, isIp6, sortBy, uniq } from '/assets/js/util.js';
 
@@ -51,11 +51,11 @@ function entryOf(ip, rows, notes, scope) {
 }
 
 /**
- * parts: [{ networks, hosts }], scan.silent: instances without a known address, notes: { address or network: { name, note } }.
+ * silent: instances without a known address, notes: { address: { name, note } }, named: networks an administrator has named.
  * Returns { nets, entries, conflicts, silent }; every address is an entry of exactly one network, `rest` holds those without.
  */
-export function build({ parts, silent, notes }) {
-  const hosts = parts.flatMap((p) => p.hosts).filter((row) => ipNumber(row.ip) && !INTERNAL.test(row.ip)).map((row) => ({ ...row, ip: canonical(row.ip), mac: lower(row.mac) }));
+export function build({ networks, hosts: devices, silent, notes, named }) {
+  const hosts = devices.filter((row) => ipNumber(row.ip) && !INTERNAL.test(row.ip)).map((row) => ({ ...row, ip: canonical(row.ip), mac: lower(row.mac) }));
 
   // Instances that do not tell their address: maybe a firewall has assigned one to the MAC address
   const cards = new Map(silent.flatMap((g) => g.cards.filter((c) => c.mac).map((c) => [c.mac, { ...c, g }])));
@@ -66,10 +66,9 @@ export function build({ parts, silent, notes }) {
     hosts.push({ ...card, ip: row.ip });
   }
 
-  // Networks: known ones, those of the address and netmask of a device and those with a note
-  const rows = parts.flatMap((p) => p.networks).concat(
-    hosts.filter((x) => x.bits && !x.scope).map((x) => ({ cidr: `${x.ip}/${x.bits}`, name: x.net, vlan: x.vlan, segment: x.segment, gateway: x.gateway, derived: true })),
-    Object.keys(notes).filter((key) => key.includes('/')).map((cidr) => ({ cidr, segment: null })),
+  // Networks: known ones and those of the address and netmask of a device
+  const rows = networks.concat(
+    hosts.filter((x) => x.bits && !x.scope).map((x) => ({ cidr: `${x.ip}/${x.bits}`, name: x.net, vlan: x.vlan, segment: x.segment, gateway: x.gateway, place: x.place, tag: x.tag, known: x.known, derived: true })),
   ).map((row) => ({ ...row, parsed: parseNet(row.cidr) })).filter((row) => row.parsed && !INTERNAL.test(row.cidr));
   let nets = [];
   for (const [cidr, all] of groupBy(rows, (row) => row.parsed.cidr)) {
@@ -78,18 +77,20 @@ export function build({ parts, silent, notes }) {
     const place = (row) => (row.scope ? `#${row.scope}` : segments.length > 1 && row.segment ? row.segment : '');
     for (const [key, list] of groupBy(all, place)) {
       const known = list.filter((row) => !row.derived);
-      const names = sortBy(uniq((known.some((row) => row.name) ? known : list).map((row) => row.name).filter(Boolean)), (name) => name.toLowerCase());
+      const mine = uniq(list.map((row) => row.known).filter(Boolean)).map((id) => named.find((net) => net.id === id)).filter(Boolean);
+      const names = mine.length ? mine.map((net) => net.name) : sortBy(uniq((known.some((row) => row.name) ? known : list).map((row) => row.name).filter(Boolean)), (name) => name.toLowerCase());
       const scope = key.startsWith('#') ? key.slice(1) : '';
       nets.push({
-        ...all[0].parsed, cidr, scope, segment: key && !scope ? key : '', note: scope ? null : notes[cidr] || null, names, where: sortBy(uniq(known.map((row) => row.where).filter(Boolean)), (text) => text),
+        ...all[0].parsed, cidr, scope, segment: key && !scope ? key : '', named: mine, range: list.map((row) => row.range).find(Boolean) || null, names, where: sortBy(uniq(known.map((row) => row.where).filter(Boolean)), (text) => text),
         vlans: uniq(list.map((row) => row.vlan).filter(Boolean)), gateway: canonical(list.map((row) => row.gateway).find((ip) => ip && inNet(ip, cidr))) || null,
+        places: list.filter((row) => row.place), // where cards are attached to it
         pools: uniq(list.flatMap((row) => row.pool || []).filter((range) => range.every((ip) => ipNumber(ip))).map(String)).map((range) => range.split(',')), derived: !known.length, found: [],
       });
     }
   }
   nets.sort((a, b) => (!!a.scope - !!b.scope) || a.size - b.size || (a.base < b.base ? -1 : a.base > b.base ? 1 : a.bits - b.bits) || `${a.scope}${a.segment}`.localeCompare(`${b.scope}${b.segment}`));
 
-  const rest = { cidr: null, names: ['Ohne bekanntes Netz'], where: [], vlans: [], pools: [], scope: '', segment: '', found: [] };
+  const rest = { cidr: null, names: ['Ohne bekanntes Netz'], where: [], vlans: [], pools: [], named: [], places: [], scope: '', segment: '', found: [] };
   const netFor = (row) => {
     const fits = nets.filter((net) => net.scope === (row.scope || '') && inNet(row.ip, net.cidr));
     const own = fits.filter((net) => !net.segment || net.segment === row.segment);
@@ -98,7 +99,6 @@ export function build({ parts, silent, notes }) {
   for (const net of nets) if (net.gateway) net.found.push({ ip: net.gateway, kind: 'gateway', name: 'Gateway' });
   for (const row of hosts) netFor(row).found.push(row);
   for (const [ip, note] of Object.entries(notes)) {
-    if (ip.includes('/')) continue;
     const net = netFor({ ip });
     if (!net.found.some((row) => row.ip === ip && row.kind !== 'gateway')) net.found.push({ ip, kind: 'note', name: note.name });
   }
@@ -106,7 +106,7 @@ export function build({ parts, silent, notes }) {
   for (const net of nets) {
     net.entries = [...groupBy(net.found, (row) => row.ip)].map(([ip, list]) => ({ ...entryOf(ip, list, notes, net.scope), net })).sort((a, b) => a.size - b.size || (a.num < b.num ? -1 : 1));
     net.byNumber = new Map(net.entries.map((e) => [e.num, e]));
-    net.title = net.note?.name || net.names.slice(0, 2).join(', ') || net.vlans.map((v) => `VLAN ${v}`).join(', ');
+    net.title = net.names.slice(0, 2).join(', ') || net.vlans.map((v) => `VLAN ${v}`).join(', ');
     net.key = net.cidr ? [net.cidr.replace('/', '_'), net.scope || net.segment].filter(Boolean).join('~') : 'ohne';
     delete net.found;
   }
@@ -124,9 +124,9 @@ export function usable({ base, bits, size }) {
 export const capacity = (net) => { const [from, to] = usable(net); return Number(to - from + 1n); };
 export const inPool = (net, n) => net.pools.some(([from, to]) => n >= ipNumber(from)[0] && n <= ipNumber(to)[0]);
 
-/** First address nobody uses and no DHCP server assigns, null if there is none. */
+/** First address nobody uses and no DHCP server assigns, null if there is none; the same as Scan.free on the server. */
 export function nextFree(net) {
-  const [from, to] = usable(net);
+  const [from, to] = net.range ? net.range.map((ip) => ipNumber(ip)[0]) : usable(net);
   for (let n = from; n <= to && n - from < 70000n; n++) if (!net.byNumber.has(n) && !inPool(net, n)) return ipText(n, net.size);
   return null;
 }

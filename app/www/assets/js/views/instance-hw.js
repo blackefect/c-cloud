@@ -2,13 +2,12 @@
 
 import { h, mount, btn, card, cell2, createTable, menuButton, moreMenu, refreshBtn, formDialog, confirmAction, toastOk, alertBox, badge, icon, emptyState, createForm, infoDialog } from '../ui.js';
 import { api, errorText } from '../api.js';
-import { trackTask, myTenant, fetchNicIps } from '../store.js';
+import { trackTask, connectionOfNode, fetchNicIps } from '../store.js';
 import { canModify, loadFirewalls } from '../firewalls/client.js';
 import { guestActions } from '../firewalls/instance.js';
 import { buildPropString, buildQemuNet, CPU_TYPES, decodeSshKeys, encodeSshKeys, fmtBytes, guestUrl, isIp4, parsePropString, parseQemuNet, parseSize, parseSshKeys, updateParams, validSshKey, volName } from '../util.js';
-import {
-  bridgeOptions, storageOptions, isoOptions, sshKeysControl, splitNetChoice, netChoice, isFixedVlan, ipFields, ipConfig,
-} from './common.js';
+import { storageOptions, isoOptions, sshKeysControl } from './common.js';
+import { addressHelp, bridgeOptions, findNet, ipConfig, ipFields, namedNets, netChoice, netText, splitNetChoice } from './nets.js';
 import { powerAction } from './guest-actions.js';
 
 const DISK_RE = /^(ide|sata|scsi|virtio)(\d+)$/;
@@ -209,31 +208,35 @@ export async function hardwareTab(el, inst) {
     });
   };
 
-  // Network of a NIC: "bridge" with an optional VLAN tag, or "bridge/tag" (Linux VLAN / VLAN of the tenant).
-  // Tenant members only choose among the networks released to their tenant.
-  const netFields = (net, half) => {
-    const choice = netChoice(net.bridge, net.tag);
-    return [
-      { name: 'bridge', label: 'Bridge / Netzwerk', type: 'select', options: () => bridgeOptions(node, choice), value: choice, required: true, half },
-      { name: 'tag', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, half: true, showIf: (v) => !myTenant() && !isFixedVlan(v.bridge) },
-    ];
+  let nets = []; // named networks
+  /** Network of a card in the table: its name with bridge and VLAN. */
+  const netCell = ({ bridge, tag }) => {
+    const net = findNet(nets, connectionOfNode(node), node, bridge, tag);
+    return [strong(net?.name || bridge || '–'), net && `· ${bridge}`, tag && `· VLAN ${tag}`];
   };
   const firewallField = (net) => ({ name: 'firewall', type: 'checkbox', label: 'Firewall aktivieren', value: net.firewall === undefined && !net.bridge ? true : on(net.firewall) });
   /** Values of the dialog common to both types; empty ones drop out of the property string. */
-  const nicValues = (v) => ({ ...splitNetChoice(v.bridge, v.tag), rate: v.rate || '', mtu: v.mtu || '', firewall: v.firewall ? 1 : '' });
+  const nicValues = (v) => ({ ...splitNetChoice(v.bridge), rate: v.rate || '', mtu: v.mtu || '', firewall: v.firewall ? 1 : '' });
 
   /** Dialog of a network card; without `key` a new one is added. */
   const nicDialog = (key) => {
     const slot = key || nextFree('net', 32);
     const idx = Number(slot.slice(3));
     const net = vm ? parseQemuNet(eff(slot)) : props(slot);
-    const ip = ipFields(key ? net : { ip: idx === 0 ? 'dhcp' : '' });
+    let choice = netChoice(net.bridge, net.tag);
+    const help = addressHelp({ node, ...(key && { vmid: inst.g().vmid, card: idx }), choice: () => choice, propose: !key, gateway: idx === 0 || !!net.gw, fields: !vm });
+    const ip = help.watch(ipFields(key ? net : { ip: idx === 0 ? 'dhcp' : '' }));
+    const select = (form) => { choice = form.get('bridge'); help.load(form); };
+    const netFields = [
+      { name: 'bridge', label: 'Netzwerk', type: 'select', options: () => bridgeOptions(node, choice), value: choice, required: true, half: !vm, onLoad: select, onChange: (_v, form) => select(form) },
+      help.panel,
+    ];
     return formDialog({
       title: !key ? 'Netzwerkkarte hinzufügen' : vm ? `Netzwerkkarte ${key}` : `Netzwerk ${key}`, icon: 'network', size: vm ? undefined : 'lg',
       submitText: key ? 'Speichern' : 'Hinzufügen', done: !key ? 'Netzwerkkarte hinzugefügt' : vm ? 'Netzwerkkarte gespeichert' : 'Netzwerk gespeichert',
       fields: vm ? [
         { name: 'model', label: 'Modell', type: 'select', options: [['virtio', 'VirtIO (paravirtualisiert, empfohlen)'], ['e1000', 'Intel E1000'], ['e1000e', 'Intel E1000E'], ['rtl8139', 'Realtek RTL8139'], ['vmxnet3', 'VMware vmxnet3']], value: net.model },
-        ...netFields(net),
+        ...netFields,
         { ...RATE, value: net.rate },
         { ...MAC, name: 'macaddr', value: net.macaddr },
         { name: 'mtu', label: 'MTU', type: 'number', min: 1, max: 65520, optional: true, value: net.mtu, half: true, help: '1 = MTU der Bridge übernehmen' },
@@ -241,7 +244,7 @@ export async function hardwareTab(el, inst) {
         { name: 'link_down', type: 'checkbox', label: 'Verbindung getrennt (Kabel gezogen)', value: on(net.link_down) },
       ] : [
         { name: 'name', label: 'Name im Container', required: true, value: net.name || `eth${idx}`, half: true, pattern: /^[a-zA-Z0-9_.-]{1,15}$/ },
-        ...netFields(net, true),
+        ...netFields,
         { ...MAC, name: 'hwaddr', value: net.hwaddr },
         { type: 'section', label: 'IPv4' }, ip.v4, ip.ip, ip.gw,
         { type: 'section', label: 'IPv6' }, ip.v6, ip.ip6, ip.gw6,
@@ -398,7 +401,7 @@ export async function hardwareTab(el, inst) {
         }),
         ...sortKeys(/^net\d+$/).map((key) => nicRow(key, (v) => {
           const n = parseQemuNet(v);
-          return spaced(strong(n.bridge || '–'), `· ${n.model}`, n.tag && `· VLAN ${n.tag}`, '·', mono(n.macaddr || ''), on(n.firewall) && badge('Firewall', 'success'), on(n.link_down) && badge('getrennt', 'warning'));
+          return spaced(...netCell(n), `· ${n.model}`, '·', mono(n.macaddr || ''), on(n.firewall) && badge('Firewall', 'success'), on(n.link_down) && badge('getrennt', 'warning'));
         })),
         ...sortKeys(/^(serial|usb|hostpci|parallel)\d+$|^(rng0|audio0|watchdog|ivshmem)$/).map((key) => {
           const label = { serial: 'Serielle Schnittstelle', usb: 'USB-Gerät', hostpci: 'PCI-Gerät' }[key.replace(/\d+$/, '')] || key;
@@ -454,7 +457,7 @@ export async function hardwareTab(el, inst) {
         }),
         ...sortKeys(/^net\d+$/).map((key) => nicRow(key, (v) => {
           const n = parsePropString(v);
-          return spaced(strong(`${n.name || key} → ${n.bridge || '–'}`), n.tag && `· VLAN ${n.tag}`, `· IPv4: ${n.ip || 'keine'}${n.gw ? ` (GW ${n.gw})` : ''}`, n.ip6 && `· IPv6: ${n.ip6}`, on(n.firewall) && badge('Firewall', 'success'));
+          return spaced(`${n.name || key} →`, ...netCell(n), `· IPv4: ${n.ip || 'keine'}${n.gw ? ` (GW ${n.gw})` : ''}`, n.ip6 && `· IPv6: ${n.ip6}`, on(n.firewall) && badge('Firewall', 'success'));
         })),
         { key: 'dns', label: 'DNS', icon: 'globe', value: `Server: ${eff('nameserver') || 'vom Host'} · Suchdomäne: ${eff('searchdomain') || 'vom Host'}`, pending: isPending('nameserver', 'searchdomain'), actions: edit(editLxcDns) },
       ];
@@ -462,7 +465,8 @@ export async function hardwareTab(el, inst) {
   }
 
   const load = () => table.load(async () => {
-    const list = (await api.get(`${base}/pending`)) || [];
+    const [list, named] = await Promise.all([api.get(`${base}/pending`).then((l) => l || []), namedNets()]);
+    nets = named;
     entries = new Map(list.map((e) => [e.key, e]));
     const changed = list.filter((e) => e.pending !== undefined || e.delete).map((e) => e.key);
     mount(alertHost, changed.length ? h('div', { class: 'mb-16' }, alertBox('warning',
@@ -519,9 +523,9 @@ async function addCloudInitDrive(inst, used) {
    Cloud-Init tab
    ------------------------------------------------------------------------ */
 export function cloudInitTab(el, inst) {
-  const { base } = inst;
+  const { base, node } = inst;
 
-  const render = () => {
+  const render = async () => {
     const c = inst.config;
     const drive = Object.keys(c).find((k) => DISK_RE.test(k) && isCloudInit(c[k]));
     if (!drive) {
@@ -535,7 +539,9 @@ export function cloudInitTab(el, inst) {
       return;
     }
     const nets = Object.keys(c).filter((k) => /^net\d+$/.test(k)).sort(byNumber);
+    const named = await namedNets();
     const suffix = (net) => `_${net.slice(3)}`;
+    const helps = [];
     const form = createForm([
       { type: 'section', label: 'Zugang' },
       { name: 'ciuser', label: 'Benutzername', optional: true, placeholder: 'Standard des Images (z. B. debian, ubuntu)', half: true },
@@ -549,9 +555,11 @@ export function cloudInitTab(el, inst) {
       { type: 'section', label: 'Netzwerk' },
       ...nets.flatMap((net) => {
         const nic = parseQemuNet(c[net]);
-        const f = ipFields(parsePropString(c[`ipconfig${net.slice(3)}`]), suffix(net));
+        const help = addressHelp({ node, vmid: inst.g().vmid, card: Number(net.slice(3)), sfx: suffix(net), choice: () => netChoice(nic.bridge, nic.tag), gateway: net === nets[0], select: false });
+        const f = help.watch(ipFields(parsePropString(c[`ipconfig${net.slice(3)}`]), suffix(net)));
+        helps.push(help);
         return [
-          { type: 'info', content: h('div', { class: 'strong' }, `${net} · ${nic.bridge || ''}${nic.tag ? ` · VLAN ${nic.tag}` : ''}`) },
+          { type: 'info', content: h('div', { class: 'strong' }, `${net} · ${netText(named, node, netChoice(nic.bridge, nic.tag))}`) }, help.panel,
           { ...f.v4, half: true }, { ...f.v6, half: true }, f.ip, f.gw, f.ip6, f.gw6,
         ];
       }),
@@ -560,6 +568,7 @@ export function cloudInitTab(el, inst) {
       { name: 'searchdomain', label: 'Suchdomäne', optional: true, placeholder: 'vom Host übernehmen', half: true },
       c.cicustom ? { type: 'info', content: alertBox('info', `Benutzerdefinierte Cloud-Init-Dateien aktiv: ${c.cicustom}`) } : null,
     ], { ciuser: c.ciuser, sshkeys: decodeSshKeys(c.sshkeys), ciupgrade: !off(c.ciupgrade), nameserver: c.nameserver, searchdomain: c.searchdomain });
+    for (const help of helps) help.load(form);
     const errBox = h('div', { class: 'hidden mb-alert' });
 
     const save = async () => {
@@ -599,5 +608,5 @@ export function cloudInitTab(el, inst) {
       footer: [h('span', { class: 'small' }, 'Änderungen werden beim nächsten Start der VM angewendet.'), btn('Speichern', { kind: 'primary', icon: 'check', onClick: save })],
     }));
   };
-  render();
+  return render();
 }

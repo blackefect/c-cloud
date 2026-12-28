@@ -5,7 +5,9 @@ expires; rejected credentials are not tried again, because vSphere locks account
 """
 
 import calendar
+import contextlib
 import http.client
+import ipaddress
 import re
 import threading
 import time
@@ -13,7 +15,7 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 import pve
-from common import ApiError
+from common import ApiError, q
 from pve import PveError
 from registry import Registry
 
@@ -422,7 +424,9 @@ class Plugin(Registry):
     def client(self, m, req, user, write=False):
         """Client for a request, after checking the privileges of the user."""
         req.need(user, *(("Sys.Modify",) if write else ("Sys.Audit", "Sys.Modify")))
-        entry = self.entry(m.group(1))
+        return self._client(self.entry(m.group(1)))
+
+    def _client(self, entry):
         with self._lock:
             client = self.clients.get(entry["id"])
             if client is None:
@@ -456,6 +460,23 @@ class Plugin(Registry):
         return saved
 
     # ---- reading
+    def known(self, entry):
+        """Addresses for the plugin "netmap"."""
+        data = self._client(entry).inventory()
+        vlans, link, networks, hosts = {n["name"]: n["vlan"] for n in data["networks"]}, "#/vmware/%s/" % entry["id"], [], []
+        for host in data["hosts"]:
+            for nic in host["nics"]:
+                with contextlib.suppress(ValueError):
+                    net = ipaddress.ip_network("%s/%s" % (nic["ip"], nic["netmask"]), strict=False)
+                    networks.append({"cidr": str(net), "name": nic["network"], "where": "%s (%s)" % (host["name"], nic["name"]), "vlan": nic["vlan"]})
+                    hosts.append({"ip": nic["ip"], "name": host["name"], "kind": "node", "detail": "ESXi · " + nic["name"], "mac": nic["mac"], "href": link + "hosts"})
+        for vm in data["vms"]:
+            for nic in vm["nics"]:
+                vlan = vlans.get(nic["network"])
+                detail = " · ".join(filter(None, ("VMware", nic["network"], vlan and "VLAN %s" % vlan)))
+                hosts += [{"ip": a["ip"], "name": vm["name"], "kind": "vmware", "detail": detail, "mac": nic["mac"], "href": link + "vm/" + q(vm["id"])} for a in nic["ips"]]
+        return networks, hosts
+
     def read(self, req, user, m, _body, query):
         client = self.client(m, req, user)
         data = client.inventory("fresh=1" in query)

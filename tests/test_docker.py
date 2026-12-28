@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import time
+import types
 
 import fakedocker
 
@@ -225,5 +226,21 @@ def run(check, admin, tenant):
     check("docker spares itself", {admin(*c)[0] for c in (("DELETE", base + "/api/containers/web"), ("POST", base + "/api/containers/%s/stop" % new["Id"][:12], {}), ("POST", base + "/recreate/web", {}))} == {409}
           and "deploy.sh" in job(admin("POST", base + "/update", {"containers": ["web"]}))["error"]
           and admin("GET", base + "/api/containers/json")[0] == 200)
+
+    # ---- what the plugin "netmap" learns from here
+    plugin = server.Handler.plugins.active["docker"]["plugin"]
+    answers = {"/networks": [{"Name": "bridge", "Id": "n0", "Driver": "bridge", "IPAM": {"Config": [{"Subnet": "172.17.0.0/16", "Gateway": "172.17.0.1"}]}},
+                             {"Name": "lan", "Id": "n1", "Driver": "macvlan", "IPAM": {"Config": [{"Subnet": "10.0.0.0/24", "Gateway": "10.0.0.1/24"}]}}, {"Name": "host", "Id": "n2", "IPAM": {"Config": None}}],
+               "/containers/json?all=1": [
+                   {"Id": "a", "Names": ["/web"], "State": "running", "Labels": None, "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.2", "MacAddress": "02:42:ac:11:00:02"}}}},
+                   {"Id": "b", "Names": ["/dns"], "State": "exited", "NetworkSettings": {"Networks": {"lan": {"IPAddress": "", "NetworkID": "", "IPAMConfig": {"IPv4Address": "10.0.0.53"}}}}},
+                   {"Id": "c", "Names": ["/x"], "State": "running", "Labels": {"c-cloud.helper": "1"}, "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.9"}}}}]}
+    plugin._host = lambda _entry: types.SimpleNamespace(call=lambda _method, path: answers[path])
+    networks, hosts = plugin.known(plugin.entry(row["id"]))
+    del plugin._host
+    own = "docker:" + row["id"]
+    check("docker addresses", [(n["name"], n["cidr"], n["gateway"], n["scope"]) for n in networks] == [("bridge", "172.17.0.0/16", "172.17.0.1", own), ("lan", "10.0.0.0/24", "10.0.0.1", None)]
+          and [(r["name"], r["ip"], r.get("scope"), r.get("running")) for r in hosts] == [("Eins", "127.0.0.1", None, None), ("web", "172.17.0.2", own, True), ("dns", "10.0.0.53", None, False)]
+          and hosts[1]["href"] == "#/docker/%s/container/web" % row["id"])
     check("docker removed", admin("DELETE", base)[0] == 200 and admin("GET", base + "/stacks")[0] == 404 and admin("DELETE", "/cloud/plugins/docker")[0] == 200)
     dock.stop()

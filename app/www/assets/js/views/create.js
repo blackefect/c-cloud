@@ -7,11 +7,11 @@ import { api, cloud, waitTask, taskPath, errorText, can, context, connectionName
 import {
   hostView, resources, onlineNodes, appConfig, connectionOfNode, showTaskLog, refreshClusterTasks, tenancy, loadTenancy, myTenant, tenantById, tenantOfPool,
 } from '../store.js';
-import { buildPropString, buildQemuNet, CPU_TYPES, enc, encodeSshKeys, fmtBytes, guestName, guestUrl, isUpid, parsePropString, parseQemuNet, parseSize, parseSshKeys, sleep, sortBy, splitTags, validSshKey, volName, ipv4Net } from '../util.js';
+import { buildPropString, buildQemuNet, CPU_TYPES, enc, encodeSshKeys, fmtBytes, guestName, guestUrl, isUpid, parsePropString, parseQemuNet, parseSize, parseSshKeys, sleep, sortBy, splitTags, validSshKey, volName } from '../util.js';
 import {
-  bridgeOptions, storageList, storageOptions, contentList, isoOptions, poolOptions, nextId, sshKeysControl, vmidValidator,
-  splitNetChoice, netChoice, isFixedVlan, hostInterfaces, linuxVlans, ipFields, ipConfig,
+  storageList, storageOptions, contentList, isoOptions, poolOptions, nextId, sshKeysControl, vmidValidator,
 } from './common.js';
+import { addressHelp, bridgeOptions, ipConfig, ipFields, namedNets, netChoice, netText, prepareAddresses, splitNetChoice, takenBy } from './nets.js';
 import { CLOUD_IMAGES, AGENT_SNIPPET, catalogByFile, osMonogram, parseCtTemplate } from './catalog.js';
 import { tenantRemaining } from './tenants.js';
 
@@ -99,7 +99,7 @@ export default async function createPage(ctx) {
     ct: null, // { volid } | { apl }
     ctStorage: '',
     flavor: defFlavor.id, cores: defFlavor.cores, memory: gib(defFlavor.memory), disk: defFlavor.disk, swap: 512,
-    bridge: '', vlan: '', firewall: true,
+    bridge: '', address: {}, firewall: true,
     v4: 'dhcp', ip: '', gw: '', v6: 'none', ip6: '', gw6: '', nameserver: '', searchdomain: '',
     name: '', user: '', userTouched: false, password: '', sshkeys: '', ciupgrade: false,
     vmid: null, storage: '', pool: presetTenant?.id || '', tags: '', description: '',
@@ -115,10 +115,9 @@ export default async function createPage(ctx) {
   const isVm = () => st.kind === 'vm';
   const usesCloudInit = () => isVm() && (st.source === 'image' || (st.source === 'template' && st.templateInfo?.hasCi));
   const usesIpConfig = () => !isVm() || usesCloudInit();
-  // network of the NIC: "bridge" (+ optional VLAN tag) or "bridge/tag" (Linux VLAN / VLAN of the tenant);
-  // tenant members only get the networks of their tenant, without free VLAN tags
-  const nicNet = () => splitNetChoice(st.bridge, mine ? undefined : st.vlan);
-  const netText = () => { const n = nicNet(); return `${n.bridge}${n.tag ? ` · VLAN ${n.tag}` : ''}`; };
+  let nets = []; // named networks
+  const loadNets = async () => { nets = await namedNets(); updateSummary(); };
+  const netLabel = () => netText(nets, st.node, st.bridge);
   const templateGuest = () => resources.guest(st.template, { node: st.node, type: 'qemu' });
   const catalogItem = () => (isVm() && st.source === 'image' ? st.image?.catalog : null);
   const needsAgentInstall = () => isVm() && st.source === 'image' && !catalogItem()?.agent;
@@ -176,7 +175,8 @@ export default async function createPage(ctx) {
   function setNode(node) {
     if (node === st.node) return;
     if (connectionOfNode(node) !== connectionOfNode(st.node) && !targetTenant()) st.pool = '';
-    Object.assign(st, { node, template: null, templateInfo: null, image: null, ct: null, iso: '', virtioIso: '', bridge: '', vlan: '', storage: '', vmid: null });
+    if (st.address.filled) Object.assign(st, { v4: 'dhcp', ip: '', gw: '' });
+    Object.assign(st, { node, template: null, templateInfo: null, image: null, ct: null, iso: '', virtioIso: '', bridge: '', address: {}, storage: '', vmid: null });
   }
 
   /* ---------- layout ---------- */
@@ -244,7 +244,7 @@ export default async function createPage(ctx) {
       ['Typ', isVm() ? 'Virtuelle Maschine' : 'Container'],
       ['Image', sourceLabel() || faint('nicht gewählt')],
       ['Host', st.node],
-      ['Netzwerk', st.bridge && netText()],
+      ['Netzwerk', st.bridge && netLabel()],
       ['IPv4', usesIpConfig() && ({ dhcp: 'DHCP', static: st.ip || '–' }[st.v4] || 'keine')],
       ['Name', st.name], ['ID', st.vmid], ['Speicher', st.storage], ['Mandant', targetTenant()?.name],
     ].filter(([, v]) => v);
@@ -492,6 +492,7 @@ export default async function createPage(ctx) {
      Step 2: size
      ====================================================================== */
   function stepSize() {
+    prepareAddresses(st.node);
     const minDisk = minDiskGiB();
     st.disk = Math.max(st.disk || 0, minDisk);
     const grid = h('div', { class: 'choice-grid' });
@@ -547,34 +548,18 @@ export default async function createPage(ctx) {
      Step 3: network
      ====================================================================== */
   function stepNetwork() {
-    // Host interfaces (bridges, Linux VLANs) with their address, to show the subnet and suggest the gateway
-    let ifaces = [];
-    const selectedIface = () => {
-      const { bridge, tag } = nicNet();
-      const name = tag ? linuxVlans(ifaces).find((x) => x.bridge === bridge && String(x.tag) === tag)?.iface : bridge;
-      return ifaces.find((i) => i.iface === name);
-    };
-    const bridgeHint = (v) => {
-      const iface = selectedIface();
-      const net = ipv4Net(iface?.cidr);
-      return net && h('p', { class: 'small muted' },
-        `Netz von ${iface.iface}: ${net}${iface.gateway ? ` · Gateway ${iface.gateway}` : ''}. `,
-        v.v4 === 'dhcp' ? 'DHCP setzt einen DHCP-Server in diesem Netz voraus – ohne ihn erhält die Instanz keine IPv4-Adresse. Wählen Sie dann „Statisch“.' : 'Wählen Sie eine freie Adresse aus diesem Netz.');
-    };
-    let prevV4 = st.v4;
-    const f = ipFields();
-    const step = formStep([
-      {
-        name: 'bridge', label: 'Netzwerk (Bridge / VLAN / VNet)', type: 'select', required: true, options: () => bridgeOptions(st.node, st.bridge), half: true,
-        onLoad: (form) => { st.bridge = form.get('bridge'); updateSummary(); form.refresh(); },
-      },
-      // a Linux VLAN already fixes the tag; tenant members only use the networks of their tenant
-      { name: 'vlan', label: 'VLAN-Tag', type: 'number', min: 1, max: 4094, optional: true, half: true, showIf: (v) => !mine && !isFixedVlan(v.bridge) },
+    const help = addressHelp({
+      node: st.node, choice: () => st.bridge, propose: true, fields: usesIpConfig(), state: st.address,
+      apply: (values) => { Object.assign(st, values); updateSummary(); if (values.bridge) loadNets(); }, // a network was named
+    });
+    const f = help.watch(ipFields());
+    const select = (form) => { st.bridge = form.get('bridge'); help.load(form); loadNets(); };
+    return formStep([
+      { name: 'bridge', label: 'Netzwerk', type: 'select', required: true, options: () => bridgeOptions(st.node, st.bridge), onLoad: select, onChange: (_v, form) => select(form) },
+      help.panel,
       { name: 'firewall', type: 'checkbox', label: 'Firewall für diese Netzwerkkarte aktivieren', help: 'Regeln greifen erst, wenn die Firewall auch für die Instanz und im Datacenter aktiv ist.' },
       ...(usesIpConfig() ? [
-        { type: 'section', label: 'IPv4' }, f.v4,
-        { type: 'info', showIf: (v) => v.v4 !== 'none', content: bridgeHint },
-        f.ip, f.gw,
+        { type: 'section', label: 'IPv4' }, f.v4, f.ip, f.gw,
         { type: 'section', label: 'IPv6' }, f.v6, f.ip6, f.gw6,
         { type: 'section', label: 'DNS' },
         { name: 'nameserver', label: 'DNS-Server', optional: true, placeholder: 'vom Host übernehmen', half: true, help: 'Mehrere durch Leerzeichen trennen' },
@@ -582,20 +567,7 @@ export default async function createPage(ctx) {
       ] : [
         { type: 'info', content: h('p', { class: 'small muted' }, st.source === 'template' ? 'Die Vorlage hat kein Cloud-Init-Laufwerk – die IP-Konfiguration erfolgt im Gastsystem.' : 'Die IP-Konfiguration nehmen Sie während der Installation im Gastsystem vor.') },
       ]),
-    ], {
-      onChange: (form) => {
-        // switching to a static address: suggest the gateway of the bridge / Linux VLAN
-        const iface = selectedIface();
-        if (st.v4 === 'static' && prevV4 !== 'static' && !st.gw && iface?.gateway && ipv4Net(iface.cidr)) {
-          st.gw = iface.gateway;
-          form.set('gw', st.gw);
-        }
-        prevV4 = st.v4;
-        form.refresh();
-      },
-    });
-    if (usesIpConfig()) hostInterfaces(st.node).then((list) => { ifaces = list; step.form.refresh(); });
-    return step;
+    ], { check: () => !help.objection() });
   }
 
   /* ======================================================================
@@ -729,7 +701,9 @@ export default async function createPage(ctx) {
   /* ======================================================================
      Step 6: review
      ====================================================================== */
+  const reviewError = h('div');
   function stepReview() {
+    mount(reviewError);
     const vm = isVm();
     const over = quotaProblems();
     const address = (ip, gw) => `${ip}${gw ? ` · Gateway ${gw}` : ''}`;
@@ -741,6 +715,7 @@ export default async function createPage(ctx) {
     return {
       validate: () => !(mine && over.length),
       body: [
+        reviewError,
         over.length ? h('div', { class: 'mb-16' }, alertBox(mine ? 'danger' : 'warning', `${over.join(' · ')}.${mine ? '' : ' Als Administrator dürfen Sie die Limits überschreiten.'}`, 'Über dem Limit des Mandanten')) : null,
         notes.length ? h('div', { class: 'mb-16' }, alertBox('info', notes.join(' '))) : null,
         kv([
@@ -752,7 +727,7 @@ export default async function createPage(ctx) {
           ['Ressourcen', `${st.cores} vCPU · ${fmtGiB(st.memory)} RAM · ${st.disk} GiB Disk${vm ? '' : ` · ${st.swap} MiB Swap`}`],
           vm && st.cpu ? ['CPU-Typ', st.cpu] : null,
           ['Speicher', st.storage || 'wie Vorlage'],
-          ['Netzwerk', `${netText()}${st.firewall ? ' · Firewall' : ''}`],
+          ['Netzwerk', `${netLabel()}${st.firewall ? ' · Firewall' : ''}`],
           ...(usesIpConfig() ? [
             ['IPv4', { dhcp: 'DHCP', none: 'keine' }[st.v4] || address(st.ip, st.gw)],
             ['IPv6', { none: 'keine', auto: 'SLAAC', dhcp: 'DHCPv6' }[st.v6] || address(st.ip6, st.gw6)],
@@ -812,7 +787,7 @@ export default async function createPage(ctx) {
     const host = `/nodes/${enc(st.node)}`;
     const base = `${host}/${vm ? 'qemu' : 'lxc'}/${st.vmid}`;
     const step = (label, request, filter) => plan.push({ label, run: async (setDetail) => follow(await request(), setDetail, filter) });
-    const net = { ...nicNet(), firewall: st.firewall ? 1 : undefined };
+    const net = { ...splitNetChoice(st.bridge), firewall: st.firewall ? 1 : undefined };
     const vmParams = (p) => ({
       vmid: st.vmid, name: st.name, memory: Math.round(st.memory * 1024), cores: st.cores, sockets: 1, cpu: st.cpu, scsihw: 'virtio-scsi-single',
       agent: st.agent ? 'enabled=1' : undefined, kvm: st.noKvm ? 0 : undefined, pool: st.pool || undefined, ...commonParams(), ...p,
@@ -882,6 +857,13 @@ export default async function createPage(ctx) {
   /** Runs the plan; it continues when the user opens another page. */
   async function submit() {
     const vm = isVm();
+    const taken = usesIpConfig() && st.v4 === 'static' && st.address.accepted !== st.ip && await takenBy(st.node, st.bridge, st.ip);
+    if (taken) { // meanwhile
+      st.address.accepted = st.ip;
+      st.address.choice = null;
+      mount(reviewError, h('div', { class: 'mb-16' }, alertBox('warning', `${st.ip.split('/')[0]} wird inzwischen von „${taken}“ verwendet. Im Schritt „Netzwerk“ finden Sie die nächste freie Adresse. Klicken Sie erneut auf „erstellen“, um die Adresse trotzdem zu verwenden.`)));
+      return;
+    }
     const items = buildPlan().map((p) => {
       const stateEl = h('span', { class: 'sp-state' }, h('span', { class: 'small' }, '·'));
       const detail = h('div', { class: 'sp-detail' });

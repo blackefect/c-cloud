@@ -4,6 +4,8 @@ import json
 
 import fakevmware
 
+import server
+
 
 def run(check, admin, tenant):
     vc = fakevmware.FakeVmware()
@@ -69,5 +71,10 @@ def run(check, admin, tenant):
     again = [admin("GET", base + "/inventory?fresh=1")[0] for _ in range(3)]
     check("vmware does not repeat a rejected login", first[0] == 409 and again == [409] * 3 and vc.logins == logins)
     check("vmware new password", admin("PUT", base, {"password": "neu"})[0] == 200 and admin("GET", base + "/inventory")[0] == 200)
+    # what the plugin "netmap" learns from here
+    plugin = server.Handler.plugins.active["vmware"]["plugin"]
+    networks, hosts = plugin.known(plugin.entry(row["id"]))
+    check("vmware addresses", networks == [{"cidr": "10.9.0.0/25", "name": "Management", "where": "esx1.example.test (vmk0)", "vlan": 9}] and [(r["ip"], r["kind"], r["name"], r["href"]) for r in hosts]
+          == [("10.9.0.11", "node", "esx1.example.test", "#/vmware/%s/hosts" % row["id"]), ("10.0.0.80", "vmware", "web & <mail>", "#/vmware/%s/vm/vm-1" % row["id"])])
     check("vmware removed", admin("DELETE", base)[0] == 200 and admin("GET", base + "/inventory")[0] == 404 and admin("DELETE", "/cloud/plugins/vmware")[0] == 200)
     vc.stop()

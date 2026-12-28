@@ -449,6 +449,9 @@ select.input[multiple] { height: auto; min-height: 120px; padding: 4px; backgrou
 }
 .form-section:first-child { padding-top: 0; border-top: 0; margin-top: 0; }
 .form-info { grid-column: span 2; }
+.net-facts { display: flex; flex-wrap: wrap; gap: 10px 28px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.net-free b { font-size: 17px; font-weight: 600; }
+.net-links { display: flex; gap: 28px; align-items: center; margin-left: auto; }
 @media (max-width: 620px) { .field.half { grid-column: span 2; } }
 
 .check { display: inline-flex; align-items: center; gap: 9px; cursor: pointer; user-select: none; font-size: 14px; min-height: 22px; }

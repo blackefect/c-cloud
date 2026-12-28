@@ -8,6 +8,13 @@ import pve
 import server
 
 
+def known(base):
+    """What a firewall reports to the plugin "netmap"."""
+    kind, key = base.split("/")[2:]
+    plugin = server.Handler.plugins.active[kind]["plugin"]
+    return plugin.known(dict(plugin.entry(key)))
+
+
 def pfsense(check, admin, tenant):
     """The pfSense plugin against a simulated firewall. Returns the path of the registered one."""
     pf = fakepfsense.FakePfsense()
@@ -164,6 +171,14 @@ def pfsense(check, admin, tenant):
     check("pfsense new key", admin("PUT", base, {"key": pf.KEY, "name": "Neu"})[1]["name"] == "Neu" and admin("GET", base + "/rules")[0] == 200)
     check("pfsense keeps the key", admin("PUT", base, {"name": "Rand 2"})[0] == 200 and admin("GET", base + "/pending")[1] == ["firewall"])
 
+    # what the plugin "netmap" learns from here
+    networks, hosts = known(base)
+    check("pfsense networks", [(n["name"], n["cidr"], n["gateway"], n["vlan"], n["pool"]) for n in networks]
+          == [("LAN", "10.0.0.0/24", "10.0.0.1", None, [["10.0.0.100", "10.0.0.199"]]), ("KUNDEN", "10.21.0.0/24", "10.21.0.1", 21, [])] and networks[0]["where"] == "pfSense · Rand 2")
+    check("pfsense addresses", [(r["ip"], r["kind"], r["name"]) for r in hosts] == [("10.0.0.1", "firewall", "Rand 2"), ("10.21.0.1", "firewall", "Rand 2"), ("10.0.0.20", "reservation", "vm20"),
+                                                                                   ("10.0.0.21", "reservation", "vm21"), ("10.0.0.101", "lease", "g101")]
+          and hosts[0]["href"] == "#%s/interfaces" % base[6:] and hosts[4]["href"] == "#%s/dhcp" % base[6:] and hosts[4]["mac"] == "bc:24:11:00:00:03")
+
     # the firewall locks the appliance out
     entries = server.Handler.plugins.active["pfsense"]["plugin"]
     pf.stop()
@@ -200,6 +215,10 @@ def opnsense(check, admin, tenant):
     def order(kind="rules"):
         return [r.get("description") or r.get("descr") for _i, r in fw.ordered(kind)]
 
+    networks, hosts = known(base)
+    check("opnsense networks", [(n["name"], n["cidr"], n["gateway"], n["vlan"], n["pool"]) for n in networks]
+          == [("WAN", "198.51.100.0/24", None, None, []), ("LAN", "10.0.0.0/24", "10.0.0.1", None, [["10.0.0.100", "10.0.0.199"]]), ("KUNDEN", "10.21.0.0/24", "10.21.0.1", 21, [])])
+    check("opnsense addresses", [(r["ip"], r["kind"], r["name"]) for r in hosts][2:] == [("10.21.0.1", "firewall", "Kern"), ("10.0.0.30", "reservation", "drucker"), ("10.0.0.101", "lease", "g101")])
     over = admin("GET", base + "/overview")[1]
     check("opnsense overview", over["errors"] == {} and over["states"] == {"current": 1234, "maximum": 200000} and [g["state"] for g in over["gateways"]] == ["ok", "err"]
           and over["system"] == {"uptime": 1048265, "load": [0.21, 0.18, 0.1], "memory": 25, "disk": 12, "swap": 0}

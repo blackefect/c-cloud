@@ -1,6 +1,4 @@
-// Docker: names, states and settings of containers; addresses for the plugin „IP-Übersicht“
-
-import { enc, isIp4, isIp6 } from '/assets/js/util.js';
+// Docker: names, states and settings of containers
 
 const MIB = 1024 ** 2;
 export const PROJECT = 'com.docker.compose.project';
@@ -202,28 +200,4 @@ export function duplicate(base) {
   c.HostConfig.Binds = (c.HostConfig.Binds || []).filter((b) => !isAnonymous(b.split(':')[0]));
   c.NetworkingConfig = { EndpointsConfig: Object.fromEntries(Object.keys(c.NetworkingConfig?.EndpointsConfig || {}).map((name) => [name, {}])) };
   return c;
-}
-
-/* ------------------------------------------------------------------------
-   IP-Übersicht
-   ------------------------------------------------------------------------ */
-export function addresses(entry, networks, containers) {
-  const own = `docker:${entry.id}`; // networks inside of a host say nothing about those of other hosts
-  const shared = (net) => ['macvlan', 'ipvlan'].includes(net?.Driver);
-  const byId = new Map(networks.map((n) => [n.Id, n]));
-  const out = { networks: [], hosts: [] };
-  for (const net of networks) {
-    for (const { Subnet: cidr, Gateway: gateway } of net.IPAM?.Config || []) {
-      if (cidr) out.networks.push({ cidr, gateway: String(gateway || '').split('/')[0] || undefined, name: net.Name, where: `Docker · ${entry.name}`, scope: shared(net) ? undefined : own });
-    }
-  }
-  if (isIp4(entry.host) || isIp6(entry.host)) out.hosts.push({ ip: entry.host, name: entry.name, kind: 'node', detail: 'Docker-Host', href: `#/docker/${entry.id}` });
-  for (const c of containerRows(containers)) {
-    for (const [name, end] of c.networks) {
-      for (const ip of [end.IPAddress, end.GlobalIPv6Address].filter(Boolean)) {
-        out.hosts.push({ ip, name: c.name, kind: 'docker', detail: `Docker · ${name}`, mac: end.MacAddress || undefined, scope: shared(byId.get(end.NetworkID)) ? undefined : own, href: `#/docker/${entry.id}/container/${enc(c.name)}` });
-      }
-    }
-  }
-  return out;
 }

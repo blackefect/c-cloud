@@ -10,7 +10,8 @@ import { api, cloud, errorText, context, connectionName } from '../api.js';
 import { resources, tenancy, loadTenancy, tenantById, tenantOfPool, TENANT_ROLES } from '../store.js';
 import { enc, fmtBytes, fmtDate, fmtPct, guestName, guestUrl, sortBy, uniq } from '../util.js';
 import { guestMenuItems } from './guest-actions.js';
-import { changePoolGuests, hostInterfaces, linuxVlans, vlanLabel } from './common.js';
+import { changePoolGuests } from './common.js';
+import { hostInterfaces, isBridge, linuxVlans, namedNets, parsePlace, vlanLabel } from './nets.js';
 import { expireField, fullName, isSelf, personFields, setPassword, userFromForm, userState, userToForm, userUrl, usernameField } from './iam.js';
 
 const GiB = 1024 ** 3;
@@ -81,26 +82,35 @@ function resLabel(entry) {
   return withConn(cid, rest.join('/'));
 }
 
-async function loadNetworkOptions() {
-  const nodes = resources.onlineNodes(await resources.load());
+/** Bridges, VLANs and VNets a tenant can get, named networks with their name; `current`: entries of the tenant. */
+async function loadNetworkOptions(current = []) {
+  const [nodes, nets] = await Promise.all([resources.load().then((d) => resources.onlineNodes(d)), namedNets()]);
   const bridges = new Map();
   const vlans = new Map();
+  const names = new Map(nets.flatMap((net) => net.places.map(parsePlace).map((p) => [[p.cid, p.zone, p.name, net.vlan].filter(Boolean).join('/'), net.name])));
+  const named = (key, text) => (names.has(key) ? `${names.get(key)} – ${text}` : text);
   await Promise.all(nodes.map((n) => hostInterfaces(n.node).then((list) => {
     for (const i of list) {
       const key = `${n.connection}/${i.iface}`;
-      if ((i.type === 'bridge' || i.type === 'OVSBridge') && !bridges.has(key)) {
-        bridges.set(key, withConn(n.connection, `${i.iface}${i.cidr ? ` – ${i.cidr}` : ''}${Number(i.bridge_vlan_aware) ? ' (VLAN-fähig)' : ''}${i.comments ? ` · ${String(i.comments).trim()}` : ''}`));
+      if (isBridge(i) && !bridges.has(key)) {
+        bridges.set(key, withConn(n.connection, `${named(key, i.iface)}${i.cidr ? ` – ${i.cidr}` : ''}${Number(i.bridge_vlan_aware) ? ' (VLAN-fähig)' : ''}${i.comments ? ` · ${String(i.comments).trim()}` : ''}`));
       }
     }
     // Linux VLANs (e.g. vmbr0.21): released to the tenant as VLAN tag on their bridge
     for (const v of linuxVlans(list)) {
       const key = `${n.connection}/${v.bridge}/${v.tag}`;
-      if (!vlans.has(key)) vlans.set(key, { ...v, hostNet: !!v.cidr && !v.vlanAware, label: withConn(n.connection, `${vlanLabel(v)}${v.cidr && !v.vlanAware ? ' · Host-Netz' : ''}`) });
+      if (!vlans.has(key)) vlans.set(key, { ...v, hostNet: !!v.cidr && !v.vlanAware, label: withConn(n.connection, `${named(key, vlanLabel(v))}${v.cidr && !v.vlanAware ? ' · Host-Netz' : ''}`) });
     }
   })));
+  // VLANs without an interface on a host: named networks and those the tenant has already
+  for (const key of [...names.keys(), ...current]) {
+    const [, cid, bridge, tag] = /^([^/]+)\/([^/]+)\/(\d+)$/.exec(key) || [];
+    if (tag && bridges.has(`${cid}/${bridge}`) && !vlans.has(key)) vlans.set(key, { tag, label: withConn(cid, named(key, `VLAN ${tag} – ${bridge}`)) });
+  }
+  for (const key of current) if (key.split('/').length === 3 && !vlans.has(key)) vlans.set(key, { tag: key.split('/')[2], label: `${key} (nicht gefunden)` });
   const vnets = [];
   await Promise.all(context.list.map((c) => api.get('/cluster/sdn/vnets', null, { connection: c.id }).then((list) => {
-    for (const v of list || []) vnets.push([`${c.id}/${v.zone}/${v.vnet}`, withConn(c.id, `${v.vnet} – Zone ${v.zone}${v.alias ? ` (${v.alias})` : ''}${v.tag ? `, Tag ${v.tag}` : ''}`)]);
+    for (const v of list || []) vnets.push([`${c.id}/${v.zone}/${v.vnet}`, withConn(c.id, `${named(`${c.id}/${v.zone}/${v.vnet}`, v.vnet)} – Zone ${v.zone}${v.alias ? ` (${v.alias})` : ''}${v.tag ? `, Tag ${v.tag}` : ''}`)]);
   }).catch(() => {})));
   return {
     bridges: sortBy([...bridges], ([, label]) => label),
@@ -133,13 +143,8 @@ async function tenantDialog(existing) {
   const storageOptions = (selected, ...types) => storages.filter((s) => holds(s, ...types) || selected?.includes(skey(s)))
     .map((s) => [skey(s), withConn(s.connection, `${s.storage} (${s.plugintype || 'Speicher'})${s.content ? ` – ${contentOf(s).map((c) => CONTENT_LABEL[c] || c).join(', ')}` : ''}`)]);
   const diskKeys = new Set(storages.filter((s) => holds(s, 'images', 'rootdir')).map(skey));
-  const net = await loadNetworkOptions();
-  // "connection/bridge" or "connection/bridge/tag"; tags of Linux VLANs are offered in a list
-  const vlanKeys = new Set(net.vlans.map((v) => v.key));
-  const isVlan = (b) => b.split('/').length === 3;
-  const singleConn = multiConn() ? null : context.list[0]?.id;
-  const parseVlans = (txt) => txt.split(/[\s,;]+/).filter(Boolean)
-    .map((x) => (x.split('/').length === 2 && singleConn ? `${singleConn}/${x}` : x));
+  const net = await loadNetworkOptions(t.bridges);
+  const isVlan = (b) => b.split('/').length === 3; // "connection/bridge/tag"
   const range = t.vmid_range || (isNew ? suggestRange() : null);
   let idTouched = !isNew;
   const limit = (name, label, opts) => ({ name, label, type: 'number', min: 0, optional: true, half: true, ...opts });
@@ -149,8 +154,7 @@ async function tenantDialog(existing) {
     values: {
       ...t, ...Object.fromEntries(DIMS.map(({ key }) => [key, t.limits[key] || ''])),
       images: isNew ? storages.filter((s) => holds(s, 'iso', 'vztmpl', 'import')).map(skey) : t.images,
-      bridges: t.bridges.filter((b) => !isVlan(b)), linuxVlans: t.bridges.filter((b) => vlanKeys.has(b)),
-      vlans: t.bridges.filter((b) => isVlan(b) && !vlanKeys.has(b)).map((b) => (b.startsWith(`${singleConn}/`) ? b.slice(singleConn.length + 1) : b)).join(', '),
+      bridges: t.bridges.filter((b) => !isVlan(b)), vlans: t.bridges.filter(isVlan),
       useRange: !!range, rangeFrom: range?.[0], rangeTo: range?.[1],
     },
     intro: isNew ? 'Ein Mandant erhält eigene Benutzer und sieht nur seine eigenen Instanzen. Die Appliance legt dafür auf den verbundenen Hosts einen Pool an sowie drei SSO-Gruppen (Administratoren, Benutzer, Lesezugriff) mit passenden Berechtigungen.' : null,
@@ -199,16 +203,9 @@ async function tenantDialog(existing) {
         name: 'bridges', label: 'Bridges (ohne VLAN-Tag)', type: 'multiselect', optional: true, height: '120px',
         options: net.bridges, emptyText: 'Keine Bridges gefunden',
       },
-      net.vlans.length ? {
-        name: 'linuxVlans', label: 'Linux-VLANs', type: 'multiselect', optional: true, height: '160px',
-        options: net.vlans.map((v) => [v.key, v.label]),
-        help: `VLAN-Schnittstellen der Hosts, z. B. ${net.vlans[0].iface}: Der Mandant wählt das VLAN beim Erstellen direkt als Netzwerk aus; seine Netzwerkkarten erhalten die Bridge ${net.vlans[0].bridge} mit diesem VLAN-Tag.${net.vlans.some((v) => v.hostNet) ? ' „Host-Netz“: Das VLAN trägt eine Adresse des Hosts und die Bridge ist nicht VLAN-fähig – eine Gast-Netzwerkkarte in diesem VLAN kann die Verbindung des Hosts stören.' : ''}`,
-      } : null,
       {
-        name: 'vlans', label: net.vlans.length ? 'Weitere VLANs auf Bridges' : 'Einzelne VLANs auf Bridges', optional: true,
-        placeholder: singleConn ? 'z. B. vmbr0/100, vmbr0/101' : 'z. B. verbindung/vmbr0/100',
-        validate: (v) => (parseVlans(v).every((x) => /^[a-z0-9-]+\/[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\/[1-9][0-9]{0,3}$/.test(x)) ? null : (singleConn ? 'Format: bridge/VLAN, z. B. vmbr0/100' : 'Format: verbindung/bridge/VLAN')),
-        help: net.vlans.length ? 'VLAN-Tags ohne eigene Linux-VLAN-Schnittstelle auf dem Host.' : 'Der Mandant darf Netzwerkkarten nur mit diesen VLAN-Tags an die Bridge hängen.',
+        name: 'vlans', label: 'VLANs', type: 'multiselect', optional: true, height: '160px', options: net.vlans.map((v) => [v.key, v.label]), emptyText: 'Keine VLANs gefunden',
+        help: `Der Mandant wählt das VLAN beim Erstellen direkt als Netzwerk aus; andere VLANs kann er nicht verwenden. Weitere VLANs legen Sie unter „Netzwerke → Netze“ an.${net.vlans.some((v) => v.hostNet) ? ' „Host-Netz“: Das VLAN trägt eine Adresse des Hosts und die Bridge ist nicht VLAN-fähig – eine Gast-Netzwerkkarte in diesem VLAN kann die Verbindung des Hosts stören.' : ''}`,
       },
       net.vnets.length
         ? { name: 'vnets', label: 'SDN-VNets', type: 'multiselect', optional: true, height: '120px', options: net.vnets }
@@ -224,7 +221,7 @@ async function tenantDialog(existing) {
         id: v.id, name: v.name, description: v.description, contact: v.contact,
         limits: Object.fromEntries(DIMS.map(({ key }) => [key, v[key] || 0])),
         storages: v.storages, images: v.images, vnets: v.vnets || t.vnets, connections: v.connections || [],
-        bridges: uniq([...v.bridges, ...(v.linuxVlans || []), ...parseVlans(v.vlans)]),
+        bridges: [...v.bridges, ...v.vlans],
         vmid_range: v.useRange ? [v.rangeFrom, v.rangeTo] : null,
       };
       return isNew ? cloud.post('/cloud/tenants', payload) : cloud.put(tenantUrl(t), payload);

@@ -539,7 +539,9 @@ class Plugin(Registry):
     def host(self, m, req, user, write=False):
         """The host of a request, after checking the privileges of the user."""
         req.need(user, *(("Sys.Modify",) if write else ("Sys.Audit", "Sys.Modify")))
-        entry = self.entry(m.group(1))
+        return self._host(self.entry(m.group(1)))
+
+    def _host(self, entry):
         with self._lock:
             host = self.hosts.get(entry["id"])
             if host is None:
@@ -551,6 +553,23 @@ class Plugin(Registry):
             host = self.hosts.pop(key, None)
         if host:
             host.close()
+
+    def known(self, entry):
+        """Networks and addresses of the containers for the plugin "netmap"; networks inside of the host are a `scope` of their own."""
+        host, own, link = self._host(entry), "docker:" + entry["id"], "#/docker/" + entry["id"]
+        nets, networks = host.call("GET", "/networks") or [], []
+        scope = {n["Name"]: None if n.get("Driver") in ("macvlan", "ipvlan") else own for n in nets}
+        hosts = [{"ip": entry["host"], "name": entry["name"], "kind": "node", "detail": "Docker-Host", "href": link}]
+        for net in nets:
+            networks += [{"cidr": c["Subnet"], "gateway": str(c.get("Gateway") or "").split("/")[0] or None, "name": net["Name"], "where": "Docker · " + entry["name"], "scope": scope[net["Name"]]}
+                         for c in (net.get("IPAM") or {}).get("Config") or () if c.get("Subnet")]
+        for c in host.call("GET", "/containers/json?all=1") or []:
+            name, running = c["Names"][0].lstrip("/") if c.get("Names") else c["Id"][:12], c.get("State") == "running"
+            for label, end in () if "c-cloud.helper" in (c.get("Labels") or {}) else ((c.get("NetworkSettings") or {}).get("Networks") or {}).items():
+                for ip in {end.get("IPAddress") or (end.get("IPAMConfig") or {}).get("IPv4Address"), end.get("GlobalIPv6Address")} - {None, ""}:
+                    hosts.append({"ip": ip, "name": name, "kind": "docker", "detail": "Docker · %s%s" % (label, "" if running else " · gestoppt"), "running": running, "mac": end.get("MacAddress") or None,
+                                  "scope": scope.get(label, own), "href": "%s/container/%s" % (link, q(name))})
+        return networks, hosts
 
     def probe(self, req, user, _m, body, _q):
         """Host key of an SSH server and the command that gives the appliance access."""

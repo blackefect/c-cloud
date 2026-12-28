@@ -97,6 +97,20 @@ Ein Cluster wird als **eine** Verbindung eingetragen; die Appliance kennt alle K
 automatisch auf einen anderen Knoten aus, wenn einer ausfällt. Jeder Host bzw. Cluster kann nur von
 einer Appliance verwaltet werden (Kennzeichnung am Dienstkonto, Übernahme ist ausdrücklich möglich).
 
+## Netze benennen
+
+Unter **Netzwerke → Netze** stehen alle Netze, an die sich Instanzen anschließen lassen. Mit **Benennen**
+bekommt jedes einen Namen, mit **Netz anlegen** entsteht ein weiteres, zum Beispiel für ein VLAN, das auf den
+Hosts keine eigene Schnittstelle hat. Ein Netz besteht aus
+
+* Name, VLAN-ID (nur hier einmal eingetragen) und den Bridges oder VNets, über die es erreichbar ist,
+* auf Wunsch Subnetz, Gateway und einem Bereich, aus dem Adressen für Instanzen vorgeschlagen werden.
+
+Beim Erstellen einer Instanz und in ihren Netzwerkkarten wird nur noch das Netz ausgewählt; ein VLAN-Tag
+muss niemand mehr eintippen. Mit dem Plugin [IP-Übersicht](#ip-übersicht) erscheint dort auch die **nächste
+freie IP-Adresse**. Sind Subnetz und Gateway bekannt, ist sie bereits eingetragen; wer lieber DHCP verwendet,
+schaltet um. Wird eine vergebene Adresse eingegeben, nennt die Appliance das Gerät, das sie verwendet.
+
 ## Host-Wartung und Instanzordner
 
 Auf der Host-Detailseite startet **Wartungsmodus** eine Drain-Migration. Sie wählen den Zielhost und,
@@ -119,7 +133,7 @@ mit einem Klick installiert, aktualisiert und wieder entfernt, ohne Neustart der
 |---|---|
 | [Docker](#docker) | Docker-Hosts wie in Portainer: Container, Compose-Stacks, Images, Volumes, Netzwerke, Konsole |
 | [VMware](#vmware) | ESXi-Hosts und vCenter Server: VMs starten, stoppen und ändern, Snapshots, Hosts, Datastores |
-| [IP-Übersicht](#ip-übersicht) | alle Netze und IP-Adressen auf einen Blick, freie und doppelt vergebene Adressen |
+| [IP-Übersicht](#ip-übersicht) | alle Netze und IP-Adressen auf einen Blick, doppelt vergebene Adressen, nächste freie Adresse beim Erstellen |
 | [Designs](#designs) | fertige Designs für die Oberfläche und ein Editor für das eigene |
 | [Proxmox Backup Server](#proxmox-backup-server) | Datastores, Sicherungen und Aufgaben, Wiederherstellung auf jedem Host |
 | [pfSense](#pfsense-und-opnsense) | Firewall-Regeln mit Instanzen verknüpfen, Portweiterleitungen, DHCP, DNS … |
@@ -195,8 +209,13 @@ Adresse außerhalb der DHCP-Bereiche. Doppelt vergebene Adressen stehen ganz obe
   installiert und verbunden.
 * Bei virtuellen Maschinen kommt die Adresse vom **QEMU-Gast-Agent**, sonst aus Cloud-Init oder vom
   DHCP-Server einer verbundenen Firewall. Fehlt alles, steht die VM unter „Instanzen ohne Adresse“.
+* Docker-Netze sind ausgeblendet, die der Docker-Hosts ebenso wie die innerhalb von Instanzen. Der
+  Schalter **Docker-Netze anzeigen** blendet sie ein.
 * Mit **Eintragen** lassen sich Netze und Geräte ergänzen, die keine Quelle kennt, etwa Drucker und
-  Switches. Jede Adresse und jedes Netz kann einen Namen und eine Notiz haben.
+  Switches. Jede Adresse und jedes Netz kann einen Namen und eine Notiz haben. Die Namen der Netze sind
+  dieselben wie unter [Netzwerke → Netze](#netze-benennen).
+* Eine Adresse, die gerade an eine neue Instanz vergeben wurde, gilt sofort als belegt. Mehrere Instanzen
+  nacheinander bekommen so verschiedene Adressen.
 * Das Netz wird nicht abgesucht. Unbekannte Geräte fehlen also, und eine als frei angezeigte Adresse
   kann von einem solchen Gerät belegt sein.
 

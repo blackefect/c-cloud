@@ -1,7 +1,7 @@
 // Firewalls beside Proxmox VE (plugins for pfSense and OPNsense): client for one firewall and the registered ones
 
 import { cloud, cloudRequest, can } from '../api.js';
-import { collect, extensions } from '../plugins.js';
+import { extensions } from '../plugins.js';
 import { enc } from '../util.js';
 
 export const AREAS = { interfaces: 'Schnittstellen', firewall: 'Firewall', dhcp: 'DHCP', dns: 'DNS' };
@@ -29,11 +29,6 @@ export const firewallPlugin = (kind) => ({
   },
   firewall: kind,
   hosts: async () => (await import('./page.js')).firewallDevice(kind),
-  async networks() {
-    if (!canAudit()) return null;
-    const { addresses } = await import('./addresses.js');
-    return collect((await loadFirewalls()).filter((fw) => fw.kind.id === kind.id), addresses);
-  },
 });
 
 /** Client for a registered firewall. Lists are kept until something is changed. */
